@@ -1,0 +1,2038 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
+import multer from 'multer';
+import path from 'path';
+import { PDFDocument } from 'pdf-lib';
+import { createServer as createViteServer } from 'vite';
+import type {
+  Assignment,
+  Classroom,
+  Exam,
+  GradeLevel,
+  ParentReport,
+  Question,
+  Role,
+  StudentRecord,
+  Submission,
+  SubmitReason,
+} from './src/types.ts';
+import { buildTeacherPromptText, generateExamWithGemini, type AiExamGenerateRequest } from './server/aiTool.ts';
+import {
+  checkLoginRateLimit,
+  clearFailedLogin,
+  generateId,
+  generatePin,
+  hashSecret,
+  recordFailedLogin,
+  removeDiacritics,
+  revokeSessionToken,
+  safeResolvePdfPath,
+  signSessionToken,
+  verifySecret,
+  verifySessionToken,
+  type TokenPayload,
+} from './server/cryptoUtils.ts';
+import { buildSheetCsvUrl, fetchSheetCsv, parseClassSheet } from './server/googleSheet.ts';
+import {
+  canStudentSeeAnswers,
+  canStudentSeeScore,
+  computeDashboardStats,
+  getPdfDir,
+  getWorkspace,
+  gradeSubmission,
+  initStorage,
+  persistIfReal,
+  resetDemoWorkspace,
+  round2,
+  sanitizeExamForStudent,
+} from './server/store.ts';
+
+interface AuthedRequest extends Request {
+  session?: TokenPayload;
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 }, // 25MB max PDF
+});
+
+function extractBearer(req: Request): string {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const token = extractBearer(req);
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại.' });
+    return;
+  }
+  req.session = payload;
+  next();
+}
+
+function requireRole(role: Role) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    requireAuth(req, res, () => {
+      if (!req.session || req.session.role !== role) {
+        res.status(403).json({ error: 'Bạn không có quyền truy cập chức năng này.' });
+        return;
+      }
+      next();
+    });
+  };
+}
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function generateUniqueStudentCode(existingCodes: Set<string>, className: string): string {
+  const cleanClass = removeDiacritics(className).replace(/[^a-z0-9]/g, '').toUpperCase().slice(0, 6) || 'HS';
+  let seq = 1;
+  while (seq < 99999) {
+    const candidate = `TC${cleanClass}-${String(seq).padStart(4, '0')}`;
+    if (!existingCodes.has(candidate.toUpperCase())) {
+      existingCodes.add(candidate.toUpperCase());
+      return candidate;
+    }
+    seq += 1;
+  }
+  return `TC${cleanClass}-${Date.now().toString().slice(-5)}`;
+}
+
+async function startServer() {
+  await initStorage();
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '20mb' }));
+
+  // =========================================================================
+  // SYSTEM STATUS & FIRST-RUN OWNER CLAIM (No public teacher signup)
+  // =========================================================================
+  app.get('/api/system/status', (_req, res) => {
+    const realWs = getWorkspace('real');
+    const envPassSet = Boolean(process.env.TEACHER_ADMIN_PASSCODE?.trim());
+    const ownerEmail = process.env.OWNER_EMAIL || realWs.teacher.email || 'pqcuong.dhstoan@gmail.com';
+    const maskedEmail = ownerEmail.replace(/^(.{2})(.*)(@.*)$/, (_, a, b, c) => `${a}${'*'.repeat(Math.min(6, b.length))}${c}`);
+    res.json({
+      ownerClaimed: Boolean(realWs.teacher.passwordHash) || envPassSet,
+      demoEnabled: realWs.teacher.demoEnabled,
+      ownerEmailHint: maskedEmail,
+      aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/auth/claim-owner', (req, res) => {
+    const realWs = getWorkspace('real');
+    const envPassSet = Boolean(process.env.TEACHER_ADMIN_PASSCODE?.trim());
+    if (realWs.teacher.passwordHash || envPassSet) {
+      res.status(403).json({ error: 'Tài khoản giáo viên chủ sở hữu đã được thiết lập. Không thể đăng ký mới công khai.' });
+      return;
+    }
+    const { email, username, password, displayName } = req.body || {};
+    const expectedEmail = (process.env.OWNER_EMAIL || realWs.teacher.email || 'pqcuong.dhstoan@gmail.com').toLowerCase().trim();
+    if (!email || String(email).toLowerCase().trim() !== expectedEmail) {
+      res.status(403).json({ error: 'Email xác minh không khớp với chủ sở hữu ứng dụng.' });
+      return;
+    }
+    if (!password || String(password).length < 6) {
+      res.status(400).json({ error: 'Mật khẩu giáo viên phải có ít nhất 6 ký tự.' });
+      return;
+    }
+    const cleanUser = String(username || 'thaycuong').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+    if (cleanUser.length < 3) {
+      res.status(400).json({ error: 'Tên đăng nhập không hợp lệ (tối thiểu 3 ký tự).' });
+      return;
+    }
+
+    realWs.teacher.username = cleanUser;
+    realWs.teacher.displayName = String(displayName || 'Thầy Cường').trim() || 'Thầy Cường';
+    realWs.teacher.email = expectedEmail;
+    realWs.teacher.passwordHash = hashSecret(String(password));
+    realWs.teacher.ownerVerified = true;
+    persistIfReal('real');
+
+    const { token } = signSessionToken({
+      role: 'teacher',
+      mode: 'real',
+      username: realWs.teacher.username,
+    });
+
+    res.json({
+      token,
+      role: 'teacher',
+      mode: 'real',
+      username: realWs.teacher.username,
+      displayName: realWs.teacher.displayName,
+    });
+  });
+
+  // =========================================================================
+  // AUTHENTICATION (Auto-detect role from account, never user-selectable)
+  // =========================================================================
+  app.post('/api/auth/login', (req, res) => {
+    const rawUser = String(req.body?.username || '').trim().toLowerCase();
+    const rawSecret = String(req.body?.secret || '').trim();
+    const requestedMode = req.body?.mode === 'demo' ? 'demo' : 'real';
+
+    if (!rawUser || !rawSecret) {
+      res.status(400).json({ error: 'Vui lòng nhập đầy đủ tài khoản và mật khẩu / PIN.' });
+      return;
+    }
+
+    const rateKey = `${getClientIp(req)}:${rawUser}`;
+    const limit = checkLoginRateLimit(rateKey);
+    if (!limit.allowed) {
+      res.status(429).json({
+        error: `Bạn đã nhập sai quá nhiều lần. Vui lòng thử lại sau ${limit.retryAfterSec} giây.`,
+      });
+      return;
+    }
+
+    // Check real workspace first (or demo if explicitly demo mode and enabled)
+    const realWs = getWorkspace('real');
+    const modesToCheck: ('real' | 'demo')[] =
+      requestedMode === 'demo' && realWs.teacher.demoEnabled
+        ? ['demo']
+        : realWs.teacher.demoEnabled
+          ? ['real', 'demo']
+          : ['real'];
+
+    for (const mode of modesToCheck) {
+      const ws = getWorkspace(mode);
+
+      // 1. Check Teacher account
+      if (rawUser === ws.teacher.username.toLowerCase()) {
+        const envPass = mode === 'real' ? process.env.TEACHER_ADMIN_PASSCODE?.trim() : '';
+        const matchesEnv = Boolean(envPass && rawSecret === envPass);
+        const matchesHash = verifySecret(rawSecret, ws.teacher.passwordHash);
+        if (matchesEnv || matchesHash) {
+          clearFailedLogin(rateKey);
+          const { token } = signSessionToken({
+            role: 'teacher',
+            mode,
+            username: ws.teacher.username,
+          });
+          res.json({
+            token,
+            role: 'teacher',
+            mode,
+            username: ws.teacher.username,
+            displayName: ws.teacher.displayName,
+          });
+          return;
+        }
+      }
+
+      // 2. Check Student account
+      const stu = ws.students.find((s) => s.studentUsername.toLowerCase() === rawUser);
+      if (stu) {
+        if (stu.studentLocked) {
+          res.status(403).json({ error: 'Tài khoản học sinh này đang bị giáo viên tạm khóa.' });
+          return;
+        }
+        const cred = ws.credentials[stu.id];
+        if (verifySecret(rawSecret, cred?.studentHash)) {
+          clearFailedLogin(rateKey);
+          const { token } = signSessionToken({
+            role: 'student',
+            mode,
+            username: stu.studentUsername,
+            studentId: stu.id,
+          });
+          res.json({
+            token,
+            role: 'student',
+            mode,
+            username: stu.studentUsername,
+            displayName: stu.fullName,
+            studentId: stu.id,
+            classId: stu.classId,
+            studentName: stu.fullName,
+          });
+          return;
+        }
+      }
+
+      // 3. Check Parent account (prefix ph.)
+      const parStu = ws.students.find((s) => s.parentUsername.toLowerCase() === rawUser);
+      if (parStu) {
+        if (parStu.parentLocked) {
+          res.status(403).json({ error: 'Tài khoản phụ huynh này đang bị giáo viên tạm khóa.' });
+          return;
+        }
+        const cred = ws.credentials[parStu.id];
+        if (verifySecret(rawSecret, cred?.parentHash)) {
+          clearFailedLogin(rateKey);
+          const { token } = signSessionToken({
+            role: 'parent',
+            mode,
+            username: parStu.parentUsername,
+            studentId: parStu.id,
+          });
+          res.json({
+            token,
+            role: 'parent',
+            mode,
+            username: parStu.parentUsername,
+            displayName: parStu.parentName || `Phụ huynh em ${parStu.fullName}`,
+            studentId: parStu.id,
+            classId: parStu.classId,
+            studentName: parStu.fullName,
+          });
+          return;
+        }
+      }
+    }
+
+    recordFailedLogin(rateKey);
+    res.status(401).json({ error: 'Tài khoản hoặc mật khẩu / PIN không chính xác.' });
+  });
+
+  app.post('/api/auth/demo-login', (req, res) => {
+    const realWs = getWorkspace('real');
+    if (!realWs.teacher.demoEnabled) {
+      res.status(403).json({ error: 'Chế độ Dùng thử đã được giáo viên tắt.' });
+      return;
+    }
+    const role = req.body?.role as Role;
+    const demoWs = getWorkspace('demo');
+    const primaryStudent = demoWs.students[0];
+
+    if (role === 'teacher') {
+      const { token } = signSessionToken({
+        role: 'teacher',
+        mode: 'demo',
+        username: demoWs.teacher.username,
+      });
+      res.json({
+        token,
+        role: 'teacher',
+        mode: 'demo',
+        username: demoWs.teacher.username,
+        displayName: demoWs.teacher.displayName,
+      });
+      return;
+    }
+    if (role === 'student' && primaryStudent) {
+      const { token } = signSessionToken({
+        role: 'student',
+        mode: 'demo',
+        username: primaryStudent.studentUsername,
+        studentId: primaryStudent.id,
+      });
+      res.json({
+        token,
+        role: 'student',
+        mode: 'demo',
+        username: primaryStudent.studentUsername,
+        displayName: primaryStudent.fullName,
+        studentId: primaryStudent.id,
+        classId: primaryStudent.classId,
+        studentName: primaryStudent.fullName,
+      });
+      return;
+    }
+    if (role === 'parent' && primaryStudent) {
+      const { token } = signSessionToken({
+        role: 'parent',
+        mode: 'demo',
+        username: primaryStudent.parentUsername,
+        studentId: primaryStudent.id,
+      });
+      res.json({
+        token,
+        role: 'parent',
+        mode: 'demo',
+        username: primaryStudent.parentUsername,
+        displayName: primaryStudent.parentName,
+        studentId: primaryStudent.id,
+        classId: primaryStudent.classId,
+        studentName: primaryStudent.fullName,
+      });
+      return;
+    }
+    res.status(400).json({ error: 'Vai trò dùng thử không hợp lệ.' });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractBearer(req);
+    if (token) revokeSessionToken(token);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // TEACHER: DASHBOARD & DEMO RESET
+  // =========================================================================
+  app.get('/api/teacher/dashboard', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const stats = computeDashboardStats(ws);
+    res.json({
+      stats,
+      mode: req.session!.mode,
+      teacher: {
+        username: ws.teacher.username,
+        displayName: ws.teacher.displayName,
+        email: ws.teacher.email,
+        ownerVerified: ws.teacher.ownerVerified,
+        demoEnabled: getWorkspace('real').teacher.demoEnabled,
+        cloudSyncedAt: ws.teacher.cloudSyncedAt,
+      },
+    });
+  });
+
+  app.post('/api/teacher/demo/reset', requireRole('teacher'), (req: AuthedRequest, res) => {
+    if (req.session!.mode !== 'demo') {
+      res.status(400).json({ error: 'Chỉ áp dụng trong chế độ Dùng thử.' });
+      return;
+    }
+    resetDemoWorkspace();
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // TEACHER: SCHOOL YEARS & CLASSROOMS
+  // =========================================================================
+  app.get('/api/teacher/years-classes', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const classroomsWithCount = ws.classrooms.map((c) => ({
+      ...c,
+      studentCount: ws.students.filter((s) => s.classId === c.id).length,
+      schoolYearName: ws.schoolYears.find((y) => y.id === c.schoolYearId)?.name || '',
+    }));
+    res.json({
+      schoolYears: ws.schoolYears,
+      classrooms: classroomsWithCount,
+    });
+  });
+
+  app.post('/api/teacher/years', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const name = String(req.body?.name || '').trim();
+    if (!name || name.length > 40) {
+      res.status(400).json({ error: 'Tên năm học không hợp lệ.' });
+      return;
+    }
+    if (ws.schoolYears.some((y) => y.name.toLowerCase() === name.toLowerCase())) {
+      res.status(409).json({ error: `Năm học "${name}" đã tồn tại.` });
+      return;
+    }
+    const created = { id: generateId('sy'), name, createdAt: new Date().toISOString() };
+    ws.schoolYears.push(created);
+    persistIfReal(req.session!.mode);
+    res.status(201).json(created);
+  });
+
+  app.put('/api/teacher/years/:id', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const target = ws.schoolYears.find((y) => y.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy năm học.' });
+      return;
+    }
+    const name = String(req.body?.name || '').trim();
+    if (!name || name.length > 40) {
+      res.status(400).json({ error: 'Tên năm học không hợp lệ.' });
+      return;
+    }
+    if (ws.schoolYears.some((y) => y.id !== target.id && y.name.toLowerCase() === name.toLowerCase())) {
+      res.status(409).json({ error: `Năm học "${name}" đã tồn tại.` });
+      return;
+    }
+    target.name = name;
+    persistIfReal(req.session!.mode);
+    res.json(target);
+  });
+
+  app.delete('/api/teacher/years/:id', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const hasClasses = ws.classrooms.some((c) => c.schoolYearId === req.params.id);
+    if (hasClasses) {
+      res.status(409).json({ error: 'Không thể xóa năm học đang còn lớp học. Hãy chuyển hoặc xóa lớp trước.' });
+      return;
+    }
+    ws.schoolYears = ws.schoolYears.filter((y) => y.id !== req.params.id);
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/teacher/classes', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const name = String(req.body?.name || '').trim();
+    const grade = Number(req.body?.grade) as GradeLevel;
+    const schoolYearId = String(req.body?.schoolYearId || '').trim();
+    if (!name || ![10, 11, 12].includes(grade) || !ws.schoolYears.some((y) => y.id === schoolYearId)) {
+      res.status(400).json({ error: 'Vui lòng nhập tên lớp, chọn khối (10/11/12) và năm học hợp lệ.' });
+      return;
+    }
+    const duplicate = ws.classrooms.some(
+      (c) => c.schoolYearId === schoolYearId && c.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (duplicate) {
+      res.status(409).json({ error: `Lớp "${name}" đã tồn tại trong năm học này.` });
+      return;
+    }
+    const created: Classroom = {
+      id: generateId('cls'),
+      name,
+      grade,
+      schoolYearId,
+      createdAt: new Date().toISOString(),
+    };
+    ws.classrooms.push(created);
+    persistIfReal(req.session!.mode);
+    res.status(201).json(created);
+  });
+
+  app.put('/api/teacher/classes/:id', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const target = ws.classrooms.find((c) => c.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy lớp học.' });
+      return;
+    }
+    const name = String(req.body?.name || '').trim();
+    const grade = Number(req.body?.grade) as GradeLevel;
+    const schoolYearId = String(req.body?.schoolYearId || target.schoolYearId).trim();
+    if (!name || ![10, 11, 12].includes(grade) || !ws.schoolYears.some((y) => y.id === schoolYearId)) {
+      res.status(400).json({ error: 'Thông tin lớp không hợp lệ.' });
+      return;
+    }
+    const duplicate = ws.classrooms.some(
+      (c) => c.id !== target.id && c.schoolYearId === schoolYearId && c.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (duplicate) {
+      res.status(409).json({ error: `Lớp "${name}" đã tồn tại trong năm học này.` });
+      return;
+    }
+    target.name = name;
+    target.grade = grade;
+    target.schoolYearId = schoolYearId;
+    persistIfReal(req.session!.mode);
+    res.json(target);
+  });
+
+  app.delete('/api/teacher/classes/:id', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    // Preserve submission history! Only remove classroom & unassign classId from students
+    ws.classrooms = ws.classrooms.filter((c) => c.id !== req.params.id);
+    ws.students.forEach((s) => {
+      if (s.classId === req.params.id) {
+        s.classId = '';
+      }
+    });
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // TEACHER: GOOGLE SHEET CONNECTION (online class list)
+  // Sheet is read-only from our side; sync only adds/updates classes and
+  // NEVER deletes classes, students or submission history.
+  // =========================================================================
+  type SheetPlanItem = {
+    rowNumber: number;
+    className: string;
+    grade: GradeLevel;
+    schoolYearName: string;
+    action: 'create' | 'update' | 'unchanged';
+    newYear: boolean;
+  };
+
+  function buildSheetPlan(
+    ws: ReturnType<typeof getWorkspace>,
+    parsed: ReturnType<typeof parseClassSheet>,
+  ): { items: SheetPlanItem[]; skipped: { rowNumber: number; reason: string }[]; error?: string } {
+    const defaultYear = ws.schoolYears[ws.schoolYears.length - 1];
+    const skipped = [...parsed.skipped];
+    const items: SheetPlanItem[] = [];
+    const plannedYears = new Set<string>();
+    for (const row of parsed.rows) {
+      const yearName = row.schoolYearName || defaultYear?.name || '';
+      if (!yearName) {
+        skipped.push({
+          rowNumber: row.rowNumber,
+          reason: `Lớp “${row.className}”: chưa có năm học (hãy thêm cột “Năm học” hoặc tạo năm học trước)`,
+        });
+        continue;
+      }
+      const existingYear = ws.schoolYears.find((y) => y.name.toLowerCase() === yearName.toLowerCase());
+      const newYear = !existingYear && !plannedYears.has(yearName.toLowerCase());
+      if (!existingYear) plannedYears.add(yearName.toLowerCase());
+      const existingClass = existingYear
+        ? ws.classrooms.find(
+            (c) => c.schoolYearId === existingYear.id && c.name.toLowerCase() === row.className.toLowerCase(),
+          )
+        : undefined;
+      const action: SheetPlanItem['action'] = !existingClass
+        ? 'create'
+        : existingClass.grade !== row.grade
+          ? 'update'
+          : 'unchanged';
+      items.push({
+        rowNumber: row.rowNumber,
+        className: row.className,
+        grade: row.grade as GradeLevel,
+        schoolYearName: existingYear?.name || yearName,
+        action,
+        newYear,
+      });
+    }
+    return { items, skipped };
+  }
+
+  async function loadSheetPlan(ws: ReturnType<typeof getWorkspace>, url: string) {
+    const csv = await fetchSheetCsv(url);
+    const parsed = parseClassSheet(csv);
+    return { parsed, plan: buildSheetPlan(ws, parsed) };
+  }
+
+  app.get('/api/teacher/sheet-sync/config', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    res.json({ config: ws.sheetConfig || null });
+  });
+
+  app.put('/api/teacher/sheet-sync/config', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const url = String(req.body?.url || '').trim();
+    if (!url) {
+      ws.sheetConfig = undefined;
+      persistIfReal(req.session!.mode);
+      res.json({ config: null });
+      return;
+    }
+    try {
+      buildSheetCsvUrl(url);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Đường dẫn không hợp lệ.' });
+      return;
+    }
+    ws.sheetConfig = { ...(ws.sheetConfig || {}), url };
+    persistIfReal(req.session!.mode);
+    res.json({ config: ws.sheetConfig });
+  });
+
+  app.post('/api/teacher/sheet-sync/preview', requireRole('teacher'), async (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const url = String(req.body?.url || ws.sheetConfig?.url || '').trim();
+    if (!url) {
+      res.status(400).json({ error: 'Chưa có đường dẫn Google Sheet.' });
+      return;
+    }
+    try {
+      const { parsed, plan } = await loadSheetPlan(ws, url);
+      res.json({
+        totalDataRows: parsed.totalDataRows,
+        items: plan.items,
+        skipped: plan.skipped,
+        summary: {
+          create: plan.items.filter((i) => i.action === 'create').length,
+          update: plan.items.filter((i) => i.action === 'update').length,
+          unchanged: plan.items.filter((i) => i.action === 'unchanged').length,
+          newYears: new Set(plan.items.filter((i) => i.newYear).map((i) => i.schoolYearName.toLowerCase())).size,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Không thể đọc Google Sheet.' });
+    }
+  });
+
+  app.post('/api/teacher/sheet-sync/sync', requireRole('teacher'), async (req: AuthedRequest, res) => {
+    const mode = req.session!.mode;
+    const ws = getWorkspace(mode);
+    const url = String(req.body?.url || ws.sheetConfig?.url || '').trim();
+    if (!url) {
+      res.status(400).json({ error: 'Chưa có đường dẫn Google Sheet.' });
+      return;
+    }
+    try {
+      const { plan } = await loadSheetPlan(ws, url);
+      let created = 0;
+      let updated = 0;
+      let createdYears = 0;
+      const now = new Date().toISOString();
+      for (const item of plan.items) {
+        let year = ws.schoolYears.find((y) => y.name.toLowerCase() === item.schoolYearName.toLowerCase());
+        if (!year) {
+          year = { id: generateId('sy'), name: item.schoolYearName, createdAt: now };
+          ws.schoolYears.push(year);
+          createdYears += 1;
+        }
+        const existing = ws.classrooms.find(
+          (c) => c.schoolYearId === year!.id && c.name.toLowerCase() === item.className.toLowerCase(),
+        );
+        if (!existing) {
+          ws.classrooms.push({
+            id: generateId('cls'),
+            name: item.className,
+            grade: item.grade,
+            schoolYearId: year.id,
+            createdAt: now,
+          });
+          created += 1;
+        } else if (existing.grade !== item.grade) {
+          existing.grade = item.grade;
+          updated += 1;
+        }
+      }
+      const summary = `Thêm ${created} lớp, cập nhật ${updated} lớp, tạo ${createdYears} năm học mới, bỏ qua ${plan.skipped.length} dòng.`;
+      ws.sheetConfig = { url, lastSyncedAt: now, lastSyncSummary: summary };
+      persistIfReal(mode);
+      res.json({ ok: true, created, updated, createdYears, skipped: plan.skipped, summary, config: ws.sheetConfig });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Không thể đồng bộ Google Sheet.' });
+    }
+  });
+
+  // =========================================================================
+  // TEACHER: STUDENTS & BULK IMPORT & ONE-TIME PIN RESET
+  // =========================================================================
+  app.get('/api/teacher/students', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const classId = String(req.query.classId || '');
+    const search = removeDiacritics(String(req.query.q || '').trim());
+
+    let list = ws.students.map((s) => ({
+      ...s,
+      className: ws.classrooms.find((c) => c.id === s.classId)?.name || 'Chưa xếp lớp',
+    }));
+
+    if (classId && classId !== 'all') {
+      list = list.filter((s) => s.classId === classId);
+    }
+    if (search) {
+      list = list.filter((s) => {
+        const hay = removeDiacritics(
+          `${s.code} ${s.fullName} ${s.parentName} ${s.studentUsername} ${s.parentUsername} ${s.className}`,
+        );
+        return hay.includes(search);
+      });
+    }
+    res.json({ students: list });
+  });
+
+  app.post('/api/teacher/students', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const fullName = String(req.body?.fullName || '').trim();
+    const classId = String(req.body?.classId || '').trim();
+    const parentName = String(req.body?.parentName || '').trim();
+    const parentPhone = String(req.body?.parentPhone || '').trim();
+    const requestedCode = String(req.body?.code || '').trim().toUpperCase();
+
+    if (!fullName) {
+      res.status(400).json({ error: 'Vui lòng nhập họ tên học sinh.' });
+      return;
+    }
+    const classroom = ws.classrooms.find((c) => c.id === classId);
+    if (!classroom) {
+      res.status(400).json({ error: 'Vui lòng chọn lớp học hợp lệ.' });
+      return;
+    }
+
+    const existingCodes = new Set(ws.students.map((s) => s.code.toUpperCase()));
+    let code = requestedCode;
+    if (code) {
+      if (existingCodes.has(code)) {
+        res.status(409).json({ error: `Mã học sinh "${code}" đã tồn tại.` });
+        return;
+      }
+    } else {
+      code = generateUniqueStudentCode(existingCodes, classroom.name);
+    }
+
+    const studentUsername = code.toLowerCase();
+    const parentUsername = `ph.${studentUsername}`;
+    const studentPin = generatePin(6);
+    const parentPin = generatePin(6);
+
+    const record: StudentRecord = {
+      id: generateId('stu'),
+      code,
+      fullName,
+      classId,
+      parentName,
+      parentPhone,
+      studentUsername,
+      parentUsername,
+      studentLocked: false,
+      parentLocked: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    ws.students.push(record);
+    ws.credentials[record.id] = {
+      studentHash: hashSecret(studentPin),
+      parentHash: hashSecret(parentPin),
+    };
+    persistIfReal(req.session!.mode);
+
+    res.status(201).json({
+      student: record,
+      oneTimePins: {
+        studentUsername,
+        studentPin,
+        parentUsername,
+        parentPin,
+      },
+    });
+  });
+
+  app.post('/api/teacher/students/import', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    const defaultClassId = String(req.body?.defaultClassId || '').trim();
+
+    if (rows.length === 0) {
+      res.status(400).json({ error: 'Danh sách nhập trống.' });
+      return;
+    }
+
+    const existingCodes = new Set(ws.students.map((s) => s.code.toUpperCase()));
+    const created: { student: StudentRecord; studentPin: string; parentPin: string }[] = [];
+    const errors: { row: number; reason: string }[] = [];
+
+    rows.forEach((raw: any, index: number) => {
+      const fullName = String(raw?.fullName || '').trim();
+      const classNameRaw = String(raw?.className || '').trim();
+      const parentName = String(raw?.parentName || '').trim();
+      const parentPhone = String(raw?.parentPhone || '').trim();
+      const rawCode = String(raw?.code || '').trim().toUpperCase();
+
+      if (!fullName) {
+        errors.push({ row: index + 1, reason: 'Thiếu họ tên học sinh' });
+        return;
+      }
+
+      let classroom = classNameRaw
+        ? ws.classrooms.find((c) => c.name.toLowerCase() === classNameRaw.toLowerCase())
+        : ws.classrooms.find((c) => c.id === defaultClassId);
+
+      if (!classroom && ws.classrooms.length === 1) {
+        classroom = ws.classrooms[0];
+      }
+      if (!classroom) {
+        errors.push({ row: index + 1, reason: `Không tìm thấy lớp "${classNameRaw || 'mặc định'}"` });
+        return;
+      }
+
+      let code = rawCode;
+      if (code) {
+        if (existingCodes.has(code)) {
+          errors.push({ row: index + 1, reason: `Trùng mã học sinh "${code}"` });
+          return;
+        }
+        existingCodes.add(code);
+      } else {
+        code = generateUniqueStudentCode(existingCodes, classroom.name);
+      }
+
+      const studentUsername = code.toLowerCase();
+      const parentUsername = `ph.${studentUsername}`;
+      const studentPin = generatePin(6);
+      const parentPin = generatePin(6);
+
+      const record: StudentRecord = {
+        id: generateId('stu'),
+        code,
+        fullName,
+        classId: classroom.id,
+        parentName,
+        parentPhone,
+        studentUsername,
+        parentUsername,
+        studentLocked: false,
+        parentLocked: false,
+        createdAt: new Date().toISOString(),
+      };
+
+      ws.students.push(record);
+      ws.credentials[record.id] = {
+        studentHash: hashSecret(studentPin),
+        parentHash: hashSecret(parentPin),
+      };
+      created.push({ student: record, studentPin, parentPin });
+    });
+
+    persistIfReal(req.session!.mode);
+    res.json({ createdCount: created.length, created, errors });
+  });
+
+  app.put('/api/teacher/students/:id', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const target = ws.students.find((s) => s.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy học sinh.' });
+      return;
+    }
+    if (req.body?.fullName) target.fullName = String(req.body.fullName).trim();
+    if (req.body?.classId !== undefined) target.classId = String(req.body.classId).trim();
+    if (req.body?.parentName !== undefined) target.parentName = String(req.body.parentName).trim();
+    if (req.body?.parentPhone !== undefined) target.parentPhone = String(req.body.parentPhone).trim();
+    persistIfReal(req.session!.mode);
+    res.json(target);
+  });
+
+  app.delete('/api/teacher/students/:id', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    ws.students = ws.students.filter((s) => s.id !== req.params.id);
+    delete ws.credentials[req.params.id];
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/teacher/students/:id/reset-pin', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const target = ws.students.find((s) => s.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy học sinh.' });
+      return;
+    }
+    const roleTarget = req.body?.target === 'parent' ? 'parent' : 'student';
+    const newPin = generatePin(6);
+    if (!ws.credentials[target.id]) {
+      ws.credentials[target.id] = {
+        studentHash: hashSecret(generatePin(6)),
+        parentHash: hashSecret(generatePin(6)),
+      };
+    }
+    if (roleTarget === 'parent') {
+      ws.credentials[target.id].parentHash = hashSecret(newPin);
+      target.parentLocked = false;
+    } else {
+      ws.credentials[target.id].studentHash = hashSecret(newPin);
+      target.studentLocked = false;
+    }
+    persistIfReal(req.session!.mode);
+    res.json({
+      target: roleTarget,
+      username: roleTarget === 'parent' ? target.parentUsername : target.studentUsername,
+      studentName: target.fullName,
+      newPin, // Displayed ONCE to teacher!
+    });
+  });
+
+  app.post('/api/teacher/students/:id/toggle-lock', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const target = ws.students.find((s) => s.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy học sinh.' });
+      return;
+    }
+    const roleTarget = req.body?.target === 'parent' ? 'parent' : 'student';
+    if (roleTarget === 'parent') {
+      target.parentLocked = !target.parentLocked;
+    } else {
+      target.studentLocked = !target.studentLocked;
+    }
+    persistIfReal(req.session!.mode);
+    res.json(target);
+  });
+
+  // =========================================================================
+  // TEACHER: EXAMS & PRIVATE PDF UPLOAD / STUDENT VERSION GENERATION
+  // =========================================================================
+  app.get('/api/teacher/exams', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    // Attach completion stats per exam so teacher can filter exams by student completion status!
+    const enriched = ws.exams.map((exam) => {
+      const relatedAssignments = ws.assignments.filter((a) => a.examId === exam.id);
+      const totalAssigned = relatedAssignments.reduce((acc, a) => acc + a.recipientIds.length, 0);
+      const totalSubmitted = relatedAssignments.reduce((acc, a) => {
+        const subs = new Set(
+          ws.submissions
+            .filter((s) => s.assignmentId === a.id && s.status === 'submitted')
+            .map((s) => s.studentId),
+        );
+        return acc + subs.size;
+      }, 0);
+      let completionStatus: 'not_assigned' | 'no_submission' | 'in_progress' | 'completed' = 'not_assigned';
+      if (relatedAssignments.length > 0) {
+        if (totalSubmitted === 0) completionStatus = 'no_submission';
+        else if (totalSubmitted >= totalAssigned && totalAssigned > 0) completionStatus = 'completed';
+        else completionStatus = 'in_progress';
+      }
+      return {
+        ...exam,
+        completionStatus,
+        totalAssigned,
+        totalSubmitted,
+      };
+    });
+    res.json({ exams: enriched });
+  });
+
+  app.post('/api/teacher/exams', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const body = req.body || {};
+    const title = String(body.title || '').trim();
+    if (!title) {
+      res.status(400).json({ error: 'Vui lòng nhập tên đề bài.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const questions: Question[] = Array.isArray(body.questions)
+      ? body.questions.map((q: any, idx: number) => ({
+          ...q,
+          id: q.id || generateId('q'),
+          number: idx + 1,
+          points: Number(q.points) || 0,
+          answerApproved: Boolean(q.answerApproved),
+        }))
+      : [];
+
+    const exam: Exam = {
+      id: generateId('exam'),
+      title,
+      grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
+      category: body.category || 'Bài tập về nhà',
+      source: body.source === 'ai' || body.source === 'pdf' ? body.source : 'manual',
+      difficulty: body.difficulty || 'Thông hiểu',
+      topic: body.topic || 'Tổng hợp ôn thi',
+      durationMinutes: Math.max(1, Number(body.durationMinutes) || 90),
+      maxAttempts: Math.max(1, Number(body.maxAttempts) || 1),
+      maxScore: Math.max(1, Number(body.maxScore) || 10),
+      status: body.status === 'draft' ? 'draft' : 'published',
+      pdfMode: body.pdfMode,
+      pdfOriginalFileId: body.pdfOriginalFileId,
+      pdfStudentFileId: body.pdfStudentFileId,
+      pdfPageCount: body.pdfPageCount,
+      pdfStudentPreviewConfirmed: Boolean(body.pdfStudentPreviewConfirmed),
+      pdfRedactions: Array.isArray(body.pdfRedactions) ? body.pdfRedactions : [],
+      pdfExcludedPages: Array.isArray(body.pdfExcludedPages) ? body.pdfExcludedPages : [],
+      questions,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    ws.exams.unshift(exam);
+    persistIfReal(req.session!.mode);
+    res.status(201).json(exam);
+  });
+
+  app.put('/api/teacher/exams/:id', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const idx = ws.exams.findIndex((e) => e.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Không tìm thấy đề bài.' });
+      return;
+    }
+    const existing = ws.exams[idx];
+    const body = req.body || {};
+    const questions: Question[] = Array.isArray(body.questions)
+      ? body.questions.map((q: any, i: number) => ({
+          ...q,
+          id: q.id || generateId('q'),
+          number: i + 1,
+          points: Number(q.points) || 0,
+          answerApproved: Boolean(q.answerApproved),
+        }))
+      : existing.questions;
+
+    const updated: Exam = {
+      ...existing,
+      title: body.title !== undefined ? String(body.title).trim() : existing.title,
+      grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : existing.grade,
+      category: body.category || existing.category,
+      difficulty: body.difficulty || existing.difficulty,
+      topic: body.topic || existing.topic,
+      durationMinutes: body.durationMinutes ? Math.max(1, Number(body.durationMinutes)) : existing.durationMinutes,
+      maxAttempts: body.maxAttempts ? Math.max(1, Number(body.maxAttempts)) : existing.maxAttempts,
+      maxScore: body.maxScore ? Math.max(1, Number(body.maxScore)) : existing.maxScore,
+      status: body.status === 'draft' ? 'draft' : 'published',
+      pdfMode: body.pdfMode ?? existing.pdfMode,
+      pdfOriginalFileId: body.pdfOriginalFileId ?? existing.pdfOriginalFileId,
+      pdfStudentFileId: body.pdfStudentFileId ?? existing.pdfStudentFileId,
+      pdfPageCount: body.pdfPageCount ?? existing.pdfPageCount,
+      pdfStudentPreviewConfirmed:
+        body.pdfStudentPreviewConfirmed !== undefined
+          ? Boolean(body.pdfStudentPreviewConfirmed)
+          : existing.pdfStudentPreviewConfirmed,
+      pdfRedactions: Array.isArray(body.pdfRedactions) ? body.pdfRedactions : existing.pdfRedactions,
+      pdfExcludedPages: Array.isArray(body.pdfExcludedPages) ? body.pdfExcludedPages : existing.pdfExcludedPages,
+      questions,
+      updatedAt: new Date().toISOString(),
+    };
+
+    ws.exams[idx] = updated;
+    persistIfReal(req.session!.mode);
+    res.json(updated);
+  });
+
+  app.delete('/api/teacher/exams/:id', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    ws.exams = ws.exams.filter((e) => e.id !== req.params.id);
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true });
+  });
+
+  // Upload Original PDF (Private storage, teacher-only)
+  app.post('/api/teacher/pdfs/upload', requireRole('teacher'), upload.single('file'), async (req: AuthedRequest, res) => {
+    try {
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({ error: 'Vui lòng chọn tệp PDF.' });
+        return;
+      }
+      // Verify PDF magic header
+      const header = req.file.buffer.subarray(0, 5).toString('ascii');
+      if (!header.startsWith('%PDF-')) {
+        res.status(400).json({ error: 'Tệp tải lên không đúng định dạng PDF hợp lệ.' });
+        return;
+      }
+
+      const pdfDoc = await PDFDocument.load(req.file.buffer, { ignoreEncryption: true });
+      const pageCount = pdfDoc.getPageCount();
+      const fileId = generateId('pdf_orig');
+      const pdfDir = getPdfDir(req.session!.mode);
+      fs.mkdirSync(pdfDir, { recursive: true });
+      const targetPath = safeResolvePdfPath(pdfDir, fileId);
+      if (!targetPath) {
+        res.status(400).json({ error: 'Mã tệp không hợp lệ.' });
+        return;
+      }
+      fs.writeFileSync(targetPath, req.file.buffer);
+      res.status(201).json({ fileId, pageCount });
+    } catch (err) {
+      console.error('PDF upload error:', err);
+      res.status(400).json({ error: 'Không thể đọc tệp PDF này. Vui lòng kiểm tra lại tệp gốc.' });
+    }
+  });
+
+  // Save Cleaned / Flattened Student PDF (Hidden text permanently stripped!)
+  app.post(
+    '/api/teacher/pdfs/save-student-version',
+    requireRole('teacher'),
+    upload.single('file'),
+    async (req: AuthedRequest, res) => {
+      try {
+        if (!req.file || !req.file.buffer) {
+          res.status(400).json({ error: 'Thiếu dữ liệu bản PDF học sinh.' });
+          return;
+        }
+        const header = req.file.buffer.subarray(0, 5).toString('ascii');
+        if (!header.startsWith('%PDF-')) {
+          res.status(400).json({ error: 'Bản PDF học sinh không hợp lệ.' });
+          return;
+        }
+        const pdfDoc = await PDFDocument.load(req.file.buffer);
+        const pageCount = pdfDoc.getPageCount();
+        const studentFileId = generateId('pdf_stu');
+        const pdfDir = getPdfDir(req.session!.mode);
+        fs.mkdirSync(pdfDir, { recursive: true });
+        const targetPath = safeResolvePdfPath(pdfDir, studentFileId);
+        if (!targetPath) {
+          res.status(400).json({ error: 'Mã tệp không hợp lệ.' });
+          return;
+        }
+        fs.writeFileSync(targetPath, req.file.buffer);
+        res.status(201).json({ studentFileId, pageCount });
+      } catch (err) {
+        console.error('Save student PDF error:', err);
+        res.status(400).json({ error: 'Không thể lưu bản PDF học sinh.' });
+      }
+    },
+  );
+
+  // Authorized Private PDF Delivery
+  app.get('/api/pdfs/:fileId', requireAuth, (req: AuthedRequest, res) => {
+    const session = req.session!;
+    const ws = getWorkspace(session.mode);
+    const fileId = String(req.params.fileId || '');
+
+    if (session.role === 'parent') {
+      res.status(403).json({ error: 'Tài khoản phụ huynh không có quyền tải trực tiếp tệp đề gốc.' });
+      return;
+    }
+
+    if (session.role === 'student') {
+      // Student may ONLY access pdfStudentFileId of an exam currently assigned to them
+      const assignedExamIds = new Set(
+        ws.assignments
+          .filter((a) => a.recipientIds.includes(session.studentId!))
+          .map((a) => a.examId),
+      );
+      const allowedExam = ws.exams.find(
+        (e) => assignedExamIds.has(e.id) && e.pdfStudentFileId === fileId,
+      );
+      if (!allowedExam) {
+        res.status(403).json({ error: 'Bạn không có quyền xem tệp PDF này.' });
+        return;
+      }
+    }
+
+    const targetPath = safeResolvePdfPath(getPdfDir(session.mode), fileId);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Không tìm thấy tệp PDF.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.sendFile(targetPath);
+  });
+
+  // =========================================================================
+  // STANDALONE TEACHER-ONLY AI EXAM TOOL (Strictly Teacher Only)
+  // =========================================================================
+  app.post('/api/teacher-ai-tool/prompt-preview', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const body = req.body as AiExamGenerateRequest;
+    const prompt = buildTeacherPromptText({
+      grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
+      topic: String(body.topic || 'Hàm số & Đạo hàm'),
+      difficulty: body.difficulty || 'Thông hiểu',
+      mcqCount: Math.max(0, Math.min(40, Number(body.mcqCount) || 0)),
+      trueFalseCount: Math.max(0, Math.min(10, Number(body.trueFalseCount) || 0)),
+      shortAnswerCount: Math.max(0, Math.min(15, Number(body.shortAnswerCount) || 0)),
+      essayCount: Math.max(0, Math.min(10, Number(body.essayCount) || 0)),
+      customInstructions: String(body.customInstructions || ''),
+    });
+    res.json({ prompt });
+  });
+
+  app.post('/api/teacher-ai-tool/generate', requireRole('teacher'), async (req: AuthedRequest, res) => {
+    try {
+      const body = req.body as AiExamGenerateRequest;
+      const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
+      const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const result = await generateExamWithGemini(
+        {
+          grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
+          topic: String(body.topic || 'Hàm số & Đạo hàm'),
+          difficulty: body.difficulty || 'Thông hiểu',
+          mcqCount: Math.max(0, Math.min(30, Number(body.mcqCount) || 0)),
+          trueFalseCount: Math.max(0, Math.min(8, Number(body.trueFalseCount) || 0)),
+          shortAnswerCount: Math.max(0, Math.min(10, Number(body.shortAnswerCount) || 0)),
+          essayCount: Math.max(0, Math.min(6, Number(body.essayCount) || 0)),
+          customInstructions: String(body.customInstructions || ''),
+        },
+        { apiKey: headerKey, model: headerModel },
+      );
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi khi gọi công cụ AI soạn đề.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // =========================================================================
+  // TEACHER: ASSIGNMENTS & PROGRESS & MANUAL GRADING
+  // =========================================================================
+  app.get('/api/teacher/assignments', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const items = ws.assignments.map((asg) => {
+      const exam = ws.exams.find((e) => e.id === asg.examId);
+      const classNames = asg.classIds
+        .map((cid) => ws.classrooms.find((c) => c.id === cid)?.name)
+        .filter(Boolean) as string[];
+      const submittedStudents = new Set(
+        ws.submissions
+          .filter((s) => s.assignmentId === asg.id && s.status === 'submitted')
+          .map((s) => s.studentId),
+      );
+      const inProgressStudents = new Set(
+        ws.submissions
+          .filter((s) => s.assignmentId === asg.id && s.status === 'in_progress' && !submittedStudents.has(s.studentId))
+          .map((s) => s.studentId),
+      );
+
+      const totalRecipients = asg.recipientIds.length;
+      const submittedCount = submittedStudents.size;
+      const inProgressCount = inProgressStudents.size;
+
+      let completionStatus: 'closed' | 'no_submission' | 'in_progress' | 'completed' = 'no_submission';
+      if (asg.closedManually || Date.now() > new Date(asg.closeAt).getTime()) {
+        completionStatus = 'closed';
+      } else if (submittedCount >= totalRecipients && totalRecipients > 0) {
+        completionStatus = 'completed';
+      } else if (submittedCount > 0 || inProgressCount > 0) {
+        completionStatus = 'in_progress';
+      }
+
+      return {
+        ...asg,
+        examTitle: exam?.title || 'Đề đã xóa',
+        examGrade: exam?.grade || 12,
+        examDifficulty: exam?.difficulty || 'Thông hiểu',
+        examTopic: exam?.topic || 'Tổng hợp ôn thi',
+        classNames,
+        individualCount: asg.studentIds.length,
+        totalRecipients,
+        submittedCount,
+        inProgressCount,
+        completionStatus,
+      };
+    });
+    res.json({ assignments: items });
+  });
+
+  app.post('/api/teacher/assignments', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const body = req.body || {};
+    const exam = ws.exams.find((e) => e.id === body.examId);
+    if (!exam) {
+      res.status(400).json({ error: 'Vui lòng chọn đề bài hợp lệ.' });
+      return;
+    }
+    if (exam.source === 'pdf' && (!exam.pdfStudentFileId || !exam.pdfStudentPreviewConfirmed)) {
+      res.status(400).json({
+        error: 'Đề PDF bắt buộc phải tạo và xem trước Bản học sinh (đã loại bỏ đáp án/lời giải) trước khi giao bài.',
+      });
+      return;
+    }
+
+    const classIds: string[] = Array.isArray(body.classIds) ? body.classIds.map(String) : [];
+    const studentIds: string[] = Array.isArray(body.studentIds) ? body.studentIds.map(String) : [];
+
+    // Deduplicate recipients across classes + individual students
+    const recipientSet = new Set<string>();
+    for (const cid of classIds) {
+      ws.students.filter((s) => s.classId === cid).forEach((s) => recipientSet.add(s.id));
+    }
+    for (const sid of studentIds) {
+      if (ws.students.some((s) => s.id === sid)) {
+        recipientSet.add(sid);
+      }
+    }
+
+    if (recipientSet.size === 0) {
+      res.status(400).json({ error: 'Vui lòng chọn ít nhất một lớp hoặc một học sinh nhận bài.' });
+      return;
+    }
+
+    const openAt = body.openAt ? new Date(body.openAt).toISOString() : new Date().toISOString();
+    const closeAt = body.closeAt
+      ? new Date(body.closeAt).toISOString()
+      : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    if (new Date(closeAt).getTime() <= new Date(openAt).getTime()) {
+      res.status(400).json({ error: 'Giờ đóng bài phải sau giờ mở bài.' });
+      return;
+    }
+
+    const assignment: Assignment = {
+      id: generateId('asg'),
+      title: String(body.title || exam.title).trim(),
+      examId: exam.id,
+      classIds,
+      studentIds,
+      recipientIds: Array.from(recipientSet),
+      openAt,
+      closeAt,
+      durationMinutes: Math.max(1, Number(body.durationMinutes) || exam.durationMinutes || 90),
+      maxAttempts: Math.max(1, Number(body.maxAttempts) || exam.maxAttempts || 1),
+      showScorePolicy: body.showScorePolicy || 'after_submit',
+      showAnswerPolicy: body.showAnswerPolicy || 'after_close',
+      closedManually: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    ws.assignments.unshift(assignment);
+    persistIfReal(req.session!.mode);
+    res.status(201).json(assignment);
+  });
+
+  app.get('/api/teacher/assignments/:id/progress', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const exam = ws.exams.find((e) => e.id === asg.examId);
+    const rows = asg.recipientIds.map((sid) => {
+      const stu = ws.students.find((s) => s.id === sid);
+      const cls = ws.classrooms.find((c) => c.id === stu?.classId);
+      const subs = ws.submissions
+        .filter((sub) => sub.assignmentId === asg.id && sub.studentId === sid)
+        .sort((a, b) => b.attemptNumber - a.attemptNumber);
+      const latest = subs[0];
+
+      return {
+        studentId: sid,
+        studentCode: stu?.code || sid,
+        studentName: stu?.fullName || 'Học sinh đã xóa',
+        className: cls?.name || '—',
+        status: latest ? latest.status : 'not_started',
+        attemptCount: subs.length,
+        submission: latest || null,
+      };
+    });
+
+    res.json({ assignment: asg, exam: exam || null, rows });
+  });
+
+  app.post('/api/teacher/assignments/:id/close', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    asg.closedManually = true;
+    const exam = ws.exams.find((e) => e.id === asg.examId);
+    const now = new Date().toISOString();
+
+    // Auto-submit any currently in-progress attempts
+    ws.submissions.forEach((sub) => {
+      if (sub.assignmentId === asg.id && sub.status === 'in_progress') {
+        sub.status = 'submitted';
+        sub.submittedAt = now;
+        sub.submitReason = 'teacher_closed';
+        if (exam) {
+          const graded = gradeSubmission(exam, sub.answers, sub.essayScore);
+          sub.autoScore = graded.autoScore;
+          sub.totalScore = graded.totalScore;
+          sub.questionScores = graded.questionScores;
+        }
+      }
+    });
+
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true, assignment: asg });
+  });
+
+  app.post('/api/teacher/submissions/:id/grade-essay', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const sub = ws.submissions.find((s) => s.id === req.params.id);
+    if (!sub) {
+      res.status(404).json({ error: 'Không tìm thấy bài nộp.' });
+      return;
+    }
+    const exam = ws.exams.find((e) => e.id === sub.examId);
+    if (req.body?.essayScore !== undefined && req.body?.essayScore !== null && req.body?.essayScore !== '') {
+      sub.essayScore = Math.max(0, Number(req.body.essayScore));
+      sub.totalScore = round2(sub.autoScore + sub.essayScore);
+      if (exam && sub.totalScore > exam.maxScore) {
+        sub.totalScore = exam.maxScore;
+      }
+    }
+    if (req.body?.teacherFeedback !== undefined) {
+      sub.teacherFeedback = String(req.body.teacherFeedback);
+    }
+    if (req.body?.publishedToParent !== undefined) {
+      sub.publishedToParent = Boolean(req.body.publishedToParent);
+    }
+    persistIfReal(req.session!.mode);
+    res.json({ submission: sub });
+  });
+
+  // =========================================================================
+  // TEACHER: PARENT REPORTS
+  // =========================================================================
+  app.get('/api/teacher/reports', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const classId = String(req.query.classId || '');
+    const studentId = String(req.query.studentId || '');
+    const fromDate = String(req.query.fromDate || '');
+    const toDate = String(req.query.toDate || '');
+
+    const fromMs = fromDate ? new Date(`${fromDate}T00:00:00+07:00`).getTime() : 0;
+    const toMs = toDate ? new Date(`${toDate}T23:59:59+07:00`).getTime() : Number.MAX_SAFE_INTEGER;
+
+    let students = ws.students;
+    if (classId && classId !== 'all') {
+      students = students.filter((s) => s.classId === classId);
+    }
+    if (studentId && studentId !== 'all') {
+      students = students.filter((s) => s.id === studentId);
+    }
+
+    const reportCards = students.map((stu) => {
+      const cls = ws.classrooms.find((c) => c.id === stu.classId);
+      const assigned = ws.assignments.filter((a) => {
+        if (!a.recipientIds.includes(stu.id)) return false;
+        const openMs = new Date(a.openAt).getTime();
+        return openMs >= fromMs && openMs <= toMs;
+      });
+
+      const items = assigned.map((asg) => {
+        const sub = ws.submissions
+          .filter((s) => s.assignmentId === asg.id && s.studentId === stu.id && s.status === 'submitted')
+          .sort((a, b) => b.attemptNumber - a.attemptNumber)[0];
+        return {
+          assignmentId: asg.id,
+          assignmentTitle: asg.title,
+          openAt: asg.openAt,
+          submittedAt: sub?.submittedAt || null,
+          score: sub ? sub.totalScore : null,
+          maxScore: sub?.maxScore || 10,
+          status: sub ? 'Đã nộp' : 'Chưa nộp',
+          publishedToParent: sub?.publishedToParent || false,
+          submissionId: sub?.id || null,
+        };
+      });
+
+      const submittedItems = items.filter((i) => i.status === 'Đã nộp');
+      const scoredItems = submittedItems.filter((i) => typeof i.score === 'number');
+      const avgScore =
+        scoredItems.length > 0
+          ? round2(
+              scoredItems.reduce((acc, i) => acc + ((i.score ?? 0) / (i.maxScore || 10)) * 10, 0) /
+                scoredItems.length,
+            )
+          : null;
+
+      const savedReport = ws.parentReports.find((r) => r.studentId === stu.id) || null;
+
+      return {
+        studentId: stu.id,
+        studentCode: stu.code,
+        studentName: stu.fullName,
+        className: cls?.name || '—',
+        parentName: stu.parentName || '—',
+        parentUsername: stu.parentUsername,
+        assignedCount: assigned.length,
+        submittedCount: submittedItems.length,
+        missingCount: assigned.length - submittedItems.length,
+        averageScore: avgScore,
+        items,
+        teacherComment: savedReport?.teacherComment || '',
+        published: savedReport?.published || false,
+        publishedAt: savedReport?.publishedAt || null,
+      };
+    });
+
+    res.json({ reports: reportCards });
+  });
+
+  app.post('/api/teacher/reports/save', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const studentId = String(req.body?.studentId || '').trim();
+    const stu = ws.students.find((s) => s.id === studentId);
+    if (!stu) {
+      res.status(404).json({ error: 'Không tìm thấy học sinh.' });
+      return;
+    }
+    const teacherComment = String(req.body?.teacherComment || '');
+    const published = Boolean(req.body?.published);
+    const fromDate = String(req.body?.fromDate || '');
+    const toDate = String(req.body?.toDate || '');
+    const now = new Date().toISOString();
+
+    let report = ws.parentReports.find((r) => r.studentId === studentId);
+    if (!report) {
+      report = {
+        id: generateId('rep'),
+        studentId,
+        fromDate,
+        toDate,
+        teacherComment,
+        published,
+        publishedAt: published ? now : undefined,
+        createdAt: now,
+      };
+      ws.parentReports.push(report);
+    } else {
+      report.fromDate = fromDate || report.fromDate;
+      report.toDate = toDate || report.toDate;
+      report.teacherComment = teacherComment;
+      report.published = published;
+      if (published) report.publishedAt = now;
+    }
+
+    // When publishing the report for this student, also mark their submitted scores visible to their parent
+    if (published) {
+      ws.submissions.forEach((s) => {
+        if (s.studentId === studentId && s.status === 'submitted') {
+          s.publishedToParent = true;
+        }
+      });
+    }
+
+    persistIfReal(req.session!.mode);
+    res.json({ report });
+  });
+
+  // =========================================================================
+  // TEACHER: ACCOUNT & SETTINGS & CLOUD SYNC SNAPSHOT
+  // =========================================================================
+  app.get('/api/teacher/account', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const realWs = getWorkspace('real');
+    res.json({
+      profile: {
+        username: ws.teacher.username,
+        displayName: ws.teacher.displayName,
+        email: ws.teacher.email,
+        ownerVerified: ws.teacher.ownerVerified,
+        demoEnabled: realWs.teacher.demoEnabled,
+        cloudSyncedAt: ws.teacher.cloudSyncedAt,
+      },
+      mode: req.session!.mode,
+    });
+  });
+
+  app.put('/api/teacher/account', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const realWs = getWorkspace('real');
+    if (req.body?.displayName) ws.teacher.displayName = String(req.body.displayName).trim();
+    if (req.body?.email) ws.teacher.email = String(req.body.email).trim();
+    if (typeof req.body?.demoEnabled === 'boolean') {
+      realWs.teacher.demoEnabled = req.body.demoEnabled;
+      persistIfReal('real');
+    }
+    if (req.body?.cloudSyncedAt) {
+      ws.teacher.cloudSyncedAt = String(req.body.cloudSyncedAt);
+    }
+    persistIfReal(req.session!.mode);
+    res.json({
+      profile: {
+        username: ws.teacher.username,
+        displayName: ws.teacher.displayName,
+        email: ws.teacher.email,
+        ownerVerified: ws.teacher.ownerVerified,
+        demoEnabled: realWs.teacher.demoEnabled,
+        cloudSyncedAt: ws.teacher.cloudSyncedAt,
+      },
+    });
+  });
+
+  app.post('/api/teacher/account/change-password', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    if (newPassword.length < 6) {
+      res.status(400).json({ error: 'Mật khẩu mới cần ít nhất 6 ký tự.' });
+      return;
+    }
+    const envPass = req.session!.mode === 'real' ? process.env.TEACHER_ADMIN_PASSCODE?.trim() : '';
+    const valid =
+      (envPass && currentPassword === envPass) || verifySecret(currentPassword, ws.teacher.passwordHash);
+    if (!valid) {
+      res.status(401).json({ error: 'Mật khẩu hiện tại không đúng.' });
+      return;
+    }
+    ws.teacher.passwordHash = hashSecret(newPassword);
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true });
+  });
+
+  // Safe snapshot for client-side Firebase Firestore backup/sync (never includes password/PIN hashes!)
+  app.get('/api/teacher/cloud-sync/export', requireRole('teacher'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    res.json({
+      mode: req.session!.mode,
+      exportedAt: new Date().toISOString(),
+      schoolYears: ws.schoolYears,
+      classrooms: ws.classrooms,
+      students: ws.students,
+      exams: ws.exams,
+      assignments: ws.assignments,
+      submissions: ws.submissions,
+      parentReports: ws.parentReports,
+    });
+  });
+
+  // =========================================================================
+  // STUDENT ROUTES (Strictly isolated to req.session.studentId)
+  // =========================================================================
+  app.get('/api/student/assignments', requireRole('student'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const sid = req.session!.studentId!;
+    const nowMs = Date.now();
+
+    const myAssignments = ws.assignments
+      .filter((a) => a.recipientIds.includes(sid))
+      .map((asg) => {
+        const exam = ws.exams.find((e) => e.id === asg.examId);
+        const mySubs = ws.submissions
+          .filter((s) => s.assignmentId === asg.id && s.studentId === sid)
+          .sort((a, b) => b.attemptNumber - a.attemptNumber);
+
+        // Auto-close any expired in_progress submission
+        for (const sub of mySubs) {
+          if (sub.status === 'in_progress' && (nowMs >= new Date(sub.deadlineAt).getTime() || asg.closedManually)) {
+            sub.status = 'submitted';
+            sub.submittedAt = new Date().toISOString();
+            sub.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
+            if (exam) {
+              const graded = gradeSubmission(exam, sub.answers, sub.essayScore);
+              sub.autoScore = graded.autoScore;
+              sub.totalScore = graded.totalScore;
+              sub.questionScores = graded.questionScores;
+            }
+            persistIfReal(req.session!.mode);
+          }
+        }
+
+        const activeAttempt = mySubs.find((s) => s.status === 'in_progress') || null;
+        const submittedAttempts = mySubs.filter((s) => s.status === 'submitted');
+        const latestSubmitted = submittedAttempts[0] || null;
+        const attemptsRemaining = Math.max(0, asg.maxAttempts - submittedAttempts.length);
+        const isOpen =
+          !asg.closedManually &&
+          nowMs >= new Date(asg.openAt).getTime() &&
+          nowMs <= new Date(asg.closeAt).getTime();
+
+        return {
+          id: asg.id,
+          title: asg.title,
+          examTitle: exam?.title || asg.title,
+          grade: exam?.grade || 12,
+          category: exam?.category || 'Bài tập về nhà',
+          source: exam?.source || 'manual',
+          questionCount: exam?.questions.length || 0,
+          openAt: asg.openAt,
+          closeAt: asg.closeAt,
+          durationMinutes: asg.durationMinutes,
+          maxAttempts: asg.maxAttempts,
+          attemptsUsed: submittedAttempts.length,
+          attemptsRemaining,
+          isOpen,
+          closedManually: asg.closedManually,
+          activeSubmissionId: activeAttempt?.id || null,
+          activeDeadlineAt: activeAttempt?.deadlineAt || null,
+          latestSubmission: latestSubmitted
+            ? {
+                id: latestSubmitted.id,
+                submittedAt: latestSubmitted.submittedAt,
+                submitReason: latestSubmitted.submitReason,
+                canSeeScore: canStudentSeeScore(asg, latestSubmitted),
+                canSeeAnswers: canStudentSeeAnswers(asg, latestSubmitted),
+                score: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.totalScore : null,
+                maxScore: latestSubmitted.maxScore,
+              }
+            : null,
+        };
+      });
+
+    res.json({ assignments: myAssignments, serverTime: new Date().toISOString() });
+  });
+
+  app.post('/api/student/assignments/:id/start', requireRole('student'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const sid = req.session!.studentId!;
+    const asg = ws.assignments.find((a) => a.id === req.params.id && a.recipientIds.includes(sid));
+    if (!asg) {
+      res.status(403).json({ error: 'Bạn không được giao bài tập này.' });
+      return;
+    }
+    const exam = ws.exams.find((e) => e.id === asg.examId);
+    if (!exam) {
+      res.status(404).json({ error: 'Đề bài không còn tồn tại.' });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const mySubs = ws.submissions.filter((s) => s.assignmentId === asg.id && s.studentId === sid);
+
+    // Resume existing in-progress attempt if valid
+    const existingActive = mySubs.find((s) => s.status === 'in_progress');
+    if (existingActive) {
+      if (nowMs >= new Date(existingActive.deadlineAt).getTime() || asg.closedManually) {
+        existingActive.status = 'submitted';
+        existingActive.submittedAt = new Date().toISOString();
+        existingActive.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
+        const graded = gradeSubmission(exam, existingActive.answers, existingActive.essayScore);
+        existingActive.autoScore = graded.autoScore;
+        existingActive.totalScore = graded.totalScore;
+        existingActive.questionScores = graded.questionScores;
+        persistIfReal(req.session!.mode);
+        res.status(409).json({ error: 'Lượt làm bài trước đã hết giờ và được hệ thống tự động nộp.', expired: true });
+        return;
+      }
+      res.json({
+        submission: existingActive,
+        exam: sanitizeExamForStudent(exam, false),
+        assignment: asg,
+        serverTime: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (asg.closedManually || nowMs > new Date(asg.closeAt).getTime()) {
+      res.status(400).json({ error: 'Đợt giao bài này đã đóng.' });
+      return;
+    }
+    if (nowMs < new Date(asg.openAt).getTime()) {
+      res.status(400).json({ error: 'Chưa đến giờ mở bài.' });
+      return;
+    }
+    const submittedCount = mySubs.filter((s) => s.status === 'submitted').length;
+    if (submittedCount >= asg.maxAttempts) {
+      res.status(400).json({ error: 'Bạn đã hết lượt làm bài cho đợt giao này.' });
+      return;
+    }
+
+    // Server-authoritative deadline = min(now + durationMinutes, assignment.closeAt)
+    const durationDeadline = nowMs + asg.durationMinutes * 60 * 1000;
+    const closeDeadline = new Date(asg.closeAt).getTime();
+    const finalDeadlineMs = Math.min(durationDeadline, closeDeadline);
+
+    const sub: Submission = {
+      id: generateId('sub'),
+      assignmentId: asg.id,
+      examId: exam.id,
+      studentId: sid,
+      attemptNumber: submittedCount + 1,
+      status: 'in_progress',
+      startedAt: new Date(nowMs).toISOString(),
+      deadlineAt: new Date(finalDeadlineMs).toISOString(),
+      answers: {},
+      flaggedQuestionIds: [],
+      autoScore: 0,
+      essayScore: null,
+      totalScore: null,
+      maxScore: exam.maxScore || 10,
+      publishedToParent: false,
+    };
+
+    ws.submissions.push(sub);
+    persistIfReal(req.session!.mode);
+
+    res.status(201).json({
+      submission: sub,
+      exam: sanitizeExamForStudent(exam, false),
+      assignment: asg,
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/student/submissions/:id/save-answer', requireRole('student'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const sid = req.session!.studentId!;
+    const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
+    if (!sub) {
+      res.status(403).json({ error: 'Không tìm thấy lượt làm bài hợp lệ.' });
+      return;
+    }
+    if (sub.status === 'submitted') {
+      res.status(409).json({ error: 'Bài làm đã được nộp và khóa.', alreadySubmitted: true });
+      return;
+    }
+    const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
+    const exam = ws.exams.find((e) => e.id === sub.examId);
+    const nowMs = Date.now();
+
+    if (nowMs > new Date(sub.deadlineAt).getTime() + 3000 || asg?.closedManually) {
+      sub.status = 'submitted';
+      sub.submittedAt = new Date().toISOString();
+      sub.submitReason = asg?.closedManually ? 'teacher_closed' : 'timeout';
+      if (exam) {
+        const graded = gradeSubmission(exam, sub.answers, sub.essayScore);
+        sub.autoScore = graded.autoScore;
+        sub.totalScore = graded.totalScore;
+        sub.questionScores = graded.questionScores;
+      }
+      persistIfReal(req.session!.mode);
+      res.status(409).json({ error: 'Đã hết thời gian làm bài. Hệ thống đã tự động nộp bài.', autoSubmitted: true });
+      return;
+    }
+
+    if (req.body?.answers && typeof req.body.answers === 'object') {
+      sub.answers = { ...sub.answers, ...req.body.answers };
+    }
+    if (Array.isArray(req.body?.flaggedQuestionIds)) {
+      sub.flaggedQuestionIds = req.body.flaggedQuestionIds.map(String);
+    }
+
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true, savedAt: new Date().toISOString(), serverTime: new Date().toISOString() });
+  });
+
+  app.post('/api/student/submissions/:id/submit', requireRole('student'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const sid = req.session!.studentId!;
+    const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
+    if (!sub) {
+      res.status(403).json({ error: 'Không tìm thấy lượt làm bài hợp lệ.' });
+      return;
+    }
+    const asg = ws.assignments.find((a) => a.id === sub.assignmentId)!;
+    const exam = ws.exams.find((e) => e.id === sub.examId)!;
+
+    // Idempotent: never create duplicate submission for same attempt
+    if (sub.status === 'submitted') {
+      res.json({
+        alreadySubmitted: true,
+        submission: {
+          ...sub,
+          totalScore: canStudentSeeScore(asg, sub) ? sub.totalScore : null,
+          autoScore: canStudentSeeScore(asg, sub) ? sub.autoScore : null,
+        },
+        canSeeScore: canStudentSeeScore(asg, sub),
+        canSeeAnswers: canStudentSeeAnswers(asg, sub),
+      });
+      return;
+    }
+
+    if (req.body?.answers && typeof req.body.answers === 'object') {
+      sub.answers = { ...sub.answers, ...req.body.answers };
+    }
+
+    const validReasons: SubmitReason[] = ['manual', 'timeout', 'tab_switch', 'teacher_closed'];
+    const reqReason = validReasons.includes(req.body?.reason) ? (req.body.reason as SubmitReason) : 'manual';
+    const isPastDeadline = Date.now() > new Date(sub.deadlineAt).getTime() + 2000;
+
+    sub.status = 'submitted';
+    sub.submittedAt = new Date().toISOString();
+    sub.submitReason = isPastDeadline && reqReason === 'manual' ? 'timeout' : reqReason;
+
+    const graded = gradeSubmission(exam, sub.answers, sub.essayScore);
+    sub.autoScore = graded.autoScore;
+    sub.totalScore = graded.totalScore;
+    sub.questionScores = graded.questionScores;
+
+    persistIfReal(req.session!.mode);
+
+    const showScore = canStudentSeeScore(asg, sub);
+    const showAns = canStudentSeeAnswers(asg, sub);
+    res.json({
+      ok: true,
+      submission: {
+        ...sub,
+        totalScore: showScore ? sub.totalScore : null,
+        autoScore: showScore ? sub.autoScore : null,
+      },
+      canSeeScore: showScore,
+      canSeeAnswers: showAns,
+      exam: showAns ? sanitizeExamForStudent(exam, true) : undefined,
+    });
+  });
+
+  app.get('/api/student/submissions/:id/review', requireRole('student'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const sid = req.session!.studentId!;
+    const sub = ws.submissions.find((s) => s.id === req.params.id);
+    if (!sub || sub.studentId !== sid) {
+      res.status(403).json({ error: 'Bạn không có quyền xem bài làm này.' });
+      return;
+    }
+    const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
+    const exam = ws.exams.find((e) => e.id === sub.examId);
+    if (!asg || !exam) {
+      res.status(404).json({ error: 'Không tìm thấy thông tin bài kiểm tra.' });
+      return;
+    }
+    const showScore = canStudentSeeScore(asg, sub);
+    const showAns = canStudentSeeAnswers(asg, sub);
+    res.json({
+      submission: {
+        ...sub,
+        totalScore: showScore ? sub.totalScore : null,
+        autoScore: showScore ? sub.autoScore : null,
+      },
+      canSeeScore: showScore,
+      canSeeAnswers: showAns,
+      exam: sanitizeExamForStudent(exam, showAns),
+      assignmentTitle: asg.title,
+    });
+  });
+
+  // =========================================================================
+  // PARENT ROUTES (Strictly locked to own child's published data ONLY)
+  // =========================================================================
+  app.get('/api/parent/overview', requireRole('parent'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const ownStudentId = req.session!.studentId!;
+
+    // Block any URL query tampering attempting to inspect another student
+    if (req.query.studentId && String(req.query.studentId) !== ownStudentId) {
+      res.status(403).json({ error: 'Phụ huynh chỉ được phép xem dữ liệu của chính con mình.' });
+      return;
+    }
+
+    const stu = ws.students.find((s) => s.id === ownStudentId);
+    if (!stu) {
+      res.status(404).json({ error: 'Không tìm thấy hồ sơ học sinh liên kết.' });
+      return;
+    }
+    const cls = ws.classrooms.find((c) => c.id === stu.classId);
+    const report = ws.parentReports.find((r) => r.studentId === ownStudentId && r.published) || null;
+
+    const assigned = ws.assignments.filter((a) => a.recipientIds.includes(ownStudentId));
+    const results = assigned.map((asg) => {
+      const sub = ws.submissions
+        .filter((s) => s.assignmentId === asg.id && s.studentId === ownStudentId && s.status === 'submitted')
+        .sort((a, b) => b.attemptNumber - a.attemptNumber)[0];
+
+      // Parent only sees score if publishedToParent OR published report exists!
+      const canSee = Boolean(sub && (sub.publishedToParent || report?.published));
+      return {
+        assignmentId: asg.id,
+        assignmentTitle: asg.title,
+        openAt: asg.openAt,
+        closeAt: asg.closeAt,
+        status: sub ? 'Đã nộp' : 'Chưa nộp',
+        submittedAt: sub?.submittedAt || null,
+        score: canSee && sub ? sub.totalScore : null,
+        maxScore: sub?.maxScore || 10,
+        published: canSee,
+        teacherFeedback: canSee ? sub?.teacherFeedback || '' : '',
+      };
+    });
+
+    const publishedScores = results.filter((r) => r.published && typeof r.score === 'number');
+    const avgScore =
+      publishedScores.length > 0
+        ? round2(
+            publishedScores.reduce((acc, r) => acc + ((r.score ?? 0) / (r.maxScore || 10)) * 10, 0) /
+              publishedScores.length,
+          )
+        : null;
+
+    res.json({
+      student: {
+        id: stu.id,
+        code: stu.code,
+        fullName: stu.fullName,
+        className: cls?.name || '—',
+        parentName: stu.parentName,
+      },
+      summary: {
+        assignedCount: assigned.length,
+        submittedCount: results.filter((r) => r.status === 'Đã nộp').length,
+        missingCount: results.filter((r) => r.status === 'Chưa nộp').length,
+        averageScore: avgScore,
+      },
+      publishedReport: report,
+      results,
+    });
+  });
+
+  // Explicit guard against direct ID URL tampering by parent
+  app.get('/api/parent/student/:studentId', requireRole('parent'), (req: AuthedRequest, res) => {
+    if (req.params.studentId !== req.session!.studentId) {
+      res.status(403).json({ error: 'Truy cập bị từ chối: Phụ huynh không được phép xem hồ sơ học sinh khác.' });
+      return;
+    }
+    res.redirect('/api/parent/overview');
+  });
+
+  // =========================================================================
+  // VITE MIDDLEWARE (DEV) OR STATIC DIST (PROD)
+  // =========================================================================
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`HỆ THỐNG QUẢN LÝ LỚP HỌC & ÔN LUYỆN TOÁN THPT server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

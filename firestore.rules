@@ -1,0 +1,110 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwnerAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'pqcuong.dhstoan@gmail.com';
+    }
+
+    function isValidTeacherSummary(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'email',
+          'displayName',
+          'schoolYearsCount',
+          'classroomsCount',
+          'studentsCount',
+          'examsCount',
+          'assignmentsCount',
+          'submissionsCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'email',
+          'displayName',
+          'schoolYearsCount',
+          'classroomsCount',
+          'studentsCount',
+          'examsCount',
+          'assignmentsCount',
+          'submissionsCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.email is string && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.schoolYearsCount is int && data.schoolYearsCount >= 0 && data.schoolYearsCount <= 1000
+        && data.classroomsCount is int && data.classroomsCount >= 0 && data.classroomsCount <= 10000
+        && data.studentsCount is int && data.studentsCount >= 0 && data.studentsCount <= 100000
+        && data.examsCount is int && data.examsCount >= 0 && data.examsCount <= 50000
+        && data.assignmentsCount is int && data.assignmentsCount >= 0 && data.assignmentsCount <= 50000
+        && data.submissionsCount is int && data.submissionsCount >= 0 && data.submissionsCount <= 500000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /teachers/{teacherUid} {
+      allow get: if isVerifiedUser() && isValidId(teacherUid) && (request.auth.uid == teacherUid || isOwnerAdmin());
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(teacherUid)
+        && request.auth.uid == teacherUid
+        && isOwnerAdmin()
+        && isValidTeacherSummary(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(teacherUid)
+        && isValidTeacherSummary(incoming())
+        && (request.auth.uid == teacherUid && isOwnerAdmin())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email',
+          'displayName',
+          'schoolYearsCount',
+          'classroomsCount',
+          'studentsCount',
+          'examsCount',
+          'assignmentsCount',
+          'submissionsCount',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+  }
+}

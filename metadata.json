@@ -1,0 +1,8 @@
+{
+  "name": "HỆ THỐNG QUẢN LÝ LỚP HỌC & ÔN LUYỆN TOÁN THPT",
+  "description": "Hệ thống quản lý lớp học, soạn đề và giao bài Toán THPT khối 10, 11, 12 dành cho giáo viên, học sinh và phụ huynh; kết nối danh sách lớp trực tuyến từ Google Sheet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

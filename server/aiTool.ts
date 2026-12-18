@@ -1,0 +1,212 @@
+import { GoogleGenAI } from '@google/genai';
+import type { DifficultyLevel, GradeLevel, Question } from '../src/types.ts';
+import { generateId } from './cryptoUtils.ts';
+
+export interface AiExamGenerateRequest {
+  grade: GradeLevel;
+  topic: string;
+  difficulty: DifficultyLevel;
+  mcqCount: number;
+  trueFalseCount: number;
+  shortAnswerCount: number;
+  essayCount: number;
+  customInstructions?: string;
+}
+
+export interface AiExamGenerateResult {
+  title: string;
+  grade: GradeLevel;
+  topic: string;
+  difficulty: DifficultyLevel;
+  questions: Question[];
+}
+
+export function buildTeacherPromptText(req: AiExamGenerateRequest): string {
+  const parts = [
+    `Hãy soạn 01 đề Toán THPT lớp ${req.grade} bằng tiếng Việt chuẩn chương trình GDPT 2018.`,
+    `- Chủ đề trọng tâm: ${req.topic}`,
+    `- Mức độ chung: ${req.difficulty}`,
+    `- Cơ cấu câu hỏi:`,
+    `  + Trắc nghiệm nhiều lựa chọn (A, B, C, D): ${req.mcqCount} câu`,
+    `  + Trắc nghiệm đúng/sai (mỗi câu 4 ý a, b, c, d): ${req.trueFalseCount} câu`,
+    `  + Trả lời ngắn (kết quả số hoặc biểu thức ngắn): ${req.shortAnswerCount} câu`,
+    `  + Tự luận: ${req.essayCount} câu`,
+  ];
+  if (req.customInstructions?.trim()) {
+    parts.push(`- Yêu cầu riêng của giáo viên: ${req.customInstructions.trim()}`);
+  }
+  parts.push(
+    '- Viết công thức Toán bằng LaTeX đặt trong dấu $...$ (ví dụ: $x^2 - 4x + 3 = 0$, $\\int_0^1 x^2\\,dx$).',
+    '- Kèm đầy đủ đáp án chính xác và lời giải chi tiết cho từng câu để giáo viên duyệt.',
+    '- Không đảo thứ tự câu hoặc phương án.',
+  );
+  return parts.join('\n');
+}
+
+export const GEMINI_FALLBACK_ORDER = [
+  'gemini-3-flash-preview',
+  'gemini-3-pro-preview',
+  'gemini-2.5-flash',
+] as const;
+export const DEFAULT_GEMINI_MODEL = GEMINI_FALLBACK_ORDER[0];
+
+export interface GeminiCallOptions {
+  /** API key supplied by the teacher's browser (takes priority over env). */
+  apiKey?: string;
+  /** Preferred model; remaining models are tried automatically on failure. */
+  model?: string;
+}
+
+/**
+ * Standalone teacher-only server-side Gemini generator.
+ * NEVER sends student lists, names, classes, or scores.
+ * Key priority: key sent by the user (localStorage on their browser) > GEMINI_API_KEY env.
+ * On any API error the next model in the chain is tried immediately; if all fail the
+ * original error text of the last attempt is surfaced unchanged.
+ */
+export async function generateExamWithGemini(
+  req: AiExamGenerateRequest,
+  options: GeminiCallOptions = {},
+): Promise<AiExamGenerateResult> {
+  const envKey = process.env.GEMINI_API_KEY;
+  const apiKey =
+    options.apiKey?.trim() || (envKey && envKey !== 'MY_GEMINI_API_KEY' ? envKey : '');
+  if (!apiKey) {
+    throw new Error(
+      'Chưa có API key Gemini. Bấm "Settings (API Key)" trên thanh đầu trang để nhập key (lấy tại https://aistudio.google.com/api-keys). Hoặc bấm "Sao chép yêu cầu" để dùng ở công cụ AI riêng rồi dán kết quả vào mục "Dán đề AI".',
+    );
+  }
+
+  const preferred = (GEMINI_FALLBACK_ORDER as readonly string[]).includes(options.model || '')
+    ? (options.model as string)
+    : DEFAULT_GEMINI_MODEL;
+  const chain = [preferred, ...GEMINI_FALLBACK_ORDER.filter((m) => m !== preferred)];
+
+  let lastError: unknown = null;
+  for (const model of chain) {
+    try {
+      return await generateWithModel(apiKey, model, req);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError || 'Lỗi không xác định từ Gemini.'));
+}
+
+async function generateWithModel(
+  apiKey: string,
+  model: string,
+  req: AiExamGenerateRequest,
+): Promise<AiExamGenerateResult> {
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const promptText = buildTeacherPromptText(req);
+
+  const interaction = await ai.interactions.create({
+    model,
+    system_instruction:
+      'Bạn là trợ lý chuyên môn Toán THPT Việt Nam dành riêng cho giáo viên soạn đề. ' +
+      'Trả về JSON đúng cấu trúc yêu cầu, tiếng Việt chuẩn xác, công thức Toán dùng LaTeX đặt trong $...$, ' +
+      'kiểm tra kỹ tính chính xác của đáp án và lời giải. Không chứa thông tin cá nhân hay học sinh.',
+    input: promptText,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Tên đề kiểm tra tiếng Việt' },
+          questions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                type: {
+                  type: 'string',
+                  enum: ['mcq', 'true_false', 'short_answer', 'essay'],
+                },
+                prompt: { type: 'string' },
+                options: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      key: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+                      text: { type: 'string' },
+                    },
+                    required: ['key', 'text'],
+                  },
+                },
+                subItems: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      key: { type: 'string', enum: ['a', 'b', 'c', 'd'] },
+                      text: { type: 'string' },
+                      correct: { type: 'boolean' },
+                    },
+                    required: ['key', 'text', 'correct'],
+                  },
+                },
+                correctAnswer: { type: 'string' },
+                solution: { type: 'string' },
+                points: { type: 'number' },
+                difficulty: {
+                  type: 'string',
+                  enum: ['Nhận biết', 'Thông hiểu', 'Vận dụng', 'Vận dụng cao'],
+                },
+              },
+              required: ['type', 'prompt', 'solution', 'points'],
+            },
+          },
+        },
+        required: ['title', 'questions'],
+      },
+    },
+  });
+
+  const rawText = interaction.output_text?.trim();
+  if (!rawText) {
+    throw new Error('Gemini không trả về nội dung đề. Vui lòng thử lại.');
+  }
+
+  const parsed = JSON.parse(rawText) as { title?: string; questions?: any[] };
+  const totalCount = Math.max(1, (parsed.questions || []).length);
+  const defaultPts = Math.round((10 / totalCount) * 100) / 100;
+
+  const questions: Question[] = (parsed.questions || []).map((q, idx) => ({
+    id: generateId('q_ai'),
+    number: idx + 1,
+    section:
+      q.type === 'mcq'
+        ? 'Phần I. Trắc nghiệm'
+        : q.type === 'true_false'
+          ? 'Phần II. Đúng / Sai'
+          : q.type === 'short_answer'
+            ? 'Phần III. Trả lời ngắn'
+            : 'Phần IV. Tự luận',
+    type: q.type,
+    prompt: String(q.prompt || ''),
+    options: q.type === 'mcq' ? q.options : undefined,
+    subItems: q.type === 'true_false' ? q.subItems : undefined,
+    correctAnswer: q.type === 'mcq' || q.type === 'short_answer' ? String(q.correctAnswer || '') : undefined,
+    solution: String(q.solution || ''),
+    points: typeof q.points === 'number' && q.points > 0 ? q.points : defaultPts,
+    difficulty: (q.difficulty as DifficultyLevel) || req.difficulty,
+    topic: req.topic,
+    answerApproved: false, // Teacher MUST review and approve before grading!
+  }));
+
+  return {
+    title: parsed.title || `Đề Toán ${req.grade} - ${req.topic}`,
+    grade: req.grade,
+    topic: req.topic,
+    difficulty: req.difficulty,
+    questions,
+  };
+}

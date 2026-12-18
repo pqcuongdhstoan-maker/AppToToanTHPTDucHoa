@@ -1,0 +1,235 @@
+export type Role = 'teacher' | 'student' | 'parent';
+export type WorkspaceMode = 'demo' | 'real';
+export type GradeLevel = 10 | 11 | 12;
+
+export type DifficultyLevel = 'Nhận biết' | 'Thông hiểu' | 'Vận dụng' | 'Vận dụng cao';
+
+export const DIFFICULTY_LEVELS: DifficultyLevel[] = [
+  'Nhận biết',
+  'Thông hiểu',
+  'Vận dụng',
+  'Vận dụng cao',
+];
+
+export const MATH_TOPICS: string[] = [
+  'Hàm số & Đạo hàm',
+  'Mũ & Logarit',
+  'Nguyên hàm & Tích phân',
+  'Số phức',
+  'Hình học không gian & Oxyz',
+  'Tổ hợp & Xác suất',
+  'Lượng giác',
+  'Phương trình & Bất phương trình',
+  'Dãy số & Cấp số',
+  'Số học & Đại số cơ bản',
+  'Tổng hợp ôn thi',
+];
+
+export const EXAM_CATEGORIES = [
+  'Bài tập về nhà',
+  'Kiểm tra 15 phút',
+  'Kiểm tra 1 tiết',
+  'Đề ôn tập',
+  'Đề thi thử',
+] as const;
+
+export type ExamCategory = (typeof EXAM_CATEGORIES)[number];
+
+export type QuestionType = 'mcq' | 'true_false' | 'short_answer' | 'essay';
+
+export interface McqOption {
+  key: 'A' | 'B' | 'C' | 'D';
+  text: string;
+}
+
+export interface TrueFalseSubItem {
+  key: 'a' | 'b' | 'c' | 'd';
+  text: string;
+  correct?: boolean;
+  points?: number;
+}
+
+export interface Question {
+  id: string;
+  number: number;
+  section?: string;
+  type: QuestionType;
+  prompt: string;
+  imageDataUrl?: string;
+  options?: McqOption[];
+  subItems?: TrueFalseSubItem[];
+  correctAnswer?: string;
+  solution?: string;
+  points: number;
+  difficulty?: DifficultyLevel;
+  topic?: string;
+  answerApproved: boolean;
+  uncertainScan?: boolean;
+}
+
+export interface PdfRedactionBox {
+  id: string;
+  page: number; // 1-indexed
+  x: number; // 0..1 normalized
+  y: number; // 0..1 normalized
+  w: number; // 0..1 normalized
+  h: number; // 0..1 normalized
+}
+
+export interface Exam {
+  id: string;
+  title: string;
+  grade: GradeLevel;
+  category: ExamCategory;
+  source: 'manual' | 'ai' | 'pdf';
+  difficulty: DifficultyLevel;
+  topic: string;
+  durationMinutes: number;
+  maxAttempts: number;
+  maxScore: number;
+  status: 'draft' | 'published';
+  pdfMode?: 'general_essay' | 'answer_sheet';
+  pdfOriginalFileId?: string;
+  pdfStudentFileId?: string;
+  pdfPageCount?: number;
+  pdfStudentPreviewConfirmed?: boolean;
+  pdfRedactions?: PdfRedactionBox[];
+  pdfExcludedPages?: number[];
+  questions: Question[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SchoolYear {
+  id: string;
+  name: string;
+  createdAt: string;
+}
+
+export interface Classroom {
+  id: string;
+  name: string;
+  grade: GradeLevel;
+  schoolYearId: string;
+  createdAt: string;
+}
+
+export interface StudentRecord {
+  id: string;
+  code: string;
+  fullName: string;
+  classId: string;
+  parentName: string;
+  parentPhone?: string;
+  studentUsername: string;
+  parentUsername: string;
+  studentLocked: boolean;
+  parentLocked: boolean;
+  createdAt: string;
+}
+
+export type ScoreVisibilityPolicy = 'after_submit' | 'after_close' | 'teacher_publish';
+export type AnswerVisibilityPolicy = 'never' | 'after_submit' | 'after_close' | 'teacher_publish';
+
+export interface Assignment {
+  id: string;
+  title: string;
+  examId: string;
+  classIds: string[];
+  studentIds: string[];
+  recipientIds: string[];
+  openAt: string; // ISO
+  closeAt: string; // ISO
+  durationMinutes: number;
+  maxAttempts: number;
+  showScorePolicy: ScoreVisibilityPolicy;
+  showAnswerPolicy: AnswerVisibilityPolicy;
+  closedManually: boolean;
+  createdAt: string;
+}
+
+export interface SubmissionAnswerValue {
+  choice?: string; // 'A'|'B'|'C'|'D'
+  tf?: Partial<Record<'a' | 'b' | 'c' | 'd', boolean>>;
+  shortText?: string;
+  essayText?: string;
+  attachmentName?: string;
+  attachmentDataUrl?: string;
+}
+
+export type SubmitReason = 'manual' | 'timeout' | 'tab_switch' | 'teacher_closed';
+
+export interface Submission {
+  id: string;
+  assignmentId: string;
+  examId: string;
+  studentId: string;
+  attemptNumber: number;
+  status: 'in_progress' | 'submitted';
+  startedAt: string;
+  deadlineAt: string;
+  submittedAt?: string;
+  submitReason?: SubmitReason;
+  answers: Record<string, SubmissionAnswerValue>;
+  flaggedQuestionIds?: string[];
+  autoScore: number;
+  essayScore: number | null;
+  totalScore: number | null;
+  maxScore: number;
+  questionScores?: Record<string, number>;
+  teacherFeedback?: string;
+  publishedToParent: boolean;
+}
+
+export interface ParentReport {
+  id: string;
+  studentId: string;
+  fromDate: string;
+  toDate: string;
+  teacherComment: string;
+  published: boolean;
+  publishedAt?: string;
+  createdAt: string;
+}
+
+export interface TeacherProfile {
+  username: string;
+  displayName: string;
+  email: string;
+  ownerVerified: boolean;
+  demoEnabled: boolean;
+  cloudSyncedAt?: string;
+}
+
+export interface AuthSession {
+  token: string;
+  role: Role;
+  mode: WorkspaceMode;
+  username: string;
+  displayName: string;
+  studentId?: string;
+  classId?: string;
+  studentName?: string;
+}
+
+export interface DemoAccountInfo {
+  role: Role;
+  label: string;
+  username: string;
+  pin: string;
+  description: string;
+}
+
+export interface DashboardStats {
+  classCount: number;
+  studentCount: number;
+  examCount: number;
+  assignmentCount: number;
+  submissionCount: number;
+  averageScore: number;
+  pendingCount: number;
+  examsByGrade: Record<GradeLevel, number>;
+  scoreDistribution: { range: string; count: number }[];
+  completionBreakdown: { name: string; value: number; color: string }[];
+  scoreTrend: { label: string; avgScore: number; submitted: number; date: string }[];
+}

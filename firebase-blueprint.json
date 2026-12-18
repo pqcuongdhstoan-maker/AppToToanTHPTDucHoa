@@ -1,0 +1,74 @@
+{
+  "entities": {
+    "TeacherWorkspaceSummary": {
+      "title": "TeacherWorkspaceSummary",
+      "description": "Operational summary synchronized to Firestore for the verified teacher owner (contains zero plaintext secrets or PIN hashes).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "schoolYearsCount": {
+          "type": "integer"
+        },
+        "classroomsCount": {
+          "type": "integer"
+        },
+        "studentsCount": {
+          "type": "integer"
+        },
+        "examsCount": {
+          "type": "integer"
+        },
+        "assignmentsCount": {
+          "type": "integer"
+        },
+        "submissionsCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "email",
+        "displayName",
+        "schoolYearsCount",
+        "classroomsCount",
+        "studentsCount",
+        "examsCount",
+        "assignmentsCount",
+        "submissionsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/teachers/{teacherUid}": {
+      "schema": {
+        "$ref": "#/entities/TeacherWorkspaceSummary"
+      },
+      "description": "Private teacher cloud sync summary document strictly restricted to the verified owner UID."
+    }
+  }
+}
