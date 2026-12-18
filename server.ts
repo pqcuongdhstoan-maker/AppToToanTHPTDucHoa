@@ -28,7 +28,6 @@ import {
   recordFailedLogin,
   removeDiacritics,
   revokeSessionToken,
-  safeResolvePdfPath,
   signSessionToken,
   verifySecret,
   verifySessionToken,
@@ -39,15 +38,21 @@ import {
   canStudentSeeAnswers,
   canStudentSeeScore,
   computeDashboardStats,
-  getPdfDir,
+  enterRealWorkspaceContext,
+  flushRealWorkspaceContext,
   getWorkspace,
   gradeSubmission,
+  HAS_DATABASE,
   initStorage,
   IS_EPHEMERAL_STORAGE,
+  loadPdfBytes,
+  loadRealWorkspaceContext,
   persistIfReal,
   resetDemoWorkspace,
   round2,
   sanitizeExamForStudent,
+  savePdfBytes,
+  STORAGE_BACKEND,
 } from './server/store.ts';
 
 interface AuthedRequest extends Request {
@@ -122,10 +127,84 @@ export async function createApiApp(): Promise<Express> {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      storage: IS_EPHEMERAL_STORAGE ? 'ephemeral' : 'persistent',
+      storage: STORAGE_BACKEND,
+      ephemeralStorage: IS_EPHEMERAL_STORAGE,
       sessionSecretConfigured: hasConfiguredSessionSecret(),
       serverTime: new Date().toISOString(),
     });
+  });
+
+  // In database mode, load a fresh request-isolated real workspace snapshot from Postgres
+  // and atomically flush only modified keys/submissions before sending the HTTP response.
+  app.use('/api', (req, res, next) => {
+    if (
+      !HAS_DATABASE ||
+      req.path === '/health' ||
+      req.path === '/auth/logout' ||
+      req.path === '/teacher/demo/reset' ||
+      req.path === '/teacher/pdfs/upload' ||
+      req.path === '/teacher/pdfs/save-student-version' ||
+      req.path.startsWith('/teacher-ai-tool/')
+    ) {
+      next();
+      return;
+    }
+
+    const authToken = extractBearer(req);
+    const tokenPayload = authToken ? verifySessionToken(authToken) : null;
+    if (
+      tokenPayload?.mode === 'demo' &&
+      !req.path.startsWith('/teacher/account') &&
+      req.path !== '/teacher/dashboard'
+    ) {
+      next();
+      return;
+    }
+
+    loadRealWorkspaceContext()
+      .then((ctx) => {
+        const origJson = res.json.bind(res);
+        const origSend = res.send.bind(res);
+        const origEnd = res.end.bind(res);
+        let flushPromise: Promise<void> | null = null;
+
+        const wrap = <T extends (...args: any[]) => any>(orig: T): T =>
+          function (this: Response, ...args: Parameters<T>) {
+            if (!ctx.dirty || flushPromise) {
+              return orig(...args);
+            }
+            flushPromise = flushRealWorkspaceContext(ctx);
+            flushPromise.then(
+              () => {
+                orig(...args);
+              },
+              (err) => {
+                console.error('Failed to persist workspace to Postgres:', err);
+                if (!res.headersSent) {
+                  res.status(500);
+                  origJson({ error: 'Không thể lưu dữ liệu vào cơ sở dữ liệu. Vui lòng thử lại.' });
+                } else {
+                  origEnd();
+                }
+              },
+            );
+            return this;
+          } as T;
+
+        res.json = wrap(origJson);
+        res.send = wrap(origSend);
+        res.end = wrap(origEnd);
+
+        enterRealWorkspaceContext(ctx, () => {
+          next();
+        });
+      })
+      .catch((err) => {
+        console.error('Failed to load workspace from Postgres:', err);
+        if (!res.headersSent) {
+          res.status(503).json({ error: 'Không thể kết nối cơ sở dữ liệu. Vui lòng thử lại sau giây lát.' });
+        }
+      });
   });
 
   // =========================================================================
@@ -141,6 +220,7 @@ export async function createApiApp(): Promise<Express> {
       demoEnabled: realWs.teacher.demoEnabled,
       ownerEmailHint: maskedEmail,
       aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      storage: STORAGE_BACKEND,
       ephemeralStorage: IS_EPHEMERAL_STORAGE,
       sessionSecretConfigured: hasConfiguredSessionSecret(),
       serverTime: new Date().toISOString(),
@@ -1107,14 +1187,11 @@ export async function createApiApp(): Promise<Express> {
       const pdfDoc = await PDFDocument.load(req.file.buffer, { ignoreEncryption: true });
       const pageCount = pdfDoc.getPageCount();
       const fileId = generateId('pdf_orig');
-      const pdfDir = getPdfDir(req.session!.mode);
-      fs.mkdirSync(pdfDir, { recursive: true });
-      const targetPath = safeResolvePdfPath(pdfDir, fileId);
-      if (!targetPath) {
+      const saved = await savePdfBytes(req.session!.mode, fileId, req.file.buffer);
+      if (!saved) {
         res.status(400).json({ error: 'Mã tệp không hợp lệ.' });
         return;
       }
-      fs.writeFileSync(targetPath, req.file.buffer);
       res.status(201).json({ fileId, pageCount });
     } catch (err) {
       console.error('PDF upload error:', err);
@@ -1141,14 +1218,11 @@ export async function createApiApp(): Promise<Express> {
         const pdfDoc = await PDFDocument.load(req.file.buffer);
         const pageCount = pdfDoc.getPageCount();
         const studentFileId = generateId('pdf_stu');
-        const pdfDir = getPdfDir(req.session!.mode);
-        fs.mkdirSync(pdfDir, { recursive: true });
-        const targetPath = safeResolvePdfPath(pdfDir, studentFileId);
-        if (!targetPath) {
+        const saved = await savePdfBytes(req.session!.mode, studentFileId, req.file.buffer);
+        if (!saved) {
           res.status(400).json({ error: 'Mã tệp không hợp lệ.' });
           return;
         }
-        fs.writeFileSync(targetPath, req.file.buffer);
         res.status(201).json({ studentFileId, pageCount });
       } catch (err) {
         console.error('Save student PDF error:', err);
@@ -1158,41 +1232,46 @@ export async function createApiApp(): Promise<Express> {
   );
 
   // Authorized Private PDF Delivery
-  app.get('/api/pdfs/:fileId', requireAuth, (req: AuthedRequest, res) => {
-    const session = req.session!;
-    const ws = getWorkspace(session.mode);
-    const fileId = String(req.params.fileId || '');
+  app.get('/api/pdfs/:fileId', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const session = req.session!;
+      const ws = getWorkspace(session.mode);
+      const fileId = String(req.params.fileId || '');
 
-    if (session.role === 'parent') {
-      res.status(403).json({ error: 'Tài khoản phụ huynh không có quyền tải trực tiếp tệp đề gốc.' });
-      return;
-    }
-
-    if (session.role === 'student') {
-      // Student may ONLY access pdfStudentFileId of an exam currently assigned to them
-      const assignedExamIds = new Set(
-        ws.assignments
-          .filter((a) => a.recipientIds.includes(session.studentId!))
-          .map((a) => a.examId),
-      );
-      const allowedExam = ws.exams.find(
-        (e) => assignedExamIds.has(e.id) && e.pdfStudentFileId === fileId,
-      );
-      if (!allowedExam) {
-        res.status(403).json({ error: 'Bạn không có quyền xem tệp PDF này.' });
+      if (session.role === 'parent') {
+        res.status(403).json({ error: 'Tài khoản phụ huynh không có quyền tải trực tiếp tệp đề gốc.' });
         return;
       }
-    }
 
-    const targetPath = safeResolvePdfPath(getPdfDir(session.mode), fileId);
-    if (!targetPath || !fs.existsSync(targetPath)) {
-      res.status(404).json({ error: 'Không tìm thấy tệp PDF.' });
-      return;
-    }
+      if (session.role === 'student') {
+        // Student may ONLY access pdfStudentFileId of an exam currently assigned to them
+        const assignedExamIds = new Set(
+          ws.assignments
+            .filter((a) => a.recipientIds.includes(session.studentId!))
+            .map((a) => a.examId),
+        );
+        const allowedExam = ws.exams.find(
+          (e) => assignedExamIds.has(e.id) && e.pdfStudentFileId === fileId,
+        );
+        if (!allowedExam) {
+          res.status(403).json({ error: 'Bạn không có quyền xem tệp PDF này.' });
+          return;
+        }
+      }
 
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.sendFile(targetPath);
+      const pdfBuffer = await loadPdfBytes(session.mode, fileId);
+      if (!pdfBuffer) {
+        res.status(404).json({ error: 'Không tìm thấy tệp PDF.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(pdfBuffer);
+    } catch (err) {
+      console.error('PDF delivery error:', err);
+      res.status(500).json({ error: 'Không thể tải tệp PDF lúc này.' });
+    }
   });
 
   // =========================================================================

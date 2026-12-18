@@ -215,7 +215,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
             <div className="mb-5 rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs sm:text-sm text-amber-900 flex items-start gap-2.5 no-print">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <div>
-                <strong>Cảnh báo:</strong> Ứng dụng đang lưu dữ liệu thật vào bộ nhớ tạm của Vercel (không bền). Dữ liệu sẽ mất khi máy chủ khởi động lại. Không nên nhập danh sách lớp/điểm thật cho đến khi nối backend có ổ đĩa bền (<code className="font-mono">DATA_DIR</code>).
+                <strong>Cảnh báo:</strong> Ứng dụng đang lưu dữ liệu thật vào bộ nhớ tạm của Vercel (không bền). Dữ liệu sẽ mất khi máy chủ khởi động lại. Không nên nhập danh sách lớp/điểm thật cho đến khi kết nối cơ sở dữ liệu Neon Postgres (<code className="font-mono">DATABASE_URL</code>) hoặc backend có ổ đĩa bền (<code className="font-mono">DATA_DIR</code>).
               </div>
             </div>
           )}

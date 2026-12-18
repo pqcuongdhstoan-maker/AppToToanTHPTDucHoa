@@ -39,7 +39,10 @@ Tôi đang triển khai ứng dụng từ github qua vercel, hãy kiểm tra gi�
   - File `vercel.json` đã cấu hình sẵn `buildCommand: "npm run build"`, `outputDirectory: "dist"`, rewrite `/api/(.*)` -> `/api` (`api/index.mjs`, được đóng gói từ `server/vercel.ts` bằng `esbuild`) và rewrite SPA `/((?!api/).*)` -> `/index.html`.
   - Đảm bảo trên Vercel Dashboard (**Settings → Build and Development Settings**) không bật Override `Build Command` thành `vite build` (để mặc định hoặc `npm run build`).
   - Thêm biến môi trường `SESSION_SECRET` (chuỗi ngẫu nhiên dài ≥ 32 ký tự) trên Vercel để phiên đăng nhập không bị đăng xuất giữa chừng.
-  - **Giới hạn khi chạy thuần trên Vercel**: dữ liệu thật lưu trong thư mục tạm (`/tmp/apptotoan-data`) nên sẽ mất khi serverless container khởi động lại, và giới hạn payload tải file PDF là **4,5 MB**.
+  - **Lưu dữ liệu thật lâu dài ngay trên Vercel (miễn phí — khuyến nghị):**
+    1. Trong Vercel Dashboard → dự án → tab **Storage** → **Create Database** → chọn **Neon** (Postgres, gói **Free**, 0 USD, không cần thẻ tín dụng, ưu tiên vùng `Washington, D.C. / iad1` cùng vùng với app) và kết nối vào dự án (`Production` & `Preview`).
+    2. Vercel tự thêm biến `DATABASE_URL`. Sau khi **Redeploy**, app tự tạo 3 bảng (`app_kv`, `app_submissions`, `app_pdfs`), lưu bền toàn bộ dữ liệu thật + PDF (tối đa `4,5 MB`/file theo giới hạn Vercel Functions), và cảnh báo lưu trữ tạm tự biến mất.
+    3. Nếu chưa gắn `DATABASE_URL`, dữ liệu thật chỉ lưu trong thư mục tạm (`/tmp/apptotoan-data`) nên sẽ mất khi serverless container khởi động lại.
 - **Chạy chính thức lâu dài (tách đôi — khuyến nghị)**:
   1. Triển khai repo này bằng `Dockerfile` lên **Railway**, **Render** (gói có Persistent Disk), **Fly.io** hoặc VPS, gắn ổ đĩa bền vào `/data`.
   2. Cấu hình các biến môi trường trên backend:
