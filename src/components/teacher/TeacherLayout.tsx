@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Menu, X } from 'lucide-react';
+import { AlertTriangle, Menu, X } from 'lucide-react';
 import type { AuthSession } from '../../types';
+import { apiFetch } from '../../lib/api';
 import { ApiKeyHeaderButton, ApiKeyModal, OPEN_GEMINI_SETTINGS_EVENT } from '../ApiKeySettings';
 import { getGeminiApiKey } from '../../lib/geminiSettings';
 
@@ -47,6 +48,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [keyModalOpen, setKeyModalOpen] = useState(false);
   const [keyModalMissingNotice, setKeyModalMissingNotice] = useState(false);
+  const [ephemeralStorage, setEphemeralStorage] = useState(false);
 
   const openKeyModal = (missingNotice: boolean) => {
     setKeyModalMissingNotice(missingNotice && !getGeminiApiKey());
@@ -62,6 +64,22 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
     window.addEventListener(OPEN_GEMINI_SETTINGS_EVENT, onOpenRequest);
     return () => window.removeEventListener(OPEN_GEMINI_SETTINGS_EVENT, onOpenRequest);
   }, []);
+
+  useEffect(() => {
+    if (session.mode !== 'real') {
+      setEphemeralStorage(false);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<{ ephemeralStorage?: boolean }>('/api/system/status')
+      .then((res) => {
+        if (!cancelled) setEphemeralStorage(Boolean(res.ephemeralStorage));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [session.mode]);
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
 
@@ -193,6 +211,14 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
 
         {/* Main Content Viewport */}
         <main className="flex-1 p-4 sm:p-6 lg:p-9 max-w-[1540px] w-full mx-auto">
+          {ephemeralStorage && session.mode === 'real' && (
+            <div className="mb-5 rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs sm:text-sm text-amber-900 flex items-start gap-2.5 no-print">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <strong>Cảnh báo:</strong> Ứng dụng đang lưu dữ liệu thật vào bộ nhớ tạm của Vercel (không bền). Dữ liệu sẽ mất khi máy chủ khởi động lại. Không nên nhập danh sách lớp/điểm thật cho đến khi nối backend có ổ đĩa bền (<code className="font-mono">DATA_DIR</code>).
+              </div>
+            </div>
+          )}
           {children}
         </main>
       </div>

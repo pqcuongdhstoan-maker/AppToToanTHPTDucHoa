@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, ShieldCheck, FlaskConical, UserCheck, Users, GraduationCap, X } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, ShieldCheck, FlaskConical, UserCheck, Users, GraduationCap, X } from 'lucide-react';
 import type { AuthSession, Role } from '../types';
 import { apiFetch, setAuthToken } from '../lib/api';
 
@@ -12,6 +12,8 @@ interface SystemStatus {
   demoEnabled: boolean;
   ownerEmailHint: string;
   aiConfigured: boolean;
+  ephemeralStorage?: boolean;
+  sessionSecretConfigured?: boolean;
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
@@ -263,6 +265,18 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
           </button>
         )}
       </div>
+
+      {sysStatus.ephemeralStorage && (
+        <div className="relative z-10 mt-4 max-w-xl w-full rounded-2xl bg-amber-950/55 backdrop-blur-md border border-amber-300/40 px-4 py-3 text-xs text-amber-100 flex items-start gap-2.5 leading-relaxed">
+          <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+          <div>
+            <strong>Lưu ý lưu trữ tạm (Vercel):</strong> Chế độ <strong>Dùng thử</strong> hoạt động ngay, nhưng dữ liệu thật (lớp, học sinh, đề, PDF, bài nộp) sẽ bị mất khi máy chủ khởi động lại. Để dùng lâu dài, hãy triển khai backend có ổ đĩa bền (Railway/Render/Fly.io) theo hướng dẫn trong <code className="font-mono text-amber-200">AI_INSTRUCTIONS.md</code>.
+            {sysStatus.sessionSecretConfigured === false && (
+              <span> Ngoài ra, hãy thêm biến môi trường <code className="font-mono text-amber-200">SESSION_SECRET</code> trên Vercel để tránh bị đăng xuất giữa chừng.</span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Demo 3-Role Switcher Modal */}
       {showDemoModal && (

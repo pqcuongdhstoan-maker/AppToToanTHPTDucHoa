@@ -1,8 +1,21 @@
 import crypto from 'crypto';
 import path from 'path';
 
+const RAW_SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+
+if (IS_PRODUCTION && !RAW_SESSION_SECRET) {
+  console.warn(
+    '[WARN] SESSION_SECRET chưa được cấu hình. Đang dùng khóa tạm thời — phiên đăng nhập sẽ hết hạn khi máy chủ khởi động lại hoặc chuyển instance.',
+  );
+}
+
 // Ephemeral fallback session key if SESSION_SECRET is not set in environment.
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET = RAW_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+export function hasConfiguredSessionSecret(): boolean {
+  return Boolean(RAW_SESSION_SECRET);
+}
 
 export interface PasswordHash {
   salt: string;

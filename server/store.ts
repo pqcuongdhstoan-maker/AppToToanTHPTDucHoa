@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type {
   Assignment,
@@ -12,19 +13,39 @@ import type {
 } from '../src/types.ts';
 import { buildDemoWorkspace, buildEmptyRealWorkspace, ensureDemoSamplePdfs, type WorkspaceData } from './demoSeed.ts';
 
-const DATA_ROOT = path.resolve(process.cwd(), 'data');
+export const IS_EPHEMERAL_STORAGE = Boolean(process.env.VERCEL && !process.env.DATA_DIR?.trim());
+
+const DATA_ROOT = process.env.DATA_DIR?.trim()
+  ? path.resolve(process.env.DATA_DIR.trim())
+  : IS_EPHEMERAL_STORAGE
+    ? path.join(os.tmpdir(), 'apptotoan-data')
+    : path.resolve(process.cwd(), 'data');
 const REAL_STORE_PATH = path.join(DATA_ROOT, 'real-store.json');
 export const PDF_ROOT_DEMO = path.join(DATA_ROOT, 'pdfs', 'demo');
 export const PDF_ROOT_REAL = path.join(DATA_ROOT, 'pdfs', 'real');
 
 let demoWorkspace: WorkspaceData = buildDemoWorkspace();
 let realWorkspace: WorkspaceData = loadRealWorkspace();
+let initPromise: Promise<void> | null = null;
 
-export async function initStorage(): Promise<void> {
-  fs.mkdirSync(DATA_ROOT, { recursive: true });
-  fs.mkdirSync(PDF_ROOT_DEMO, { recursive: true });
-  fs.mkdirSync(PDF_ROOT_REAL, { recursive: true });
-  await ensureDemoSamplePdfs(PDF_ROOT_DEMO);
+export function initStorage(): Promise<void> {
+  if (!initPromise) {
+    initPromise = (async () => {
+      if (IS_EPHEMERAL_STORAGE) {
+        console.warn(
+          `[WARN] Đang lưu dữ liệu trong thư mục tạm (${DATA_ROOT}) trên Vercel. Dữ liệu thật sẽ mất khi container khởi động lại; hãy dùng backend có ổ đĩa bền (DATA_DIR) để vận hành chính thức.`,
+        );
+      }
+      fs.mkdirSync(DATA_ROOT, { recursive: true });
+      fs.mkdirSync(PDF_ROOT_DEMO, { recursive: true });
+      fs.mkdirSync(PDF_ROOT_REAL, { recursive: true });
+      await ensureDemoSamplePdfs(PDF_ROOT_DEMO);
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
 }
 
 function loadRealWorkspace(): WorkspaceData {

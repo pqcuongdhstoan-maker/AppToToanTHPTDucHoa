@@ -1,10 +1,10 @@
 import 'dotenv/config';
-import express, { type NextFunction, type Request, type Response } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { PDFDocument } from 'pdf-lib';
-import { createServer as createViteServer } from 'vite';
+import { fileURLToPath } from 'url';
 import type {
   Assignment,
   Classroom,
@@ -23,6 +23,7 @@ import {
   clearFailedLogin,
   generateId,
   generatePin,
+  hasConfiguredSessionSecret,
   hashSecret,
   recordFailedLogin,
   removeDiacritics,
@@ -42,6 +43,7 @@ import {
   getWorkspace,
   gradeSubmission,
   initStorage,
+  IS_EPHEMERAL_STORAGE,
   persistIfReal,
   resetDemoWorkspace,
   round2,
@@ -110,12 +112,21 @@ function generateUniqueStudentCode(existingCodes: Set<string>, className: string
   return `TC${cleanClass}-${Date.now().toString().slice(-5)}`;
 }
 
-async function startServer() {
+export async function createApiApp(): Promise<Express> {
   await initStorage();
 
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '20mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      storage: IS_EPHEMERAL_STORAGE ? 'ephemeral' : 'persistent',
+      sessionSecretConfigured: hasConfiguredSessionSecret(),
+      serverTime: new Date().toISOString(),
+    });
+  });
 
   // =========================================================================
   // SYSTEM STATUS & FIRST-RUN OWNER CLAIM (No public teacher signup)
@@ -130,6 +141,8 @@ async function startServer() {
       demoEnabled: realWs.teacher.demoEnabled,
       ownerEmailHint: maskedEmail,
       aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      ephemeralStorage: IS_EPHEMERAL_STORAGE,
+      sessionSecretConfigured: hasConfiguredSessionSecret(),
       serverTime: new Date().toISOString(),
     });
   });
@@ -2009,10 +2022,24 @@ async function startServer() {
     res.redirect('/api/parent/overview');
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Không tìm thấy đường dẫn API.' });
+  });
+
+  return app;
+}
+
+export async function startServer(): Promise<void> {
+  const app = await createApiApp();
+  const isProd = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+
   // =========================================================================
   // VITE MIDDLEWARE (DEV) OR STATIC DIST (PROD)
   // =========================================================================
-  if (process.env.NODE_ENV !== 'production') {
+  if (!isProd) {
+    // Dynamic specifier prevents serverless file tracers from bundling vite
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = (await import(vitePkg)) as typeof import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -2026,13 +2053,24 @@ async function startServer() {
     });
   }
 
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`HỆ THỐNG QUẢN LÝ LỚP HỌC & ÔN LUYỆN TOÁN THPT server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+function isDirectExecution(): boolean {
+  if (process.env.VERCEL || !process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectExecution()) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
