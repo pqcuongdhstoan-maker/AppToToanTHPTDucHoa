@@ -44,8 +44,19 @@ function safeGet(name: string): string {
   }
 }
 
+export function normalizeGeminiApiKey(raw: string): string {
+  let k = raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim();
+  k = k.replace(/^(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY)\s*=\s*/i, '').trim();
+  if ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'"))) {
+    k = k.slice(1, -1).trim();
+  }
+  return k;
+}
+
 export function getGeminiApiKey(): string {
-  return safeGet(KEY_STORAGE).trim();
+  return normalizeGeminiApiKey(safeGet(KEY_STORAGE));
 }
 
 export function getGeminiModel(): string {
@@ -55,7 +66,7 @@ export function getGeminiModel(): string {
 
 export function saveGeminiSettings(apiKey: string, model: string): void {
   try {
-    localStorage.setItem(KEY_STORAGE, apiKey.trim());
+    localStorage.setItem(KEY_STORAGE, normalizeGeminiApiKey(apiKey));
     localStorage.setItem(MODEL_STORAGE, model);
   } catch {
     // storage unavailable (private mode) — ignore
@@ -73,5 +84,7 @@ export function clearGeminiApiKey(): void {
 }
 
 export function isValidGeminiKeyFormat(key: string): boolean {
-  return /^[A-Za-z0-9_\-]{20,}$/.test(key.trim());
+  const cleaned = normalizeGeminiApiKey(key);
+  // Supports both classic AIza... keys and newer Google AQ.... keys (which contain dots)
+  return /^[!-~]{16,}$/.test(cleaned);
 }

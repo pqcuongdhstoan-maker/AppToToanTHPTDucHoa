@@ -7,6 +7,7 @@ import {
   getGeminiApiKey,
   getGeminiModel,
   isValidGeminiKeyFormat,
+  normalizeGeminiApiKey,
   saveGeminiSettings,
 } from '../lib/geminiSettings';
 
@@ -53,15 +54,16 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ open, onClose, missing
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    const key = apiKey.trim();
+    const key = normalizeGeminiApiKey(apiKey);
     if (!key) {
       setError('Vui lòng nhập API key Gemini để sử dụng chức năng AI.');
       return;
     }
     if (!isValidGeminiKeyFormat(key)) {
-      setError('API key không hợp lệ (không chứa khoảng trắng và tối thiểu 20 ký tự).');
+      setError('API key không hợp lệ (không chứa khoảng trắng, dấu tiếng Việt và tối thiểu 16 ký tự).');
       return;
     }
+    setApiKey(key);
     saveGeminiSettings(key, model);
     onClose();
   };
@@ -149,7 +151,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ open, onClose, missing
                 }}
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="AIza..."
+                placeholder="AIza... hoặc AQ...."
                 className="w-full h-11 pl-3.5 pr-11 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:border-indigo-500"
               />
               <button

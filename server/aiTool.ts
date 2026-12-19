@@ -156,14 +156,25 @@ export async function generateExamWithGemini(
     : DEFAULT_GEMINI_MODEL;
   const chain = [preferred, ...GEMINI_FALLBACK_ORDER.filter((m) => m !== preferred)];
 
+  // Classic AIza... keys use Gemini Developer API; AQ.... keys may belong to either
+  // Gemini Developer API (AI Studio) or Vertex AI Express Mode.
+  const endpointModes: boolean[] = apiKey.startsWith('AQ.') ? [false, true] : [false];
+
   let lastMsg = 'Lỗi không xác định từ Gemini.';
-  for (const model of chain) {
-    try {
-      return await generateWithModel(apiKey, model, req);
-    } catch (err) {
-      lastMsg = extractReadableApiError(err);
-      if (isAuthKeyError(lastMsg)) {
-        throw new Error(`API key Gemini không hợp lệ hoặc chưa được cấp quyền (${lastMsg}).`);
+  for (let modeIdx = 0; modeIdx < endpointModes.length; modeIdx += 1) {
+    const useVertexExpress = endpointModes[modeIdx];
+    const hasNextMode = modeIdx < endpointModes.length - 1;
+    for (const model of chain) {
+      try {
+        return await generateWithModel(apiKey, model, req, useVertexExpress);
+      } catch (err) {
+        lastMsg = extractReadableApiError(err);
+        if (isAuthKeyError(lastMsg)) {
+          if (hasNextMode) {
+            break; // Retry AQ. key against Vertex AI Express Mode
+          }
+          throw new Error(`API key Gemini không hợp lệ hoặc chưa được cấp quyền (${lastMsg}).`);
+        }
       }
     }
   }
@@ -174,8 +185,11 @@ async function generateWithModel(
   apiKey: string,
   model: string,
   req: AiExamGenerateRequest,
+  useVertexExpress = false,
 ): Promise<AiExamGenerateResult> {
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = useVertexExpress
+    ? new GoogleGenAI({ vertexai: true, apiKey })
+    : new GoogleGenAI({ apiKey });
   const promptText = buildTeacherPromptText(req);
 
   const response = await ai.models.generateContent({
