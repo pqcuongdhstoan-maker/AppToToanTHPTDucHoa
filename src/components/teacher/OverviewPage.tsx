@@ -20,6 +20,9 @@ import type { DashboardStats, WorkspaceMode } from '../../types';
 interface OverviewPageProps {
   stats: DashboardStats | null;
   mode: WorkspaceMode;
+  canCreateExam?: boolean;
+  canUseAi?: boolean;
+  canAssign?: boolean;
   onCreateExam: (kind: 'ai' | 'manual' | 'pdf') => void;
   onGoAssign: () => void;
   onResetDemo?: () => void;
@@ -28,6 +31,9 @@ interface OverviewPageProps {
 export const OverviewPage: React.FC<OverviewPageProps> = ({
   stats,
   mode,
+  canCreateExam = true,
+  canUseAi = true,
+  canAssign = true,
   onCreateExam,
   onGoAssign,
   onResetDemo,
@@ -70,22 +76,26 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               Đặt lại dữ liệu thử
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setShowCreatePicker(true)}
-            className="btn-primary-gradient inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-indigo-500/20 transition cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="w-5 h-5" />
-            Tạo đề mới
-          </button>
-          <button
-            type="button"
-            onClick={onGoAssign}
-            className="inline-flex items-center gap-2 rounded-2xl bg-[#00a8cc] hover:bg-[#0090b0] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-cyan-500/20 transition cursor-pointer whitespace-nowrap"
-          >
-            <Send className="w-4 h-4" />
-            Giao bài
-          </button>
+          {(canCreateExam || canUseAi) && (
+            <button
+              type="button"
+              onClick={() => setShowCreatePicker(true)}
+              className="btn-primary-gradient inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-indigo-500/20 transition cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-5 h-5" />
+              Tạo đề mới
+            </button>
+          )}
+          {canAssign && (
+            <button
+              type="button"
+              onClick={onGoAssign}
+              className="inline-flex items-center gap-2 rounded-2xl bg-[#00a8cc] hover:bg-[#0090b0] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-cyan-500/20 transition cursor-pointer whitespace-nowrap"
+            >
+              <Send className="w-4 h-4" />
+              Giao bài
+            </button>
+          )}
         </div>
       </div>
 
@@ -284,62 +294,68 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               </div>
 
               <div className="mt-5 space-y-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowCreatePicker(false);
-                    onCreateExam('ai');
-                  }}
-                  className="w-full flex items-center gap-4 p-4 rounded-2xl border border-cyan-100 bg-cyan-50/50 hover:bg-cyan-50 text-left transition cursor-pointer"
-                >
-                  <div className="w-12 h-12 rounded-xl bg-[#00a8cc] text-white flex items-center justify-center shrink-0">
-                    <Bot className="w-6 h-6" />
-                  </div>
-                  <div>
-                    <div className="font-bold text-slate-900">🤖 Tạo đề bằng AI (Công cụ độc lập cho Giáo viên)</div>
-                    <div className="text-xs text-slate-600 mt-0.5">
-                      Soạn bằng Gemini hoặc sao chép yêu cầu / dán đề AI, duyệt đáp án trước khi lưu.
+                {canUseAi && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowCreatePicker(false);
+                      onCreateExam('ai');
+                    }}
+                    className="w-full flex items-center gap-4 p-4 rounded-2xl border border-cyan-100 bg-cyan-50/50 hover:bg-cyan-50 text-left transition cursor-pointer"
+                  >
+                    <div className="w-12 h-12 rounded-xl bg-[#00a8cc] text-white flex items-center justify-center shrink-0">
+                      <Bot className="w-6 h-6" />
                     </div>
-                  </div>
-                </button>
+                    <div>
+                      <div className="font-bold text-slate-900">🤖 Tạo đề bằng AI (Công cụ độc lập cho Giáo viên)</div>
+                      <div className="text-xs text-slate-600 mt-0.5">
+                        Soạn bằng Gemini hoặc sao chép yêu cầu / dán đề AI, duyệt đáp án trước khi lưu.
+                      </div>
+                    </div>
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowCreatePicker(false);
-                    onCreateExam('manual');
-                  }}
-                  className="w-full flex items-center gap-4 p-4 rounded-2xl border border-indigo-100 bg-indigo-50/50 hover:bg-indigo-50 text-left transition cursor-pointer"
-                >
-                  <div className="w-12 h-12 rounded-xl btn-primary-gradient text-white flex items-center justify-center shrink-0">
-                    <PenTool className="w-6 h-6" />
-                  </div>
-                  <div>
-                    <div className="font-bold text-slate-900">+ Tạo đề thủ công (Bàn phím Toán MathLive &amp; KaTeX)</div>
-                    <div className="text-xs text-slate-600 mt-0.5">
-                      Gõ công thức trực quan, chèn hình minh họa, cấu hình điểm từng câu/ý.
-                    </div>
-                  </div>
-                </button>
+                {canCreateExam && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCreatePicker(false);
+                        onCreateExam('manual');
+                      }}
+                      className="w-full flex items-center gap-4 p-4 rounded-2xl border border-indigo-100 bg-indigo-50/50 hover:bg-indigo-50 text-left transition cursor-pointer"
+                    >
+                      <div className="w-12 h-12 rounded-xl btn-primary-gradient text-white flex items-center justify-center shrink-0">
+                        <PenTool className="w-6 h-6" />
+                      </div>
+                      <div>
+                        <div className="font-bold text-slate-900">+ Tạo đề thủ công (Bàn phím Toán MathLive &amp; KaTeX)</div>
+                        <div className="text-xs text-slate-600 mt-0.5">
+                          Gõ công thức trực quan, chèn hình minh họa, cấu hình điểm từng câu/ý.
+                        </div>
+                      </div>
+                    </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowCreatePicker(false);
-                    onCreateExam('pdf');
-                  }}
-                  className="w-full flex items-center gap-4 p-4 rounded-2xl border border-rose-100 bg-rose-50/50 hover:bg-rose-50 text-left transition cursor-pointer"
-                >
-                  <div className="w-12 h-12 rounded-xl bg-[#e63956] text-white flex items-center justify-center shrink-0">
-                    <FileUp className="w-6 h-6" />
-                  </div>
-                  <div>
-                    <div className="font-bold text-slate-900">Nạp đề từ file PDF (Giữ nguyên bản gốc)</div>
-                    <div className="text-xs text-slate-600 mt-0.5">
-                      Xem toàn bộ trang bằng PDF.js, che/loại hẳn vùng đáp án tạo Bản học sinh riêng.
-                    </div>
-                  </div>
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCreatePicker(false);
+                        onCreateExam('pdf');
+                      }}
+                      className="w-full flex items-center gap-4 p-4 rounded-2xl border border-rose-100 bg-rose-50/50 hover:bg-rose-50 text-left transition cursor-pointer"
+                    >
+                      <div className="w-12 h-12 rounded-xl bg-[#e63956] text-white flex items-center justify-center shrink-0">
+                        <FileUp className="w-6 h-6" />
+                      </div>
+                      <div>
+                        <div className="font-bold text-slate-900">Nạp đề từ file PDF (Giữ nguyên bản gốc)</div>
+                        <div className="text-xs text-slate-600 mt-0.5">
+                          Xem toàn bộ trang bằng PDF.js, che/loại hẳn vùng đáp án tạo Bản học sinh riêng.
+                        </div>
+                      </div>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>

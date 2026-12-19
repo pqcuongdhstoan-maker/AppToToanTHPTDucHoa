@@ -16,12 +16,16 @@ interface EnrichedExam extends Exam {
 }
 
 interface ExamsPageProps {
+  canUseAi?: boolean;
+  canAssign?: boolean;
   onOpenEditor: (kind: 'ai' | 'manual' | 'pdf', exam?: Exam) => void;
   onAssignExam: (examId: string) => void;
   onDataChanged: () => void;
 }
 
 export const ExamsPage: React.FC<ExamsPageProps> = ({
+  canUseAi = true,
+  canAssign = true,
   onOpenEditor,
   onAssignExam,
   onDataChanged,
@@ -115,14 +119,16 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={() => onOpenEditor('ai')}
-            className="inline-flex items-center gap-2 rounded-2xl bg-[#00a8cc] hover:bg-[#0090b0] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-cyan-500/20 transition cursor-pointer whitespace-nowrap"
-          >
-            <Bot className="w-5 h-5" />
-            🤖 Tạo đề bằng AI
-          </button>
+          {canUseAi && (
+            <button
+              type="button"
+              onClick={() => onOpenEditor('ai')}
+              className="inline-flex items-center gap-2 rounded-2xl bg-[#00a8cc] hover:bg-[#0090b0] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-cyan-500/20 transition cursor-pointer whitespace-nowrap"
+            >
+              <Bot className="w-5 h-5" />
+              🤖 Tạo đề bằng AI
+            </button>
+          )}
 
           <button
             type="button"
@@ -302,13 +308,15 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
                         >
                           Xem/Sửa
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => onAssignExam(ex.id)}
-                          className="rounded-xl bg-[#00a8cc] hover:bg-[#0090b0] px-3.5 py-2 text-xs font-bold text-white transition cursor-pointer"
-                        >
-                          Giao bài
-                        </button>
+                        {canAssign && (
+                          <button
+                            type="button"
+                            onClick={() => onAssignExam(ex.id)}
+                            className="rounded-xl bg-[#00a8cc] hover:bg-[#0090b0] px-3.5 py-2 text-xs font-bold text-white transition cursor-pointer"
+                          >
+                            Giao bài
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setConfirmDelete(ex)}

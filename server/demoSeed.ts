@@ -8,6 +8,7 @@ import type {
   ParentReport,
   Question,
   SchoolYear,
+  StaffTeacherAccount,
   StudentRecord,
   Submission,
 } from '../src/types.ts';
@@ -36,6 +37,8 @@ export interface WorkspaceData {
   assignments: Assignment[];
   submissions: Submission[];
   parentReports: ParentReport[];
+  staffTeachers?: StaffTeacherAccount[];
+  staffCredentials?: Record<string, PasswordHash>; // keyed by staffTeacher.id
   sheetConfig?: {
     url: string;
     lastSyncedAt?: string;
@@ -462,6 +465,8 @@ export function buildDemoWorkspace(): WorkspaceData {
     assignments,
     submissions: [],
     parentReports: [],
+    staffTeachers: [],
+    staffCredentials: {},
   };
 }
 
@@ -485,5 +490,7 @@ export function buildEmptyRealWorkspace(): WorkspaceData {
     assignments: [],
     submissions: [],
     parentReports: [],
+    staffTeachers: [],
+    staffCredentials: {},
   };
 }

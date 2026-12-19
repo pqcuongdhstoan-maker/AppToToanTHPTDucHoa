@@ -1,14 +1,30 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Database, Download, KeyRound, Lock, Unlock, UserCheck } from 'lucide-react';
-import type { StudentRecord, TeacherProfile, WorkspaceMode } from '../../types';
+import { Check, Database, Download, KeyRound, Lock, ShieldCheck, Unlock, UserCheck } from 'lucide-react';
+import {
+  TEACHER_PERMISSION_META,
+  type StudentRecord,
+  type TeacherPermission,
+  type TeacherProfile,
+  type WorkspaceMode,
+} from '../../types';
 import { apiFetch, formatVnDateTime } from '../../lib/api';
 
 interface AccountPageProps {
   mode: WorkspaceMode;
+  isAdmin?: boolean;
+  permissions?: TeacherPermission[];
   onProfileUpdated: (displayName: string) => void;
+  onPermissionsSynced?: (permissions: TeacherPermission[]) => void;
 }
 
-export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated }) => {
+export const AccountPage: React.FC<AccountPageProps> = ({
+  mode,
+  isAdmin = true,
+  permissions = [],
+  onProfileUpdated,
+  onPermissionsSynced,
+}) => {
+  const canManageStudents = isAdmin || permissions.includes('students');
   const [profile, setProfile] = useState<TeacherProfile | null>(null);
   const [students, setStudents] = useState<(StudentRecord & { className: string })[]>([]);
   const [displayName, setDisplayName] = useState('');
@@ -27,16 +43,23 @@ export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated
     try {
       const [accRes, stuRes, sysRes] = await Promise.all([
         apiFetch<{ profile: TeacherProfile }>('/api/teacher/account'),
-        apiFetch<{ students: (StudentRecord & { className: string })[] }>('/api/teacher/students'),
-        apiFetch<{ storage?: 'postgres' | 'disk' | 'ephemeral' }>('/api/system/status').catch(() => ({
-          storage: undefined,
-        })),
+        canManageStudents
+          ? apiFetch<{ students: (StudentRecord & { className: string })[] }>('/api/teacher/students')
+          : Promise.resolve({ students: [] }),
+        isAdmin
+          ? apiFetch<{ storage?: 'postgres' | 'disk' | 'ephemeral' }>('/api/system/status').catch(() => ({
+              storage: undefined,
+            }))
+          : Promise.resolve({ storage: undefined }),
       ]);
       setProfile(accRes.profile);
       setDisplayName(accRes.profile.displayName);
       setEmail(accRes.profile.email);
       setStudents(stuRes.students);
       if (sysRes.storage) setStorage(sysRes.storage);
+      if (onPermissionsSynced && Array.isArray(accRes.profile.permissions)) {
+        onPermissionsSynced(accRes.profile.permissions);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể tải thông tin tài khoản.');
     }
@@ -271,7 +294,39 @@ export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated
         </form>
       </div>
 
-      {/* Database Storage Status, Backup & Demo Mode Control */}
+      {/* Assigned permissions summary for non-admin staff teachers */}
+      {!isAdmin && (
+        <div className="rounded-[22px] bg-white p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-lg font-extrabold text-slate-900">Quyền tính năng được cấp</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Liên hệ quản trị viên nếu bạn cần mở thêm hoặc thay đổi quyền truy cập tính năng.
+              </p>
+            </div>
+          </div>
+          {permissions.length === 0 ? (
+            <p className="text-xs italic text-slate-400">Tài khoản chưa được cấp quyền tính năng nào.</p>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {TEACHER_PERMISSION_META.filter((m) => permissions.includes(m.id)).map((m) => (
+                <span
+                  key={m.id}
+                  className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 text-xs font-bold text-emerald-800"
+                >
+                  {m.label}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Database Storage Status, Backup & Demo Mode Control (Admin only) */}
+      {isAdmin && (
       <div className="rounded-[22px] bg-white p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -334,8 +389,10 @@ export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated
           </div>
         </div>
       </div>
+      )}
 
       {/* Lock / Unlock Student & Parent Accounts */}
+      {canManageStudents && (
       <div className="rounded-[22px] bg-white shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 overflow-hidden">
         <div className="p-6 border-b border-slate-100">
           <h2 className="text-lg font-extrabold text-slate-900">Quản lý trạng thái khóa tài khoản Học sinh &amp; Phụ huynh</h2>
@@ -398,6 +455,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated
           </table>
         </div>
       </div>
+      )}
     </div>
   );
 };

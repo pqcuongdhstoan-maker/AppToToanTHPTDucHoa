@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Menu, X } from 'lucide-react';
-import type { AuthSession } from '../../types';
+import { hasTeacherPermission, type AuthSession, type TeacherPermission } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { ApiKeyHeaderButton, ApiKeyModal, OPEN_GEMINI_SETTINGS_EVENT } from '../ApiKeySettings';
 import { getGeminiApiKey } from '../../lib/geminiSettings';
@@ -12,21 +12,25 @@ export type TeacherTab =
   | 'exams'
   | 'assignments'
   | 'reports'
+  | 'teachers'
   | 'account';
 
 interface NavItem {
   id: TeacherTab;
   label: string;
   emoji: string;
+  adminOnly?: boolean;
+  permission?: TeacherPermission;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'overview', label: 'Tổng quan', emoji: '📊' },
-  { id: 'years_classes', label: 'Năm học & Lớp', emoji: '🏫' },
-  { id: 'students', label: 'Học sinh', emoji: '👨‍🎓' },
-  { id: 'exams', label: 'Đề bài', emoji: '📝' },
-  { id: 'assignments', label: 'Giao bài', emoji: '📤' },
-  { id: 'reports', label: 'Báo cáo phụ huynh', emoji: '📧' },
+  { id: 'overview', label: 'Tổng quan', emoji: '📊', permission: 'overview' },
+  { id: 'years_classes', label: 'Năm học & Lớp', emoji: '🏫', permission: 'years_classes' },
+  { id: 'students', label: 'Học sinh', emoji: '👨‍🎓', permission: 'students' },
+  { id: 'exams', label: 'Đề bài', emoji: '📝', permission: 'exams' },
+  { id: 'assignments', label: 'Giao bài', emoji: '📤', permission: 'assignments' },
+  { id: 'reports', label: 'Báo cáo phụ huynh', emoji: '📧', permission: 'reports' },
+  { id: 'teachers', label: 'Quản lý giáo viên', emoji: '👩‍🏫', adminOnly: true },
   { id: 'account', label: 'Tài khoản', emoji: '🔑' },
 ];
 
@@ -50,20 +54,29 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   const [keyModalMissingNotice, setKeyModalMissingNotice] = useState(false);
   const [ephemeralStorage, setEphemeralStorage] = useState(false);
 
+  const isAdmin = session.isAdmin !== false;
+  const canUseAi = hasTeacherPermission(session, 'ai_tool');
+  const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.adminOnly) return isAdmin;
+    if (item.permission) return hasTeacherPermission(session, item.permission);
+    return true;
+  });
+
   const openKeyModal = (missingNotice: boolean) => {
     setKeyModalMissingNotice(missingNotice && !getGeminiApiKey());
     setKeyModalOpen(true);
   };
 
   useEffect(() => {
-    // No key yet -> prompt once when the teacher enters the app.
+    if (!canUseAi) return;
+    // No key yet -> prompt once when a teacher with AI access enters the app.
     if (!getGeminiApiKey()) {
       openKeyModal(true);
     }
     const onOpenRequest = () => openKeyModal(true);
     window.addEventListener(OPEN_GEMINI_SETTINGS_EVENT, onOpenRequest);
     return () => window.removeEventListener(OPEN_GEMINI_SETTINGS_EVENT, onOpenRequest);
-  }, []);
+  }, [canUseAi]);
 
   useEffect(() => {
     if (session.mode !== 'real') {
@@ -81,7 +94,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
     };
   }, [session.mode]);
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
+  const currentNav = visibleNavItems.find((n) => n.id === activeTab) || visibleNavItems[0] || NAV_ITEMS[NAV_ITEMS.length - 1];
 
   const renderSidebarContent = () => (
     <div className="sidebar-bg-gradient relative flex flex-col h-full text-white overflow-hidden select-none">
@@ -110,7 +123,8 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
               TOÁN THPT · LỚP 10 · 11 · 12
             </div>
             <div className="text-xs font-extrabold text-[#22d3ee] mt-1">
-              Giáo viên{session.mode === 'demo' ? ' (Dùng thử)' : ''}
+              {isAdmin ? 'Quản trị viên' : 'Giáo viên'}
+              {session.mode === 'demo' ? ' (Dùng thử)' : ''}
             </div>
           </div>
         </div>
@@ -118,7 +132,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
 
       {/* 7 Navigation Items in exact order */}
       <nav className="relative z-10 flex-1 px-4 py-5 space-y-1.5 overflow-y-auto">
-        {NAV_ITEMS.map((item) => {
+        {visibleNavItems.map((item) => {
           const isActive = item.id === activeTab;
           return (
             <button
@@ -195,7 +209,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <ApiKeyHeaderButton onClick={() => openKeyModal(false)} />
+            {canUseAi && <ApiKeyHeaderButton onClick={() => openKeyModal(false)} />}
             <span className="hidden xl:inline text-sm font-semibold text-slate-600">
               {session.displayName}
             </span>
@@ -223,11 +237,13 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
         </main>
       </div>
 
-      <ApiKeyModal
-        open={keyModalOpen}
-        missingKeyNotice={keyModalMissingNotice}
-        onClose={() => setKeyModalOpen(false)}
-      />
+      {canUseAi && (
+        <ApiKeyModal
+          open={keyModalOpen}
+          missingKeyNotice={keyModalMissingNotice}
+          onClose={() => setKeyModalOpen(false)}
+        />
+      )}
     </div>
   );
 };

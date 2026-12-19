@@ -1,5 +1,5 @@
 import React, { Component, useCallback, useEffect, useState } from 'react';
-import type { AuthSession, DashboardStats, Exam } from './types';
+import { hasTeacherPermission, type AuthSession, type DashboardStats, type Exam, type TeacherPermission } from './types';
 import { apiFetch, clearAuthToken } from './lib/api';
 import { testFirestoreConnection } from './lib/firebase';
 import { LoginPage } from './components/LoginPage';
@@ -10,6 +10,7 @@ import { StudentsPage } from './components/teacher/StudentsPage';
 import { ExamsPage } from './components/teacher/ExamsPage';
 import { AssignmentsPage } from './components/teacher/AssignmentsPage';
 import { ParentReportsPage } from './components/teacher/ParentReportsPage';
+import { TeachersPage } from './components/teacher/TeachersPage';
 import { AccountPage } from './components/teacher/AccountPage';
 import { ManualExamEditor } from './components/exams/ManualExamEditor';
 import { PdfExamEditor } from './components/exams/PdfExamEditor';
@@ -52,6 +53,28 @@ class AppErrorBoundary extends Component<
   }
 }
 
+const ORDERED_TEACHER_TABS: TeacherTab[] = [
+  'overview',
+  'years_classes',
+  'students',
+  'exams',
+  'assignments',
+  'reports',
+  'teachers',
+  'account',
+];
+
+function isTeacherTabAllowed(session: AuthSession | null, tab: TeacherTab): boolean {
+  if (!session || session.role !== 'teacher') return false;
+  if (tab === 'account') return true;
+  if (tab === 'teachers') return session.isAdmin !== false;
+  return hasTeacherPermission(session, tab);
+}
+
+function getDefaultTeacherTab(session: AuthSession | null): TeacherTab {
+  return ORDERED_TEACHER_TABS.find((t) => isTeacherTabAllowed(session, t)) || 'account';
+}
+
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [activeTab, setActiveTab] = useState<TeacherTab>('overview');
@@ -71,7 +94,7 @@ export default function App() {
   }, []);
 
   const refreshDashboard = useCallback(async () => {
-    if (!session || session.role !== 'teacher') return;
+    if (!session || session.role !== 'teacher' || !hasTeacherPermission(session, 'overview')) return;
     try {
       const res = await apiFetch<{ stats: DashboardStats }>('/api/teacher/dashboard');
       setStats(res.stats);
@@ -82,6 +105,11 @@ export default function App() {
 
   useEffect(() => {
     if (session?.role === 'teacher') {
+      if (!isTeacherTabAllowed(session, activeTab)) {
+        setEditorState(null);
+        setActiveTab(getDefaultTeacherTab(session));
+        return;
+      }
       refreshDashboard();
     }
   }, [session, activeTab, refreshDashboard]);
@@ -114,7 +142,7 @@ export default function App() {
         <LoginPage
           onLoginSuccess={(newSession) => {
             setSession(newSession);
-            setActiveTab('overview');
+            setActiveTab(newSession.role === 'teacher' ? getDefaultTeacherTab(newSession) : 'overview');
             setEditorState(null);
           }}
         />
@@ -139,12 +167,39 @@ export default function App() {
   }
 
   // Teacher Portal
+  const isAdmin = session.isAdmin !== false;
+  const canCreateExam = hasTeacherPermission(session, 'exams');
+  const canUseAi = hasTeacherPermission(session, 'ai_tool');
+  const canAssign = hasTeacherPermission(session, 'assignments');
+  const effectiveTab = isTeacherTabAllowed(session, activeTab) ? activeTab : getDefaultTeacherTab(session);
+
+  const openEditorSafely = (kind: 'ai' | 'manual' | 'pdf', exam?: Exam | null) => {
+    if (kind === 'ai' && !exam && !canUseAi) return;
+    if ((kind !== 'ai' || Boolean(exam)) && !canCreateExam) return;
+    setEditorState({
+      kind: kind === 'ai' && exam ? 'manual' : kind,
+      exam: exam || null,
+      sourceOverride: kind === 'ai' ? 'ai' : undefined,
+    });
+  };
+
+  const handlePermissionsSynced = (nextPerms: TeacherPermission[]) => {
+    setSession((prev) => {
+      if (!prev || prev.role !== 'teacher' || prev.isAdmin !== false) return prev;
+      const cur = (prev.permissions || []).slice().sort().join(',');
+      const nxt = nextPerms.slice().sort().join(',');
+      if (cur === nxt) return prev;
+      return { ...prev, permissions: nextPerms };
+    });
+  };
+
   return (
     <AppErrorBoundary>
       <TeacherLayout
         session={session}
-        activeTab={activeTab}
+        activeTab={effectiveTab}
         onSelectTab={(tab) => {
+          if (!isTeacherTabAllowed(session, tab)) return;
           setEditorState(null);
           setActiveTab(tab);
         }}
@@ -157,7 +212,7 @@ export default function App() {
               sourceOverride={editorState.sourceOverride}
               onSaved={() => {
                 setEditorState(null);
-                setActiveTab('exams');
+                setActiveTab(canCreateExam ? 'exams' : getDefaultTeacherTab(session));
                 refreshDashboard();
               }}
               onCancel={() => setEditorState(null)}
@@ -167,7 +222,7 @@ export default function App() {
               initialExam={editorState.exam}
               onSaved={() => {
                 setEditorState(null);
-                setActiveTab('exams');
+                setActiveTab(canCreateExam ? 'exams' : getDefaultTeacherTab(session));
                 refreshDashboard();
               }}
               onCancel={() => setEditorState(null)}
@@ -175,52 +230,61 @@ export default function App() {
           ) : (
             <AiExamToolModal
               onImportIntoEditor={(draftExam) => {
+                if (!canCreateExam) {
+                  setEditorState(null);
+                  return;
+                }
                 setEditorState({ kind: 'manual', exam: draftExam, sourceOverride: 'ai' });
               }}
               onCancel={() => setEditorState(null)}
             />
           )
-        ) : activeTab === 'overview' ? (
+        ) : effectiveTab === 'overview' ? (
           <OverviewPage
             stats={stats}
             mode={session.mode}
-            onCreateExam={(kind) => setEditorState({ kind, exam: null })}
-            onGoAssign={() => setActiveTab('assignments')}
-            onResetDemo={session.mode === 'demo' ? handleResetDemo : undefined}
+            canCreateExam={canCreateExam}
+            canUseAi={canUseAi}
+            canAssign={canAssign}
+            onCreateExam={(kind) => openEditorSafely(kind, null)}
+            onGoAssign={() => canAssign && setActiveTab('assignments')}
+            onResetDemo={session.mode === 'demo' && isAdmin ? handleResetDemo : undefined}
           />
-        ) : activeTab === 'years_classes' ? (
+        ) : effectiveTab === 'years_classes' ? (
           <YearsClassesPage onDataChanged={refreshDashboard} />
-        ) : activeTab === 'students' ? (
+        ) : effectiveTab === 'students' ? (
           <StudentsPage onDataChanged={refreshDashboard} />
-        ) : activeTab === 'exams' ? (
+        ) : effectiveTab === 'exams' ? (
           <ExamsPage
-            onOpenEditor={(kind, exam) =>
-              setEditorState({
-                kind: kind === 'ai' && exam ? 'manual' : kind,
-                exam: exam || null,
-                sourceOverride: kind === 'ai' ? 'ai' : undefined,
-              })
-            }
+            canUseAi={canUseAi}
+            canAssign={canAssign}
+            onOpenEditor={(kind, exam) => openEditorSafely(kind, exam)}
             onAssignExam={(examId) => {
+              if (!canAssign) return;
               setPreselectedExamId(examId);
               setActiveTab('assignments');
             }}
             onDataChanged={refreshDashboard}
           />
-        ) : activeTab === 'assignments' ? (
+        ) : effectiveTab === 'assignments' ? (
           <AssignmentsPage
             preselectedExamId={preselectedExamId}
             onClearPreselectedExam={() => setPreselectedExamId(null)}
             onDataChanged={refreshDashboard}
           />
-        ) : activeTab === 'reports' ? (
+        ) : effectiveTab === 'reports' ? (
           <ParentReportsPage />
+        ) : effectiveTab === 'teachers' && isAdmin ? (
+          <TeachersPage />
         ) : (
           <AccountPage
             mode={session.mode}
+            isAdmin={isAdmin}
+            permissions={session.permissions || []}
             onProfileUpdated={(newName) =>
               setSession((prev) => (prev ? { ...prev, displayName: newName } : prev))
             }
+            onPermissionsSynced={handlePermissionsSynced}
           />
         )}
       </TeacherLayout>

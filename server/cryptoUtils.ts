@@ -57,6 +57,8 @@ export interface TokenPayload {
   role: 'teacher' | 'student' | 'parent';
   mode: 'demo' | 'real';
   username: string;
+  teacherId?: string;
+  isAdmin?: boolean;
   studentId?: string;
   exp: number;
 }

@@ -236,7 +236,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
           </form>
 
           <p className="mt-6 text-center text-sm text-slate-500">
-            Học sinh và phụ huynh dùng tài khoản do Thầy Cường cấp.
+            Giáo viên, học sinh và phụ huynh dùng tài khoản do quản trị viên / giáo viên cấp.
           </p>
         </div>
       </div>

@@ -2,6 +2,54 @@ export type Role = 'teacher' | 'student' | 'parent';
 export type WorkspaceMode = 'demo' | 'real';
 export type GradeLevel = 10 | 11 | 12;
 
+export const TEACHER_PERMISSIONS = [
+  'overview',
+  'years_classes',
+  'students',
+  'exams',
+  'ai_tool',
+  'assignments',
+  'reports',
+] as const;
+
+export type TeacherPermission = (typeof TEACHER_PERMISSIONS)[number];
+
+export interface TeacherPermissionMeta {
+  id: TeacherPermission;
+  label: string;
+  description: string;
+}
+
+export const TEACHER_PERMISSION_META: TeacherPermissionMeta[] = [
+  { id: 'overview', label: 'Tổng quan', description: 'Xem thống kê và biểu đồ tổng hợp lớp học.' },
+  { id: 'years_classes', label: 'Năm học & Lớp', description: 'Quản lý năm học, lớp học và đồng bộ Google Sheet.' },
+  { id: 'students', label: 'Học sinh', description: 'Xem, thêm/sửa/xóa, nhập Excel, cấp PIN và khóa HS/PH.' },
+  { id: 'exams', label: 'Đề bài', description: 'Xem, soạn đề thủ công, nạp đề PDF và quản lý kho đề.' },
+  { id: 'ai_tool', label: 'Soạn đề bằng AI', description: 'Dùng công cụ Gemini AI soạn đề và nhập API key.' },
+  { id: 'assignments', label: 'Giao bài & Chấm bài', description: 'Giao đề, theo dõi tiến độ, đóng đợt và chấm tự luận.' },
+  { id: 'reports', label: 'Báo cáo phụ huynh', description: 'Xem, viết nhận xét và công bố phiếu báo cáo.' },
+];
+
+export interface StaffTeacherAccount {
+  id: string;
+  username: string;
+  displayName: string;
+  email: string;
+  permissions: TeacherPermission[];
+  locked: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function hasTeacherPermission(
+  session: { role?: Role; isAdmin?: boolean; permissions?: TeacherPermission[] } | null | undefined,
+  perm: TeacherPermission,
+): boolean {
+  if (!session || session.role !== 'teacher') return false;
+  if (session.isAdmin !== false) return true;
+  return Boolean(session.permissions?.includes(perm));
+}
+
 export type DifficultyLevel = 'Nhận biết' | 'Thông hiểu' | 'Vận dụng' | 'Vận dụng cao';
 
 export const DIFFICULTY_LEVELS: DifficultyLevel[] = [
@@ -198,6 +246,8 @@ export interface TeacherProfile {
   email: string;
   ownerVerified: boolean;
   demoEnabled: boolean;
+  isAdmin?: boolean;
+  permissions?: TeacherPermission[];
   cloudSyncedAt?: string;
 }
 
@@ -207,6 +257,9 @@ export interface AuthSession {
   mode: WorkspaceMode;
   username: string;
   displayName: string;
+  teacherId?: string;
+  isAdmin?: boolean;
+  permissions?: TeacherPermission[];
   studentId?: string;
   classId?: string;
   studentName?: string;
