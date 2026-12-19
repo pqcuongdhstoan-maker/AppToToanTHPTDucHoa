@@ -1451,6 +1451,7 @@ export async function createApiApp(): Promise<Express> {
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Lỗi khi gọi công cụ AI soạn đề.';
+      console.error('AI exam generate error:', msg);
       res.status(502).json({ error: msg });
     }
   });

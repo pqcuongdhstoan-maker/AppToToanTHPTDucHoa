@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import type { DifficultyLevel, GradeLevel, Question } from '../src/types.ts';
 import { generateId } from './cryptoUtils.ts';
 
@@ -57,12 +57,86 @@ export interface GeminiCallOptions {
   model?: string;
 }
 
+function extractReadableApiError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Lỗi không xác định từ Gemini.');
+  // Unwrap nested JSON error body if the SDK serialized it into err.message
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { code?: number; status?: string; message?: string } };
+      if (parsed.error?.message) {
+        const prefix = [parsed.error.code, parsed.error.status].filter(Boolean).join(' ');
+        return prefix ? `${prefix}: ${parsed.error.message}` : parsed.error.message;
+      }
+    } catch {
+      // keep raw message
+    }
+  }
+  return raw;
+}
+
+function isAuthKeyError(msg: string): boolean {
+  return /API_KEY_INVALID|API key not valid|invalid api key|PERMISSION_DENIED|UNAUTHENTICATED|\b401\b/i.test(msg);
+}
+
+const EXAM_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING, description: 'Tên đề kiểm tra tiếng Việt' },
+    questions: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          type: {
+            type: Type.STRING,
+            enum: ['mcq', 'true_false', 'short_answer', 'essay'],
+          },
+          prompt: { type: Type.STRING },
+          options: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                key: { type: Type.STRING, enum: ['A', 'B', 'C', 'D'] },
+                text: { type: Type.STRING },
+              },
+              required: ['key', 'text'],
+            },
+          },
+          subItems: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                key: { type: Type.STRING, enum: ['a', 'b', 'c', 'd'] },
+                text: { type: Type.STRING },
+                correct: { type: Type.BOOLEAN },
+              },
+              required: ['key', 'text', 'correct'],
+            },
+          },
+          correctAnswer: { type: Type.STRING },
+          solution: { type: Type.STRING },
+          points: { type: Type.NUMBER },
+          difficulty: {
+            type: Type.STRING,
+            enum: ['Nhận biết', 'Thông hiểu', 'Vận dụng', 'Vận dụng cao'],
+          },
+        },
+        required: ['type', 'prompt', 'solution', 'points'],
+      },
+    },
+  },
+  required: ['title', 'questions'],
+};
+
 /**
  * Standalone teacher-only server-side Gemini generator.
  * NEVER sends student lists, names, classes, or scores.
  * Key priority: key sent by the user (localStorage on their browser) > GEMINI_API_KEY env.
  * On any API error the next model in the chain is tried immediately; if all fail the
- * original error text of the last attempt is surfaced unchanged.
+ * readable error from the API is surfaced.
  */
 export async function generateExamWithGemini(
   req: AiExamGenerateRequest,
@@ -82,15 +156,18 @@ export async function generateExamWithGemini(
     : DEFAULT_GEMINI_MODEL;
   const chain = [preferred, ...GEMINI_FALLBACK_ORDER.filter((m) => m !== preferred)];
 
-  let lastError: unknown = null;
+  let lastMsg = 'Lỗi không xác định từ Gemini.';
   for (const model of chain) {
     try {
       return await generateWithModel(apiKey, model, req);
     } catch (err) {
-      lastError = err;
+      lastMsg = extractReadableApiError(err);
+      if (isAuthKeyError(lastMsg)) {
+        throw new Error(`API key Gemini không hợp lệ hoặc chưa được cấp quyền (${lastMsg}).`);
+      }
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError || 'Lỗi không xác định từ Gemini.'));
+  throw new Error(lastMsg);
 }
 
 async function generateWithModel(
@@ -98,81 +175,30 @@ async function generateWithModel(
   model: string,
   req: AiExamGenerateRequest,
 ): Promise<AiExamGenerateResult> {
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
+  const ai = new GoogleGenAI({ apiKey });
   const promptText = buildTeacherPromptText(req);
 
-  const interaction = await ai.interactions.create({
+  const response = await ai.models.generateContent({
     model,
-    system_instruction:
-      'Bạn là trợ lý chuyên môn Toán THPT Việt Nam dành riêng cho giáo viên soạn đề. ' +
-      'Trả về JSON đúng cấu trúc yêu cầu, tiếng Việt chuẩn xác, công thức Toán dùng LaTeX đặt trong $...$, ' +
-      'kiểm tra kỹ tính chính xác của đáp án và lời giải. Không chứa thông tin cá nhân hay học sinh.',
-    input: promptText,
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', description: 'Tên đề kiểm tra tiếng Việt' },
-          questions: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                type: {
-                  type: 'string',
-                  enum: ['mcq', 'true_false', 'short_answer', 'essay'],
-                },
-                prompt: { type: 'string' },
-                options: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      key: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
-                      text: { type: 'string' },
-                    },
-                    required: ['key', 'text'],
-                  },
-                },
-                subItems: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      key: { type: 'string', enum: ['a', 'b', 'c', 'd'] },
-                      text: { type: 'string' },
-                      correct: { type: 'boolean' },
-                    },
-                    required: ['key', 'text', 'correct'],
-                  },
-                },
-                correctAnswer: { type: 'string' },
-                solution: { type: 'string' },
-                points: { type: 'number' },
-                difficulty: {
-                  type: 'string',
-                  enum: ['Nhận biết', 'Thông hiểu', 'Vận dụng', 'Vận dụng cao'],
-                },
-              },
-              required: ['type', 'prompt', 'solution', 'points'],
-            },
-          },
-        },
-        required: ['title', 'questions'],
-      },
+    contents: promptText,
+    config: {
+      systemInstruction:
+        'Bạn là trợ lý chuyên môn Toán THPT Việt Nam dành riêng cho giáo viên soạn đề. ' +
+        'Trả về JSON đúng cấu trúc yêu cầu, tiếng Việt chuẩn xác, công thức Toán dùng LaTeX đặt trong $...$, ' +
+        'kiểm tra kỹ tính chính xác của đáp án và lời giải. Không chứa thông tin cá nhân hay học sinh.',
+      responseMimeType: 'application/json',
+      responseSchema: EXAM_RESPONSE_SCHEMA,
     },
   });
 
-  const rawText = interaction.output_text?.trim();
+  const rawText = (response.text || '')
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/, '')
+    .trim();
   if (!rawText) {
-    throw new Error('Gemini không trả về nội dung đề. Vui lòng thử lại.');
+    throw new Error(`Model ${model} không trả về nội dung đề. Vui lòng thử lại.`);
   }
 
   const parsed = JSON.parse(rawText) as { title?: string; questions?: any[] };
