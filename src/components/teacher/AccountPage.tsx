@@ -1,12 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Cloud, KeyRound, Lock, ShieldCheck, Unlock, UserCheck, Check } from 'lucide-react';
+import { Check, Database, Download, KeyRound, Lock, Unlock, UserCheck } from 'lucide-react';
 import type { StudentRecord, TeacherProfile, WorkspaceMode } from '../../types';
 import { apiFetch, formatVnDateTime } from '../../lib/api';
-import {
-  auth,
-  signInOwnerWithGoogle,
-  syncWorkspaceSummaryToFirestore,
-} from '../../lib/firebase';
 
 interface AccountPageProps {
   mode: WorkspaceMode;
@@ -25,19 +20,23 @@ export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated
 
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [syncing, setSyncing] = useState(false);
-  const [googleEmail, setGoogleEmail] = useState<string>(auth.currentUser?.email || '');
+  const [exporting, setExporting] = useState(false);
+  const [storage, setStorage] = useState<'postgres' | 'disk' | 'ephemeral' | ''>('');
 
   const loadData = async () => {
     try {
-      const [accRes, stuRes] = await Promise.all([
+      const [accRes, stuRes, sysRes] = await Promise.all([
         apiFetch<{ profile: TeacherProfile }>('/api/teacher/account'),
         apiFetch<{ students: (StudentRecord & { className: string })[] }>('/api/teacher/students'),
+        apiFetch<{ storage?: 'postgres' | 'disk' | 'ephemeral' }>('/api/system/status').catch(() => ({
+          storage: undefined,
+        })),
       ]);
       setProfile(accRes.profile);
       setDisplayName(accRes.profile.displayName);
       setEmail(accRes.profile.email);
       setStudents(stuRes.students);
+      if (sysRes.storage) setStorage(sysRes.storage);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể tải thông tin tài khoản.');
     }
@@ -106,42 +105,40 @@ export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated
     }
   };
 
-  const handleGoogleSync = async () => {
-    setSyncing(true);
+  const handleDownloadBackup = async () => {
+    setExporting(true);
     setMessage('');
     setError('');
     try {
-      const user = auth.currentUser || (await signInOwnerWithGoogle());
-      setGoogleEmail(user.email || '');
-      const snapshot = await apiFetch<{
-        schoolYears: any[];
-        classrooms: any[];
-        students: any[];
-        exams: any[];
-        assignments: any[];
-        submissions: any[];
-      }>('/api/teacher/cloud-sync/export');
+      const snapshot = await apiFetch<Record<string, unknown>>('/api/teacher/cloud-sync/export');
+      const nowIso = new Date().toISOString();
+      const dateStamp = nowIso.slice(0, 10);
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `sao-luu-toan-thpt-${dateStamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
 
-      const syncedAt = await syncWorkspaceSummaryToFirestore({
-        schoolYearsCount: snapshot.schoolYears.length,
-        classroomsCount: snapshot.classrooms.length,
-        studentsCount: snapshot.students.length,
-        examsCount: snapshot.exams.length,
-        assignmentsCount: snapshot.assignments.length,
-        submissionsCount: snapshot.submissions.length,
-        displayName: displayName || 'Thầy Cường',
-      });
-
-      const res = await apiFetch<{ profile: TeacherProfile }>('/api/teacher/account', {
-        method: 'PUT',
-        body: JSON.stringify({ cloudSyncedAt: syncedAt }),
-      });
-      setProfile(res.profile);
-      setMessage('Đã xác minh tài khoản Google chủ sở hữu và đồng bộ dữ liệu lên Firebase Firestore.');
+      if (mode === 'real') {
+        try {
+          const res = await apiFetch<{ profile: TeacherProfile }>('/api/teacher/account', {
+            method: 'PUT',
+            body: JSON.stringify({ cloudSyncedAt: nowIso }),
+          });
+          setProfile(res.profile);
+        } catch {
+          // backup file already downloaded
+        }
+      }
+      setMessage('Đã tải bản sao lưu dữ liệu (.json) về máy (không bao gồm mật khẩu/PIN).');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Không thể kết nối Firebase Firestore.');
+      setError(err instanceof Error ? err.message : 'Không thể xuất bản sao lưu dữ liệu.');
     } finally {
-      setSyncing(false);
+      setExporting(false);
     }
   };
 
@@ -274,26 +271,39 @@ export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated
         </form>
       </div>
 
-      {/* Firebase Firestore Cloud Sync & Demo Mode Control */}
+      {/* Database Storage Status, Backup & Demo Mode Control */}
       <div className="rounded-[22px] bg-white p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <div className="w-11 h-11 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
-              <Cloud className="w-5 h-5" />
+              <Database className="w-5 h-5" />
             </div>
             <div>
               <h2 className="text-lg font-extrabold text-slate-900">
-                Đồng bộ Firebase Firestore &amp; Chế độ Dùng thử
+                Lưu trữ dữ liệu &amp; Chế độ Dùng thử
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 {mode === 'demo'
                   ? 'Bạn đang ở chế độ Dùng thử (dữ liệu giả tách biệt hoàn toàn với dữ liệu thật).'
-                  : 'Bạn đang làm việc trên dữ liệu thật của lớp học.'}
+                  : 'Bạn đang làm việc trên dữ liệu thật của lớp học. Mọi thay đổi được lưu tự động.'}
               </p>
-              {googleEmail && (
-                <p className="text-xs font-semibold text-emerald-700 mt-1">
-                  Tài khoản Google đã xác minh: {googleEmail}
-                  {profile?.cloudSyncedAt ? ` · Đồng bộ gần nhất: ${formatVnDateTime(profile.cloudSyncedAt)}` : ''}
+              {mode === 'real' && storage && (
+                <p
+                  className={`text-xs font-semibold mt-1 inline-flex items-center gap-1.5 ${
+                    storage === 'ephemeral' ? 'text-amber-700' : 'text-emerald-700'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      storage === 'ephemeral' ? 'bg-amber-500' : 'bg-emerald-500'
+                    }`}
+                  />
+                  {storage === 'postgres'
+                    ? 'Đang lưu tự động trên Neon Postgres'
+                    : storage === 'disk'
+                      ? 'Đang lưu trên ổ đĩa máy chủ'
+                      : 'Đang lưu tạm (chưa kết nối cơ sở dữ liệu)'}
+                  {profile?.cloudSyncedAt ? ` · Sao lưu gần nhất: ${formatVnDateTime(profile.cloudSyncedAt)}` : ''}
                 </p>
               )}
             </div>
@@ -302,12 +312,12 @@ export const AccountPage: React.FC<AccountPageProps> = ({ mode, onProfileUpdated
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              disabled={syncing}
-              onClick={handleGoogleSync}
+              disabled={exporting}
+              onClick={handleDownloadBackup}
               className="inline-flex items-center gap-2 rounded-xl bg-[#00a8cc] hover:bg-[#0090b0] px-4 py-2.5 text-xs font-bold text-white cursor-pointer disabled:opacity-60"
             >
-              <ShieldCheck className="w-4 h-4" />
-              {syncing ? 'Đang đồng bộ...' : 'Xác minh Google & Đồng bộ Firestore'}
+              <Download className="w-4 h-4" />
+              {exporting ? 'Đang xuất...' : 'Tải bản sao lưu (.json)'}
             </button>
 
             <button
