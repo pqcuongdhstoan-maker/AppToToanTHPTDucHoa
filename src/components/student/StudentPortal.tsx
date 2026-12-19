@@ -6,8 +6,12 @@ import {
   Eye,
   FileText,
   Flag,
+  ImagePlus,
+  Keyboard,
+  Loader2,
   Maximize2,
   Send,
+  Trash2,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -15,14 +19,39 @@ import type {
   Assignment,
   AuthSession,
   Exam,
+  ExamMediaItem,
   Question,
+  StudentAttachmentRef,
   Submission,
   SubmissionAnswerValue,
   SubmitReason,
 } from '../../types';
 import { apiFetch, formatVnDateTime } from '../../lib/api';
-import { MathText } from '../MathText';
+import {
+  getCachedMediaUrl,
+  preloadMediaIds,
+  subscribeMediaCache,
+  uploadStudentImageFile,
+} from '../../lib/mediaCache';
+import { RichMathContent } from '../RichMathContent';
 import { PdfViewerCanvas } from '../exams/PdfViewerCanvas';
+
+const STUDENT_MATH_SNIPPETS: { label: string; tex: string }[] = [
+  { label: 'a/b', tex: '$\\frac{a}{b}$' },
+  { label: '√x', tex: '$\\sqrt{x}$' },
+  { label: 'x²', tex: '$x^{2}$' },
+  { label: 'aₙ', tex: '$a_{n}$' },
+  { label: 'log', tex: '$\\log_{a} b$' },
+  { label: '∫', tex: '$\\int_{a}^{b} f(x)\\,dx$' },
+  { label: '≤', tex: '$\\le$' },
+  { label: '≥', tex: '$\\ge$' },
+  { label: '≠', tex: '$\\ne$' },
+  { label: '⇔', tex: '$\\Leftrightarrow$' },
+  { label: '⇒', tex: '$\\Rightarrow$' },
+  { label: '⊥', tex: '$\\perp$' },
+  { label: 'π', tex: '$\\pi$' },
+  { label: '°', tex: '$^\\circ$' },
+];
 
 interface StudentAssignmentItem {
   id: string;
@@ -30,7 +59,7 @@ interface StudentAssignmentItem {
   examTitle: string;
   grade: number;
   category: string;
-  source: 'manual' | 'ai' | 'pdf';
+  source: 'manual' | 'ai' | 'pdf' | 'word';
   questionCount: number;
   openAt: string;
   closeAt: string;
@@ -49,6 +78,8 @@ interface StudentAssignmentItem {
     canSeeScore: boolean;
     canSeeAnswers: boolean;
     score: number | null;
+    autoScore?: number | null;
+    pendingEssayGrading?: boolean;
     maxScore: number;
   } | null;
 }
@@ -86,6 +117,37 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   const answersRef = useRef(answers);
   const flaggedRef = useRef(flaggedIds);
   const submittingRef = useRef(false);
+  // Guard so opening OS file-chooser for essay photo attachment NEVER triggers false tab_switch auto-submit
+  const filePickerOpenRef = useRef(false);
+  const filePickerTimerRef = useRef<number | null>(null);
+
+  const beginSafeFilePicker = useCallback(() => {
+    filePickerOpenRef.current = true;
+    if (filePickerTimerRef.current) window.clearTimeout(filePickerTimerRef.current);
+    filePickerTimerRef.current = window.setTimeout(() => {
+      filePickerOpenRef.current = false;
+    }, 90000);
+  }, []);
+
+  const endSafeFilePicker = useCallback(() => {
+    window.setTimeout(() => {
+      filePickerOpenRef.current = false;
+      if (filePickerTimerRef.current) {
+        window.clearTimeout(filePickerTimerRef.current);
+        filePickerTimerRef.current = null;
+      }
+    }, 1200);
+  }, []);
+
+  useEffect(() => {
+    const onFocusBack = () => {
+      if (filePickerOpenRef.current) {
+        endSafeFilePicker();
+      }
+    };
+    window.addEventListener('focus', onFocusBack);
+    return () => window.removeEventListener('focus', onFocusBack);
+  }, [endSafeFilePicker]);
 
   // Manual submit confirmation modal
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
@@ -241,11 +303,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     return () => clearInterval(id);
   }, [activeSession, submitExam]);
 
-  // Tab switch detection strictly via document.visibilityState === 'hidden' (NEVER blur alone!)
+  // Tab switch detection strictly via document.visibilityState === 'hidden' (NEVER blur alone, and guarded during essay file picker!)
   useEffect(() => {
     if (!activeSession) return;
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden' && !submittingRef.current) {
+      if (document.visibilityState === 'hidden' && !submittingRef.current && !filePickerOpenRef.current) {
         submitExam('tab_switch');
       }
     };
@@ -253,14 +315,32 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [activeSession, submitExam]);
 
+  // Preload all authorized exam media (formulas & illustrations) in 1 batch request!
+  useEffect(() => {
+    const map = activeSession?.exam.mediaMap || reviewData?.exam?.mediaMap;
+    const ids: string[] = [];
+    if (map) {
+      Object.values(map).forEach((m) => {
+        if (m.mediaId) ids.push(m.mediaId);
+      });
+    }
+    const subAnswers = activeSession ? answers : reviewData?.submission.answers || {};
+    Object.values(subAnswers).forEach((a) => {
+      a.attachments?.forEach((att) => {
+        if (att.mediaId) ids.push(att.mediaId);
+      });
+    });
+    if (ids.length > 0) preloadMediaIds(ids);
+  }, [activeSession?.exam.id, reviewData?.submission.id]);
+
   const startOrResumeExam = async (asg: StudentAssignmentItem) => {
     setConfirmStartAsg(null);
     setError('');
     try {
-      // Request fullscreen if browser supports it
+      // Request fullscreen non-blocking (never await: some browsers/webviews hang requestFullscreen() forever!)
       try {
         if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
-          await document.documentElement.requestFullscreen();
+          Promise.resolve(document.documentElement.requestFullscreen()).catch(() => {});
         }
       } catch {
         // Ignore if iframe or device blocks fullscreen
@@ -331,8 +411,14 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   const isQuestionAnswered = (q: Question, ans?: SubmissionAnswerValue): boolean => {
     if (!ans) return false;
     if (q.type === 'mcq') return Boolean(ans.choice);
-    if (q.type === 'short_answer') return Boolean(ans.shortText?.trim());
-    if (q.type === 'essay') return Boolean(ans.essayText?.trim());
+    if (q.type === 'short_answer') return ans.shortText !== undefined && ans.shortText.trim() !== '';
+    if (q.type === 'essay') {
+      return Boolean(
+        ans.essayText?.trim() ||
+          (ans.attachments && ans.attachments.length > 0) ||
+          ans.attachmentDataUrl,
+      );
+    }
     if (q.type === 'true_false') {
       const tf = ans.tf || {};
       return Object.keys(tf).length > 0;
@@ -458,43 +544,104 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                 <PdfViewerCanvas fileId={exam.pdfStudentFileId} interactiveRedact={false} />
               </div>
             ) : (
-              <div className="space-y-4">
-                {exam.questions.map((q, idx) => (
-                  <div
-                    id={`question-card-${q.id}`}
-                    key={q.id}
-                    className="rounded-[22px] bg-white p-5 sm:p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-4"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="font-bold text-slate-900 text-base">
-                        <span className="text-indigo-700 mr-2">Câu {idx + 1} ({q.points}đ):</span>
-                        <MathText text={q.prompt} />
+              <div className="space-y-5">
+                {exam.sections && exam.sections.length > 0 ? (
+                  exam.sections.map((sec) => {
+                    const secQuestions = exam.questions.filter((q) => q.sectionKey === sec.key);
+                    if (secQuestions.length === 0) return null;
+                    return (
+                      <div key={sec.key} className="space-y-4">
+                        <div className="rounded-2xl bg-gradient-to-r from-[#eef2ff] to-[#ecfeff] border border-indigo-200/70 p-4 space-y-1">
+                          <div className="font-extrabold text-sm sm:text-base text-indigo-950">{sec.title}</div>
+                          {sec.instructions && (
+                            <div className="text-xs text-slate-700 whitespace-pre-wrap">{sec.instructions}</div>
+                          )}
+                        </div>
+                        {secQuestions.map((q) => (
+                          <div
+                            id={`question-card-${q.id}`}
+                            key={q.id}
+                            className="rounded-[22px] bg-white p-5 sm:p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-4"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="font-medium text-slate-900 text-sm sm:text-base min-w-0 flex-1">
+                                <span className="font-extrabold text-indigo-700 mr-2">
+                                  Câu {q.originalNumber ?? q.number} ({q.points}đ):
+                                </span>
+                                <RichMathContent text={q.prompt} mediaMap={exam.mediaMap} enableLightbox />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => toggleFlag(q.id)}
+                                className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold shrink-0 cursor-pointer ${
+                                  flaggedIds.includes(q.id)
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                                }`}
+                              >
+                                <Flag className="w-3.5 h-3.5" />
+                                {flaggedIds.includes(q.id) ? 'Đã đánh dấu' : 'Đánh dấu'}
+                              </button>
+                            </div>
+
+                            {q.imageDataUrl && (
+                              <img src={q.imageDataUrl} alt={`Hình câu ${q.originalNumber ?? q.number}`} className="max-h-64 rounded-xl border" />
+                            )}
+
+                            <QuestionAnswerControl
+                              question={q}
+                              mediaMap={exam.mediaMap}
+                              value={answers[q.id]}
+                              onChange={(val) => updateAnswer(q.id, val)}
+                              onBeforeFilePicker={beginSafeFilePicker}
+                              onAfterFilePicker={endSafeFilePicker}
+                            />
+                          </div>
+                        ))}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => toggleFlag(q.id)}
-                        className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold shrink-0 cursor-pointer ${
-                          flaggedIds.includes(q.id)
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
-                        }`}
-                      >
-                        <Flag className="w-3.5 h-3.5" />
-                        {flaggedIds.includes(q.id) ? 'Đã đánh dấu' : 'Đánh dấu'}
-                      </button>
+                    );
+                  })
+                ) : (
+                  exam.questions.map((q, idx) => (
+                    <div
+                      id={`question-card-${q.id}`}
+                      key={q.id}
+                      className="rounded-[22px] bg-white p-5 sm:p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-4"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="font-bold text-slate-900 text-base min-w-0 flex-1">
+                          <span className="text-indigo-700 mr-2">Câu {q.originalNumber ?? idx + 1} ({q.points}đ):</span>
+                          <RichMathContent text={q.prompt} mediaMap={exam.mediaMap} enableLightbox />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => toggleFlag(q.id)}
+                          className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold shrink-0 cursor-pointer ${
+                            flaggedIds.includes(q.id)
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                          }`}
+                        >
+                          <Flag className="w-3.5 h-3.5" />
+                          {flaggedIds.includes(q.id) ? 'Đã đánh dấu' : 'Đánh dấu'}
+                        </button>
+                      </div>
+
+                      {q.imageDataUrl && (
+                        <img src={q.imageDataUrl} alt={`Hình câu ${idx + 1}`} className="max-h-64 rounded-xl border" />
+                      )}
+
+                      <QuestionAnswerControl
+                        question={q}
+                        mediaMap={exam.mediaMap}
+                        value={answers[q.id]}
+                        onChange={(val) => updateAnswer(q.id, val)}
+                        onBeforeFilePicker={beginSafeFilePicker}
+                        onAfterFilePicker={endSafeFilePicker}
+                      />
                     </div>
-
-                    {q.imageDataUrl && (
-                      <img src={q.imageDataUrl} alt={`Hình câu ${idx + 1}`} className="max-h-64 rounded-xl border" />
-                    )}
-
-                    <QuestionAnswerControl
-                      question={q}
-                      value={answers[q.id]}
-                      onChange={(val) => updateAnswer(q.id, val)}
-                    />
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             )}
           </div>
@@ -565,7 +712,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-extrabold text-sm text-indigo-700">
-                        Câu {idx + 1}{' '}
+                        {q.sectionKey ? `P.${q.sectionKey} · ` : ''}Câu {q.originalNumber ?? idx + 1}{' '}
                         <span className="text-xs font-medium text-slate-500">({q.points}đ)</span>
                       </span>
                       <button
@@ -583,9 +730,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                     </div>
                     <QuestionAnswerControl
                       question={q}
+                      mediaMap={exam.mediaMap}
                       value={answers[q.id]}
-                      compact={isPdfExam}
+                      compact
                       onChange={(val) => updateAnswer(q.id, val)}
+                      onBeforeFilePicker={beginSafeFilePicker}
+                      onAfterFilePicker={endSafeFilePicker}
                     />
                   </div>
                 ))}
@@ -736,10 +886,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                           Đã nộp lúc {formatVnDateTime(asg.latestSubmission.submittedAt)} (
                           {reasonLabel(asg.latestSubmission.submitReason)})
                         </span>
-                        {asg.latestSubmission.canSeeScore && asg.latestSubmission.score !== null && (
-                          <span className="text-indigo-700">
-                            · Điểm: {asg.latestSubmission.score}/{asg.latestSubmission.maxScore}
+                        {asg.latestSubmission.pendingEssayGrading ? (
+                          <span className="text-amber-700">
+                            · Chờ chấm tự luận
+                            {asg.latestSubmission.canSeeScore && asg.latestSubmission.autoScore !== null && asg.latestSubmission.autoScore !== undefined
+                              ? ` (Điểm TN tạm tính: ${asg.latestSubmission.autoScore})`
+                              : ''}
                           </span>
+                        ) : (
+                          asg.latestSubmission.canSeeScore &&
+                          asg.latestSubmission.score !== null && (
+                            <span className="text-indigo-700">
+                              · Điểm: {asg.latestSubmission.score}/{asg.latestSubmission.maxScore}
+                            </span>
+                          )
                         )}
                       </div>
                     )}
@@ -862,12 +1022,32 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
             </div>
 
             <div className="p-6 overflow-y-auto space-y-5">
-              {reviewData.canSeeScore && reviewData.submission.totalScore !== null ? (
-                <div className="rounded-2xl bg-indigo-50 border border-indigo-200 p-5 text-center">
+              {reviewData.submission.pendingEssayGrading ? (
+                <div className="rounded-2xl bg-amber-50 border border-amber-200 p-5 text-center space-y-1.5">
+                  <div className="inline-flex rounded-full bg-amber-200/70 px-3 py-1 text-xs font-extrabold uppercase text-amber-900">
+                    Chờ chấm tự luận
+                  </div>
+                  {reviewData.canSeeScore && reviewData.submission.autoScore !== null && (
+                    <div className="text-lg font-extrabold text-indigo-800 pt-1 tabular-nums">
+                      Điểm trắc nghiệm tạm tính: {reviewData.submission.autoScore}
+                    </div>
+                  )}
+                  <p className="text-xs text-amber-900">
+                    Phần tự luận đang chờ giáo viên chấm điểm và xác nhận. Tổng điểm cuối cùng sẽ hiển thị sau khi giáo viên hoàn tất chấm tự luận.
+                  </p>
+                </div>
+              ) : reviewData.canSeeScore && reviewData.submission.totalScore !== null ? (
+                <div className="rounded-2xl bg-indigo-50 border border-indigo-200 p-5 text-center space-y-1">
                   <div className="text-xs font-bold uppercase text-indigo-700">Điểm bài làm của em</div>
                   <div className="text-4xl font-extrabold text-[#3b4cca] mt-1 tabular-nums">
                     {reviewData.submission.totalScore} / {reviewData.submission.maxScore}
                   </div>
+                  {reviewData.submission.essayScore !== null && (
+                    <div className="text-xs font-semibold text-slate-600 tabular-nums">
+                      Trắc nghiệm: <strong>{reviewData.submission.autoScore}</strong> · Tự luận:{' '}
+                      <strong>{reviewData.submission.essayScore}</strong>
+                    </div>
+                  )}
                   {reviewData.submission.teacherFeedback && (
                     <p className="mt-2 text-sm text-slate-700">
                       Nhận xét của thầy: {reviewData.submission.teacherFeedback}
@@ -886,7 +1066,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                   {reviewData.exam.questions.map((q, idx) => (
                     <div key={q.id} className="rounded-2xl border border-slate-200 p-4 space-y-2 text-sm">
                       <div className="font-bold text-slate-900">
-                        Câu {idx + 1}: <MathText text={q.prompt} />
+                        {q.sectionKey ? `Phần ${q.sectionKey} – ` : ''}Câu {q.originalNumber ?? idx + 1}:{' '}
+                        <RichMathContent text={q.prompt} mediaMap={reviewData.exam?.mediaMap} enableLightbox />
                       </div>
                       {q.type === 'mcq' && (
                         <div className="text-xs space-y-1">
@@ -898,19 +1079,62 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                           )}
                         </div>
                       )}
+                      {q.type === 'true_false' && q.subItems && (
+                        <div className="space-y-1 text-xs">
+                          {q.subItems.map((sub) => {
+                            const chosen = reviewData.submission.answers[q.id]?.tf?.[sub.key];
+                            return (
+                              <div key={sub.key} className="flex flex-wrap items-center gap-2">
+                                <span className="font-bold text-indigo-700">{sub.key})</span>
+                                <span>
+                                  Em chọn:{' '}
+                                  <strong>
+                                    {chosen === true ? 'Đúng' : chosen === false ? 'Sai' : 'Chưa trả lời'}
+                                  </strong>
+                                </span>
+                                {typeof sub.correct === 'boolean' && (
+                                  <span className="text-emerald-700 font-bold">
+                                    · Đáp án: {sub.correct ? 'Đúng' : 'Sai'}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                       {q.type === 'short_answer' && (
                         <div className="text-xs space-y-1">
                           <div>
-                            Em nhập: <strong>{reviewData.submission.answers[q.id]?.shortText || 'Bỏ trống'}</strong>
+                            Em nhập:{' '}
+                            <strong>
+                              {reviewData.submission.answers[q.id]?.shortText !== undefined &&
+                              reviewData.submission.answers[q.id]?.shortText !== ''
+                                ? reviewData.submission.answers[q.id]?.shortText
+                                : 'Bỏ trống'}
+                            </strong>
                           </div>
-                          {q.correctAnswer && (
+                          {q.correctAnswer !== undefined && q.correctAnswer !== '' && (
                             <div className="text-emerald-700 font-bold">Đáp án đúng: {q.correctAnswer}</div>
+                          )}
+                        </div>
+                      )}
+                      {q.type === 'essay' && (
+                        <div className="text-xs space-y-1.5">
+                          <div className="rounded-xl bg-slate-50 p-2.5 whitespace-pre-wrap">
+                            <strong>Bài làm của em:</strong>{' '}
+                            {reviewData.submission.answers[q.id]?.essayText || '(Chưa nhập chữ)'}
+                          </div>
+                          {typeof reviewData.submission.essayQuestionScores?.[q.id] === 'number' && (
+                            <div className="font-bold text-indigo-700">
+                              Điểm giáo viên chấm: {reviewData.submission.essayQuestionScores[q.id]} / {q.points}
+                            </div>
                           )}
                         </div>
                       )}
                       {q.solution && (
                         <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-700">
-                          <strong>Lời giải:</strong> <MathText text={q.solution} />
+                          <strong>Lời giải:</strong>{' '}
+                          <RichMathContent text={q.solution} mediaMap={reviewData.exam?.mediaMap} enableLightbox />
                         </div>
                       )}
                     </div>
@@ -927,17 +1151,34 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
 
 interface QuestionAnswerControlProps {
   question: Question;
+  mediaMap?: Record<string, ExamMediaItem>;
   value?: SubmissionAnswerValue;
   compact?: boolean;
   onChange: (val: SubmissionAnswerValue) => void;
+  onBeforeFilePicker?: () => void;
+  onAfterFilePicker?: () => void;
 }
 
 const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
   question,
+  mediaMap,
   value,
   compact = false,
   onChange,
+  onBeforeFilePicker,
+  onAfterFilePicker,
 }) => {
+  const [showMathBar, setShowMathBar] = useState(false);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [photoErr, setPhotoErr] = useState('');
+  const [, setCacheTick] = useState(0);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const unsub = subscribeMediaCache(() => setCacheTick((n) => n + 1));
+    return unsub;
+  }, []);
+
   if (question.type === 'mcq' && question.options) {
     return (
       <div className={compact ? 'grid grid-cols-4 gap-2' : 'grid grid-cols-1 sm:grid-cols-2 gap-2.5'}>
@@ -961,7 +1202,11 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
               >
                 {opt.key}
               </span>
-              {!compact && <MathText text={opt.text} />}
+              {!compact && (
+                <div className="min-w-0 flex-1">
+                  <RichMathContent text={opt.text} mediaMap={mediaMap} enableLightbox />
+                </div>
+              )}
             </button>
           );
         })}
@@ -981,7 +1226,7 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
             >
               <div className="flex-1 min-w-[140px]">
                 <strong className="text-indigo-700 mr-1.5">{sub.key})</strong>
-                {!compact && <MathText text={sub.text} />}
+                {!compact && <RichMathContent text={sub.text} mediaMap={mediaMap} enableLightbox />}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
@@ -1023,24 +1268,169 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
       <div>
         <input
           type="text"
-          value={value?.shortText || ''}
+          value={value?.shortText ?? ''}
           onChange={(e) => onChange({ ...value, shortText: e.target.value })}
-          placeholder="Nhập kết quả trả lời ngắn..."
+          placeholder="Nhập đáp số (ví dụ: 0, 2,5 hoặc -1,5)..."
           className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm font-bold text-slate-900 focus:outline-none focus:border-indigo-500"
         />
       </div>
     );
   }
 
+  // Phần IV: Essay question (with essay sub-items a/b/c display, math keyboard, and safe photo attachment!)
+  const attachments: StudentAttachmentRef[] = value?.attachments || [];
+
+  const insertMath = (tex: string) => {
+    const el = textareaRef.current;
+    const cur = value?.essayText || '';
+    if (!el) {
+      onChange({ ...value, essayText: `${cur} ${tex}`.trim() });
+      return;
+    }
+    const start = el.selectionStart ?? cur.length;
+    const end = el.selectionEnd ?? cur.length;
+    const updated = `${cur.slice(0, start)}${tex}${cur.slice(end)}`;
+    onChange({ ...value, essayText: updated });
+    setTimeout(() => {
+      el.focus();
+      const pos = start + tex.length;
+      el.setSelectionRange(pos, pos);
+    }, 0);
+  };
+
+  const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    onAfterFilePicker?.();
+    if (!files || files.length === 0) return;
+    setPhotoErr('');
+    setUploadingPhoto(true);
+    try {
+      const added: StudentAttachmentRef[] = [];
+      for (const file of Array.from(files)) {
+        const res = await uploadStudentImageFile(file);
+        added.push({ mediaId: res.mediaId, filename: res.filename, mimeType: res.mimeType });
+      }
+      onChange({
+        ...value,
+        attachments: [...attachments, ...added],
+      });
+    } catch (err) {
+      setPhotoErr(err instanceof Error ? err.message : 'Tải ảnh bài làm thất bại.');
+    } finally {
+      setUploadingPhoto(false);
+      e.target.value = '';
+    }
+  };
+
   return (
-    <div>
+    <div className="space-y-2.5">
+      {!compact && question.essaySubItems && question.essaySubItems.length > 0 && (
+        <div className="space-y-1.5 pl-3 border-l-2 border-indigo-200">
+          {question.essaySubItems.map((es) => (
+            <div key={es.key} className="text-sm text-slate-800">
+              <strong className="text-indigo-700 mr-1.5">{es.key})</strong>
+              <RichMathContent text={es.text} mediaMap={mediaMap} enableLightbox />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {!compact && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowMathBar((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-3 py-1.5 text-xs font-bold text-indigo-800 cursor-pointer"
+          >
+            <Keyboard className="w-3.5 h-3.5" />
+            {showMathBar ? 'Ẩn bàn phím Toán' : 'Bàn phím Toán'}
+          </button>
+
+          <label
+            onClick={() => onBeforeFilePicker?.()}
+            className={`inline-flex items-center gap-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-3 py-1.5 text-xs font-bold text-emerald-800 cursor-pointer ${
+              uploadingPhoto ? 'opacity-60 pointer-events-none' : ''
+            }`}
+          >
+            {uploadingPhoto ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
+            <span>{uploadingPhoto ? 'Đang tải ảnh...' : 'Đính kèm ảnh bài làm'}</span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              className="hidden"
+              onChange={handlePhotoSelect}
+            />
+          </label>
+        </div>
+      )}
+
+      {showMathBar && !compact && (
+        <div className="flex flex-wrap gap-1.5 rounded-xl bg-slate-50 border border-slate-200 p-2">
+          {STUDENT_MATH_SNIPPETS.map((s) => (
+            <button
+              key={s.label}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => insertMath(s.tex)}
+              className="rounded-lg bg-white hover:bg-indigo-50 border border-slate-200 px-2 py-1 text-xs font-bold text-slate-800 cursor-pointer"
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+      )}
+
       <textarea
-        rows={compact ? 5 : 4}
+        ref={textareaRef}
+        rows={compact ? 3 : 5}
         value={value?.essayText || ''}
         onChange={(e) => onChange({ ...value, essayText: e.target.value })}
-        placeholder="Trình bày lời giải tự luận chi tiết của em tại đây..."
+        placeholder="Trình bày lời giải tự luận nhiều dòng tại đây (có thể chèn công thức Toán và ảnh bài làm)..."
         className="w-full rounded-xl border border-slate-200 bg-white p-3 text-sm focus:outline-none focus:border-indigo-500"
       />
+
+      {photoErr && (
+        <div className="text-xs font-semibold text-rose-700">{photoErr}</div>
+      )}
+
+      {attachments.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {attachments.map((att) => {
+            const url = getCachedMediaUrl(att.mediaId);
+            return (
+              <div
+                key={att.mediaId}
+                className="relative rounded-xl border border-slate-200 bg-slate-50 p-1.5 flex items-center gap-2"
+              >
+                {url ? (
+                  <img src={url} alt={att.filename} className="w-16 h-16 object-cover rounded-lg" />
+                ) : (
+                  <div className="w-16 h-16 rounded-lg bg-slate-200 flex items-center justify-center text-[10px] text-slate-500">
+                    Ảnh
+                  </div>
+                )}
+                <div className="text-[11px] max-w-[120px] truncate font-semibold text-slate-700">
+                  {att.filename}
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...value,
+                      attachments: attachments.filter((x) => x.mediaId !== att.mediaId),
+                    })
+                  }
+                  className="p-1 rounded-lg text-rose-600 hover:bg-rose-100 cursor-pointer"
+                  title="Gỡ ảnh bài làm"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

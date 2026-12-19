@@ -35,8 +35,19 @@ const DATA_ROOT = process.env.DATA_DIR?.trim()
 const REAL_STORE_PATH = path.join(DATA_ROOT, 'real-store.json');
 export const PDF_ROOT_DEMO = path.join(DATA_ROOT, 'pdfs', 'demo');
 export const PDF_ROOT_REAL = path.join(DATA_ROOT, 'pdfs', 'real');
+export const MEDIA_ROOT_DEMO = path.join(DATA_ROOT, 'media', 'demo');
+export const MEDIA_ROOT_REAL = path.join(DATA_ROOT, 'media', 'real');
 
 const FILE_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
+
+export interface StoredMediaRecord {
+  mediaId: string;
+  mimeType: string;
+  filename: string;
+  buffer: Buffer;
+}
+
+const demoMediaMemory = new Map<string, StoredMediaRecord>();
 
 const KV_KEYS = [
   'teacher',
@@ -100,6 +111,13 @@ export function initStorage(): Promise<void> {
             data BYTEA NOT NULL,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           )`,
+          sql`CREATE TABLE IF NOT EXISTS app_media (
+            media_id TEXT PRIMARY KEY,
+            mime_type TEXT NOT NULL,
+            filename TEXT NOT NULL DEFAULT '',
+            data BYTEA NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )`,
         ]);
       } else if (IS_EPHEMERAL_STORAGE) {
         console.warn(
@@ -108,8 +126,10 @@ export function initStorage(): Promise<void> {
       }
       fs.mkdirSync(DATA_ROOT, { recursive: true });
       fs.mkdirSync(PDF_ROOT_DEMO, { recursive: true });
+      fs.mkdirSync(MEDIA_ROOT_DEMO, { recursive: true });
       if (!HAS_DATABASE) {
         fs.mkdirSync(PDF_ROOT_REAL, { recursive: true });
+        fs.mkdirSync(MEDIA_ROOT_REAL, { recursive: true });
       }
       await ensureDemoSamplePdfs(PDF_ROOT_DEMO);
     })().catch((err) => {
@@ -325,24 +345,196 @@ export function getPdfDir(mode: WorkspaceMode): string {
   return mode === 'demo' ? PDF_ROOT_DEMO : PDF_ROOT_REAL;
 }
 
-function normalizeShortAnswer(raw: string | undefined): string {
-  if (!raw) return '';
-  return raw
-    .trim()
-    .replace(/\s+/g, '')
-    .replace(/,/g, '.')
-    .toLowerCase();
+export function getMediaDir(mode: WorkspaceMode): string {
+  return mode === 'demo' ? MEDIA_ROOT_DEMO : MEDIA_ROOT_REAL;
 }
+
+export async function saveMediaBytes(
+  mode: WorkspaceMode,
+  mediaId: string,
+  mimeType: string,
+  filename: string,
+  buffer: Buffer,
+): Promise<boolean> {
+  if (!FILE_ID_RE.test(mediaId)) return false;
+  if (mode === 'demo') {
+    demoMediaMemory.set(mediaId, { mediaId, mimeType, filename, buffer: Buffer.from(buffer) });
+  }
+  if (mode === 'real' && HAS_DATABASE) {
+    await initStorage();
+    const sql = getSql();
+    const b64 = buffer.toString('base64');
+    await sql`INSERT INTO app_media (media_id, mime_type, filename, data, created_at)
+              VALUES (${mediaId}, ${mimeType}, ${filename}, decode(${b64}, 'base64'), NOW())
+              ON CONFLICT (media_id) DO UPDATE SET mime_type = EXCLUDED.mime_type, filename = EXCLUDED.filename, data = EXCLUDED.data`;
+    return true;
+  }
+  const mediaDir = getMediaDir(mode);
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const binPath = path.join(mediaDir, `${mediaId}.bin`);
+  const metaPath = path.join(mediaDir, `${mediaId}.json`);
+  fs.writeFileSync(binPath, buffer);
+  fs.writeFileSync(metaPath, JSON.stringify({ mimeType, filename }), 'utf8');
+  return true;
+}
+
+export async function saveMediaBatch(mode: WorkspaceMode, items: StoredMediaRecord[]): Promise<void> {
+  if (items.length === 0) return;
+  const valid = items.filter((it) => FILE_ID_RE.test(it.mediaId));
+  if (valid.length === 0) return;
+
+  if (mode === 'real' && HAS_DATABASE) {
+    await initStorage();
+    const sql = getSql();
+    // Chunk transactions (max 40 statements per batch to stay well under payload limits)
+    const CHUNK = 40;
+    for (let i = 0; i < valid.length; i += CHUNK) {
+      const slice = valid.slice(i, i + CHUNK);
+      const queries = slice.map((it) => {
+        const b64 = it.buffer.toString('base64');
+        return sql`INSERT INTO app_media (media_id, mime_type, filename, data, created_at)
+                   VALUES (${it.mediaId}, ${it.mimeType}, ${it.filename}, decode(${b64}, 'base64'), NOW())
+                   ON CONFLICT (media_id) DO UPDATE SET mime_type = EXCLUDED.mime_type, filename = EXCLUDED.filename, data = EXCLUDED.data`;
+      });
+      await sql.transaction(queries);
+    }
+    return;
+  }
+
+  for (const it of valid) {
+    await saveMediaBytes(mode, it.mediaId, it.mimeType, it.filename, it.buffer);
+  }
+}
+
+export async function loadMediaItem(mode: WorkspaceMode, mediaId: string): Promise<StoredMediaRecord | null> {
+  if (!FILE_ID_RE.test(mediaId)) return null;
+  if (mode === 'demo') {
+    const mem = demoMediaMemory.get(mediaId);
+    if (mem) return mem;
+  }
+  if (mode === 'real' && HAS_DATABASE) {
+    await initStorage();
+    const sql = getSql();
+    const rows = (await sql`SELECT media_id, mime_type, filename, encode(data, 'base64') AS data_b64
+                            FROM app_media WHERE media_id = ${mediaId}`) as Record<string, any>[];
+    const row = rows[0];
+    if (!row || typeof row.data_b64 !== 'string') return null;
+    return {
+      mediaId: String(row.media_id),
+      mimeType: String(row.mime_type || 'application/octet-stream'),
+      filename: String(row.filename || ''),
+      buffer: Buffer.from(row.data_b64, 'base64'),
+    };
+  }
+  const mediaDir = getMediaDir(mode);
+  const binPath = path.join(mediaDir, `${mediaId}.bin`);
+  const metaPath = path.join(mediaDir, `${mediaId}.json`);
+  if (!fs.existsSync(binPath)) return null;
+  let mimeType = 'application/octet-stream';
+  let filename = '';
+  if (fs.existsSync(metaPath)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (m?.mimeType) mimeType = String(m.mimeType);
+      if (m?.filename) filename = String(m.filename);
+    } catch {
+      // ignore
+    }
+  }
+  return { mediaId, mimeType, filename, buffer: fs.readFileSync(binPath) };
+}
+
+export async function loadMediaBatch(
+  mode: WorkspaceMode,
+  mediaIds: string[],
+): Promise<Record<string, { mimeType: string; filename: string; dataBase64: string }>> {
+  const uniqueIds = Array.from(new Set(mediaIds.filter((id) => FILE_ID_RE.test(id))));
+  const out: Record<string, { mimeType: string; filename: string; dataBase64: string }> = {};
+  if (uniqueIds.length === 0) return out;
+
+  if (mode === 'real' && HAS_DATABASE) {
+    await initStorage();
+    const sql = getSql();
+    const rows = (await sql`SELECT media_id, mime_type, filename, encode(data, 'base64') AS data_b64
+                            FROM app_media WHERE media_id = ANY(${uniqueIds})`) as Record<string, any>[];
+    for (const row of rows) {
+      if (typeof row.data_b64 === 'string') {
+        out[String(row.media_id)] = {
+          mimeType: String(row.mime_type || 'application/octet-stream'),
+          filename: String(row.filename || ''),
+          dataBase64: row.data_b64,
+        };
+      }
+    }
+    return out;
+  }
+
+  for (const id of uniqueIds) {
+    const rec = await loadMediaItem(mode, id);
+    if (rec) {
+      out[id] = {
+        mimeType: rec.mimeType,
+        filename: rec.filename,
+        dataBase64: rec.buffer.toString('base64'),
+      };
+    }
+  }
+  return out;
+}
+
+const STRICT_DECIMAL_RE = /^[+-]?\d+(?:[.,]\d+)?$/;
+
+function canonicalizeDecimalToken(raw: string): string {
+  // Replace comma with dot, remove optional leading '+', preserve minus sign and exact digits (no rounding!)
+  let s = raw.replace(/,/g, '.');
+  if (s.startsWith('+')) s = s.slice(1);
+  return s;
+}
+
+function isShortAnswerCorrect(rawGiven: string | undefined, rawExpected: string | undefined): boolean {
+  const given = (rawGiven ?? '').trim();
+  const expected = (rawExpected ?? '').trim();
+  // Blank input NEVER equals "0" or any answer!
+  if (given === '' || expected === '') return false;
+  if (given === expected) return true;
+
+  const compactGiven = given.replace(/\s+/g, '');
+  const compactExpected = expected.replace(/\s+/g, '');
+  if (compactGiven === compactExpected) return true;
+
+  // Treat 2,5 and 2.5 (or -2,5 and -2.5) as equivalent ONLY when both are clearly formatted decimal numbers
+  if (STRICT_DECIMAL_RE.test(compactGiven) && STRICT_DECIMAL_RE.test(compactExpected)) {
+    return canonicalizeDecimalToken(compactGiven) === canonicalizeDecimalToken(compactExpected);
+  }
+  return false;
+}
+
+const BGD_2025_TF_TIERS: Record<number, number> = {
+  0: 0,
+  1: 0.1,
+  2: 0.25,
+  3: 0.5,
+  4: 1.0,
+};
 
 /**
  * Automatic grading strictly respects `question.answerApproved === true`.
  * Unapproved answers are NEVER used for grading.
+ * Supports BGD 2025 tiered True/False scoring (0->0, 1->0.1, 2->0.25, 3->0.5, 4->1.0)
+ * and keeps totalScore = null when ungraded essays exist ("Chờ chấm tự luận").
  */
 export function gradeSubmission(
   exam: Exam,
   answers: Record<string, SubmissionAnswerValue>,
   existingEssayScore: number | null = null,
-): { autoScore: number; totalScore: number; hasEssay: boolean; questionScores: Record<string, number> } {
+  existingEssayQuestionScores?: Record<string, number>,
+): {
+  autoScore: number;
+  totalScore: number | null;
+  hasEssay: boolean;
+  pendingEssayGrading: boolean;
+  questionScores: Record<string, number>;
+} {
   let autoScore = 0;
   let hasEssay = false;
   const questionScores: Record<string, number> = {};
@@ -351,6 +543,9 @@ export function gradeSubmission(
     const ans = answers[q.id];
     if (q.type === 'essay') {
       hasEssay = true;
+      if (existingEssayQuestionScores && typeof existingEssayQuestionScores[q.id] === 'number') {
+        questionScores[q.id] = round2(existingEssayQuestionScores[q.id]);
+      }
       continue;
     }
     if (!q.answerApproved) {
@@ -361,22 +556,35 @@ export function gradeSubmission(
     if (q.type === 'mcq') {
       const chosen = (ans?.choice || '').trim().toUpperCase();
       const expected = (q.correctAnswer || '').trim().toUpperCase();
-      const earned = chosen && expected && chosen === expected ? q.points : 0;
+      const earned = chosen !== '' && expected !== '' && chosen === expected ? q.points : 0;
       questionScores[q.id] = round2(earned);
       autoScore += earned;
     } else if (q.type === 'short_answer') {
-      const given = normalizeShortAnswer(ans?.shortText);
-      const expected = normalizeShortAnswer(q.correctAnswer);
-      const earned = given && expected && given === expected ? q.points : 0;
+      const earned = isShortAnswerCorrect(ans?.shortText, q.correctAnswer) ? q.points : 0;
       questionScores[q.id] = round2(earned);
       autoScore += earned;
     } else if (q.type === 'true_false' && q.subItems && q.subItems.length > 0) {
+      const sec = exam.sections?.find((s) => s.key === q.sectionKey);
+      const mode = sec?.tfScoringMode || exam.tfScoringMode || 'linear';
       let qEarned = 0;
-      const defaultPerItem = q.points / q.subItems.length;
-      for (const item of q.subItems) {
-        const studentVal = ans?.tf?.[item.key];
-        if (typeof studentVal === 'boolean' && typeof item.correct === 'boolean' && studentVal === item.correct) {
-          qEarned += item.points ?? defaultPerItem;
+      if (mode === 'bgd_2025' && q.subItems.length === 4) {
+        let correctCount = 0;
+        for (const item of q.subItems) {
+          const studentVal = ans?.tf?.[item.key];
+          // Strictly distinguish boolean false ("Sai") from undefined ("chưa trả lời")
+          if (typeof studentVal === 'boolean' && typeof item.correct === 'boolean' && studentVal === item.correct) {
+            correctCount++;
+          }
+        }
+        const ratio = BGD_2025_TF_TIERS[correctCount] ?? 0;
+        qEarned = ratio * q.points;
+      } else {
+        const defaultPerItem = q.points / q.subItems.length;
+        for (const item of q.subItems) {
+          const studentVal = ans?.tf?.[item.key];
+          if (typeof studentVal === 'boolean' && typeof item.correct === 'boolean' && studentVal === item.correct) {
+            qEarned += item.points ?? defaultPerItem;
+          }
         }
       }
       questionScores[q.id] = round2(qEarned);
@@ -385,29 +593,177 @@ export function gradeSubmission(
   }
 
   autoScore = round2(autoScore);
-  const totalScore = hasEssay
+  const pendingEssayGrading = hasEssay && existingEssayScore === null;
+  const totalScore: number | null = hasEssay
     ? existingEssayScore !== null
-      ? round2(autoScore + existingEssayScore)
-      : autoScore
+      ? round2(Math.min(exam.maxScore || 10, autoScore + existingEssayScore))
+      : null
     : autoScore;
 
-  return { autoScore, totalScore, hasEssay, questionScores };
+  return { autoScore, totalScore, hasEssay, pendingEssayGrading, questionScores };
 }
 
 export function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+const MEDIA_TOKEN_RE = /\[\[media:([a-zA-Z0-9_-]+)\]\]/g;
+
+export function extractMediaOccurrenceIds(text: string | undefined): string[] {
+  if (!text) return [];
+  const ids: string[] = [];
+  let m: RegExpExecArray | null;
+  const re = new RegExp(MEDIA_TOKEN_RE.source, 'g');
+  while ((m = re.exec(text)) !== null) {
+    ids.push(m[1]);
+  }
+  return ids;
+}
+
+export function collectStudentVisibleOccurrenceIds(exam: Exam, allowAnswers: boolean): Set<string> {
+  const occIds = new Set<string>();
+  const addFrom = (s?: string) => {
+    for (const id of extractMediaOccurrenceIds(s)) occIds.add(id);
+  };
+  for (const sec of exam.sections || []) {
+    addFrom(sec.title);
+    addFrom(sec.instructions);
+  }
+  for (const q of exam.questions) {
+    addFrom(q.prompt);
+    for (const opt of q.options || []) addFrom(opt.text);
+    for (const sub of q.subItems || []) addFrom(sub.text);
+    for (const es of q.essaySubItems || []) addFrom(es.text);
+    if (allowAnswers && q.answerApproved) {
+      addFrom(q.solution);
+    }
+  }
+  return occIds;
+}
+
+export function collectStudentAllowedMediaIds(exam: Exam, allowAnswers: boolean): Set<string> {
+  const occIds = collectStudentVisibleOccurrenceIds(exam, allowAnswers);
+  const mediaIds = new Set<string>();
+  if (exam.mediaMap) {
+    for (const occId of occIds) {
+      const item = exam.mediaMap[occId];
+      // NEVER expose originalMediaId (which may be uncropped source or raw WMF/EMF) to students
+      if (item && item.mediaId) {
+        mediaIds.add(item.mediaId);
+      }
+    }
+  }
+  return mediaIds;
+}
+
 /**
- * Strips answers and solutions from an Exam before sending to students.
+ * Validates whether an exam has critical errors that must block publishing/assigning.
+ */
+export function validateExamPublishable(exam: Exam): string[] {
+  const blocking: string[] = [];
+
+  if (exam.source === 'pdf' && (!exam.pdfStudentFileId || !exam.pdfStudentPreviewConfirmed)) {
+    blocking.push(
+      'Đề PDF bắt buộc phải tạo và xem trước Bản học sinh (đã loại bỏ đáp án/lời giải) trước khi giao bài.',
+    );
+  }
+
+  if (exam.source === 'word') {
+    if (exam.wordStats?.boundaryStatus === 'ambiguous' && !exam.boundaryConfirmed) {
+      blocking.push(
+        'Ranh giới giữa vùng đề thi và vùng đáp án đang mơ hồ. Vui lòng kiểm tra và xác nhận trước khi giao bài.',
+      );
+    }
+
+    const usedOccIds = collectStudentVisibleOccurrenceIds(exam, false);
+    for (const occId of usedOccIds) {
+      const item = exam.mediaMap?.[occId];
+      if (!item || item.status === 'missing' || item.status === 'unrenderable' || !item.mediaId) {
+        blocking.push(
+          `Đề còn hình ảnh/công thức bị thiếu hoặc lỗi hiển thị (${item?.errorMessage || occId}). Vui lòng gắn lại ảnh trước khi giao bài.`,
+        );
+      }
+    }
+
+    for (const q of exam.questions) {
+      const qLabel = `${q.sectionKey ? `Phần ${q.sectionKey} – ` : ''}Câu ${q.originalNumber ?? q.number}`;
+      if (q.type === 'mcq') {
+        if (!q.options || q.options.length < 4 || q.options.some((o) => !o.text.trim())) {
+          blocking.push(`${qLabel}: chưa đủ 4 phương án A, B, C, D.`);
+        }
+        if (!q.correctAnswer || !/^[A-D]$/.test(q.correctAnswer.trim().toUpperCase())) {
+          blocking.push(`${qLabel}: thiếu đáp án đúng (A/B/C/D) để tự chấm.`);
+        }
+      } else if (q.type === 'true_false') {
+        if (!q.subItems || q.subItems.length < 4) {
+          blocking.push(`${qLabel}: chưa đủ 4 ý a), b), c), d).`);
+        } else if (q.subItems.some((s) => typeof s.correct !== 'boolean')) {
+          blocking.push(`${qLabel}: còn ý Đúng/Sai chưa có đáp án.`);
+        }
+      } else if (q.type === 'short_answer') {
+        if (q.correctAnswer === undefined || q.correctAnswer.trim() === '') {
+          blocking.push(`${qLabel}: thiếu đáp án trả lời ngắn.`);
+        }
+      } else if (q.type === 'essay') {
+        if (!q.gradingRubric?.trim() && !q.manualGradingConfirmed) {
+          blocking.push(`${qLabel} (Tự luận): chưa có hướng dẫn chấm và chưa xác nhận chấm thủ công.`);
+        }
+      }
+    }
+  }
+
+  return blocking;
+}
+
+/**
+ * Strips answers, solutions, rubrics, and teacher-only media from an Exam before sending to students.
  * Only reveals approved answers/solutions if `allowAnswers` is true.
  */
 export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam {
+  const visibleOccIds = collectStudentVisibleOccurrenceIds(exam, allowAnswers);
+  const sanitizedMediaMap: Exam['mediaMap'] = exam.mediaMap ? {} : undefined;
+  if (exam.mediaMap && sanitizedMediaMap) {
+    for (const occId of visibleOccIds) {
+      const item = exam.mediaMap[occId];
+      if (item) {
+        sanitizedMediaMap[occId] = {
+          id: item.id,
+          mediaId: item.mediaId,
+          mimeType: item.mimeType,
+          kind: item.kind,
+          widthPt: item.widthPt,
+          heightPt: item.heightPt,
+          displayWidthPx: item.displayWidthPx,
+          verticalOffsetPt: item.verticalOffsetPt,
+          caption: item.caption,
+          alt: item.alt,
+          crop: item.crop,
+          rotateDeg: item.rotateDeg,
+          status: item.status,
+          // NEVER include originalMediaId, sourceTarget, or internal error paths
+        };
+      }
+    }
+  }
+
+  const sanitizedSections = exam.sections?.map((sec) => ({
+    key: sec.key,
+    title: sec.title,
+    instructions: sec.instructions,
+    questionType: sec.questionType,
+    pointsPerQuestion: sec.pointsPerQuestion,
+    totalPoints: sec.totalPoints,
+    tfScoringMode: sec.tfScoringMode,
+    // NEVER include sec.rubricText
+  }));
+
   const sanitizedQuestions: Question[] = exam.questions.map((q) => {
     const canReveal = allowAnswers && q.answerApproved;
     return {
       id: q.id,
       number: q.number,
+      originalNumber: q.originalNumber,
+      sectionKey: q.sectionKey,
       section: q.section,
       type: q.type,
       prompt: q.prompt,
@@ -418,6 +774,12 @@ export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam 
         text: sub.text,
         points: sub.points,
         ...(canReveal ? { correct: sub.correct } : {}),
+      })),
+      essaySubItems: q.essaySubItems?.map((es) => ({
+        key: es.key,
+        text: es.text,
+        points: es.points,
+        // NEVER expose es.rubric to students
       })),
       points: q.points,
       difficulty: q.difficulty,
@@ -434,6 +796,10 @@ export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam 
 
   return {
     ...exam,
+    sections: sanitizedSections,
+    mediaMap: sanitizedMediaMap,
+    importIssues: undefined,
+    wordStats: undefined,
     pdfOriginalFileId: undefined, // NEVER expose original PDF file ID to students
     questions: sanitizedQuestions,
   };

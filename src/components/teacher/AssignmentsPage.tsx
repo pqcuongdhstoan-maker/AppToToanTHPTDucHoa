@@ -14,6 +14,8 @@ import {
   type Submission,
 } from '../../types';
 import { apiFetch, formatVnDateTime, removeDiacritics, toLocalDateTimeInputValue } from '../../lib/api';
+import { getCachedMediaUrl, preloadMediaIds, subscribeMediaCache } from '../../lib/mediaCache';
+import { RichMathContent } from '../RichMathContent';
 
 interface EnrichedAssignment extends Assignment {
   examTitle: string;
@@ -84,8 +86,30 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   } | null>(null);
   const [gradingRow, setGradingRow] = useState<ProgressRow | null>(null);
   const [essayScoreInput, setEssayScoreInput] = useState('');
+  const [essayQuestionInputs, setEssayQuestionInputs] = useState<Record<string, string>>({});
   const [feedbackInput, setFeedbackInput] = useState('');
   const [publishParentInput, setPublishParentInput] = useState(false);
+  const [, setMediaTick] = useState(0);
+
+  useEffect(() => {
+    return subscribeMediaCache(() => setMediaTick((n) => n + 1));
+  }, []);
+
+  useEffect(() => {
+    if (!gradingRow?.submission) return;
+    const ids: string[] = [];
+    Object.values(gradingRow.submission.answers || {}).forEach((ans) => {
+      ans.attachments?.forEach((att) => {
+        if (att.mediaId) ids.push(att.mediaId);
+      });
+    });
+    if (progressData?.exam?.mediaMap) {
+      Object.values(progressData.exam.mediaMap).forEach((m) => {
+        if (m.mediaId) ids.push(m.mediaId);
+      });
+    }
+    if (ids.length > 0) preloadMediaIds(ids);
+  }, [gradingRow?.submission?.id, progressData?.exam?.id]);
 
   // Confirm close modal
   const [confirmClose, setConfirmClose] = useState<EnrichedAssignment | null>(null);
@@ -218,10 +242,21 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     e.preventDefault();
     if (!gradingRow?.submission) return;
     try {
+      const essayQs = progressData?.exam?.questions.filter((q) => q.type === 'essay') || [];
+      const hasPerQ = essayQs.length > 0 && Object.values(essayQuestionInputs).some((v) => v !== '');
+      const essayQuestionScores: Record<string, number> | undefined = hasPerQ
+        ? Object.fromEntries(
+            essayQs
+              .filter((q) => essayQuestionInputs[q.id] !== undefined && essayQuestionInputs[q.id] !== '')
+              .map((q) => [q.id, Math.max(0, Number(essayQuestionInputs[q.id]))]),
+          )
+        : undefined;
+
       await apiFetch(`/api/teacher/submissions/${gradingRow.submission.id}/grade-essay`, {
         method: 'POST',
         body: JSON.stringify({
-          essayScore: essayScoreInput === '' ? null : Number(essayScoreInput),
+          essayQuestionScores,
+          essayScore: !hasPerQ ? (essayScoreInput === '' ? null : Number(essayScoreInput)) : undefined,
           teacherFeedback: feedbackInput,
           publishedToParent: publishParentInput,
         }),
@@ -507,7 +542,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                   </option>
                   {exams.map((ex) => (
                     <option key={ex.id} value={ex.id}>
-                      [Khối {ex.grade}] {ex.title} ({ex.source === 'pdf' ? 'PDF' : `${ex.questions.length} câu`})
+                      [Khối {ex.grade}] {ex.title} ({ex.source === 'pdf' ? 'PDF' : ex.source === 'word' ? `Word · ${ex.questions.length} câu` : `${ex.questions.length} câu`})
                     </option>
                   ))}
                 </select>
@@ -768,9 +803,20 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                         )}
                       </td>
                       <td className="py-3.5 px-4 font-extrabold text-indigo-700 tabular-nums">
-                        {r.submission?.totalScore !== null && r.submission?.totalScore !== undefined
-                          ? `${r.submission.totalScore}/${r.submission.maxScore}`
-                          : '—'}
+                        {r.submission?.pendingEssayGrading ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-extrabold text-amber-800">
+                              Chờ chấm tự luận
+                            </span>
+                            <div className="text-[11px] font-semibold text-slate-500">
+                              TN tạm tính: {r.submission.autoScore}
+                            </div>
+                          </div>
+                        ) : r.submission?.totalScore !== null && r.submission?.totalScore !== undefined ? (
+                          `${r.submission.totalScore}/${r.submission.maxScore}`
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td className="py-3.5 px-4 text-xs text-slate-600 tabular-nums">
                         {formatVnDateTime(r.submission?.submittedAt)}
@@ -789,6 +835,13 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                                   ? String(r.submission.essayScore)
                                   : '',
                               );
+                              const initQInputs: Record<string, string> = {};
+                              const essayQs = progressData?.exam?.questions.filter((q) => q.type === 'essay') || [];
+                              for (const eq of essayQs) {
+                                const prev = r.submission?.essayQuestionScores?.[eq.id];
+                                initQInputs[eq.id] = prev !== undefined ? String(prev) : '';
+                              }
+                              setEssayQuestionInputs(initQInputs);
                               setFeedbackInput(r.submission?.teacherFeedback || '');
                               setPublishParentInput(Boolean(r.submission?.publishedToParent));
                             }}
@@ -808,96 +861,199 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
       )}
 
       {/* Manual Essay Grading & Parent Publish Sub-Modal */}
-      {gradingRow && gradingRow.submission && (
-        <div className="fixed inset-0 z-[60] bg-slate-950/65 flex items-center justify-center p-4">
-          <form
-            onSubmit={handleSaveGrade}
-            className="w-full max-w-lg rounded-[24px] bg-white shadow-2xl p-6 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h4 className="text-lg font-extrabold text-slate-900">
-                Chấm bài: {gradingRow.studentName}
-              </h4>
-              <button
-                type="button"
-                onClick={() => setGradingRow(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {gradingRow && gradingRow.submission && (() => {
+        const essayQuestions = progressData?.exam?.questions.filter((q) => q.type === 'essay') || [];
+        const computedEssaySum = essayQuestions.length > 0
+          ? Math.round(
+              essayQuestions.reduce((acc, q) => acc + (Number(essayQuestionInputs[q.id]) || 0), 0) * 100,
+            ) / 100
+          : essayScoreInput !== ''
+            ? Number(essayScoreInput)
+            : 0;
+        const hasEnteredEssay =
+          essayQuestions.length > 0
+            ? essayQuestions.some((q) => essayQuestionInputs[q.id] !== undefined && essayQuestionInputs[q.id] !== '')
+            : essayScoreInput !== '';
+        const previewTotal = hasEnteredEssay
+          ? Math.min(
+              gradingRow.submission.maxScore,
+              Math.round((gradingRow.submission.autoScore + computedEssaySum) * 100) / 100,
+            )
+          : null;
 
-            <div className="rounded-xl bg-slate-50 p-3.5 text-xs space-y-1">
-              <div>
-                Điểm tự động (phần có đáp án đã duyệt):{' '}
-                <strong className="text-indigo-700">{gradingRow.submission.autoScore}</strong>
+        return (
+          <div className="fixed inset-0 z-[60] bg-slate-950/65 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleSaveGrade}
+              className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-[24px] bg-white shadow-2xl overflow-hidden"
+            >
+              <div className="p-5 border-b border-slate-100 flex items-center justify-between shrink-0">
+                <div>
+                  <h4 className="text-lg font-extrabold text-slate-900">
+                    Chấm bài: {gradingRow.studentName}
+                  </h4>
+                  <p className="text-xs text-slate-500">
+                    Điểm trắc nghiệm tự chấm: <strong className="text-indigo-700">{gradingRow.submission.autoScore}</strong>
+                    {previewTotal !== null && (
+                      <>
+                        {' · '}Tổng dự kiến:{' '}
+                        <strong className="text-emerald-700">
+                          {previewTotal} / {gradingRow.submission.maxScore}
+                        </strong>
+                      </>
+                    )}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGradingRow(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
-              {Object.entries(gradingRow.submission.answers).map(([qId, val]) =>
-                val.essayText ? (
-                  <div key={qId} className="pt-2 border-t border-slate-200">
-                    <div className="font-bold text-slate-700">Bài làm tự luận học sinh:</div>
-                    <div className="mt-1 whitespace-pre-wrap text-slate-800 bg-white p-2.5 rounded-lg border border-slate-200">
-                      {val.essayText}
-                    </div>
+
+              <div className="p-5 overflow-y-auto space-y-4">
+                {essayQuestions.length > 0 ? (
+                  <div className="space-y-3">
+                    {essayQuestions.map((eq) => {
+                      const ans = gradingRow.submission!.answers[eq.id];
+                      const atts = ans?.attachments || [];
+                      return (
+                        <div key={eq.id} className="rounded-2xl border border-slate-200 p-4 space-y-2.5 bg-slate-50/60">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-sm font-extrabold text-indigo-800">
+                              {eq.sectionKey ? `Phần ${eq.sectionKey} – ` : ''}Câu {eq.originalNumber ?? eq.number} (Tối đa {eq.points}đ)
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-bold text-slate-600">Chấm điểm:</span>
+                              <input
+                                type="number"
+                                step="0.05"
+                                min={0}
+                                max={eq.points}
+                                value={essayQuestionInputs[eq.id] ?? ''}
+                                onChange={(e) =>
+                                  setEssayQuestionInputs((prev) => ({ ...prev, [eq.id]: e.target.value }))
+                                }
+                                placeholder={`0 – ${eq.points}`}
+                                className="w-24 h-9 px-2.5 rounded-xl border border-indigo-300 bg-white text-sm font-extrabold text-indigo-800 tabular-nums"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="text-xs text-slate-700">
+                            <RichMathContent text={eq.prompt} mediaMap={progressData?.exam?.mediaMap} enableLightbox />
+                            {eq.essaySubItems?.map((es) => (
+                              <div key={es.key} className="pl-3 mt-1">
+                                <strong>{es.key})</strong>{' '}
+                                <RichMathContent text={es.text} mediaMap={progressData?.exam?.mediaMap} enableLightbox />
+                              </div>
+                            ))}
+                          </div>
+
+                          {eq.gradingRubric && (
+                            <div className="rounded-xl bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-950">
+                              <div className="font-extrabold mb-0.5">Hướng dẫn chấm (GV):</div>
+                              <RichMathContent text={eq.gradingRubric} mediaMap={progressData?.exam?.mediaMap} enableLightbox />
+                            </div>
+                          )}
+
+                          <div className="rounded-xl bg-white border border-slate-200 p-3 text-xs space-y-2">
+                            <div className="font-bold text-slate-600">Bài làm của học sinh:</div>
+                            <div className="text-slate-900 whitespace-pre-wrap">
+                              {ans?.essayText ? (
+                                <RichMathContent text={ans.essayText} enableLightbox />
+                              ) : (
+                                <span className="text-slate-400">(Không có nội dung chữ)</span>
+                              )}
+                            </div>
+                            {atts.length > 0 && (
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                {atts.map((att) => {
+                                  const url = getCachedMediaUrl(att.mediaId);
+                                  return url ? (
+                                    <a
+                                      key={att.mediaId}
+                                      href={url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="block rounded-lg border border-slate-200 overflow-hidden"
+                                      title={att.filename}
+                                    >
+                                      <img src={url} alt={att.filename} className="max-h-36 object-contain" />
+                                    </a>
+                                  ) : (
+                                    <span key={att.mediaId} className="text-[11px] text-slate-400">
+                                      Đang tải {att.filename}...
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ) : null,
-              )}
-            </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Điểm phần tự luận (để trống nếu đề không có tự luận)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.25"
+                      min={0}
+                      max={gradingRow.submission.maxScore}
+                      value={essayScoreInput}
+                      onChange={(e) => setEssayScoreInput(e.target.value)}
+                      placeholder="Ví dụ: 8.5"
+                      className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                )}
 
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                Điểm phần tự luận (để trống nếu đề không có tự luận)
-              </label>
-              <input
-                type="number"
-                step="0.25"
-                min={0}
-                max={gradingRow.submission.maxScore}
-                value={essayScoreInput}
-                onChange={(e) => setEssayScoreInput(e.target.value)}
-                placeholder="Ví dụ: 8.5"
-                className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Nhận xét của giáo viên</label>
+                  <textarea
+                    rows={3}
+                    value={feedbackInput}
+                    onChange={(e) => setFeedbackInput(e.target.value)}
+                    placeholder="Nhận xét bài làm..."
+                    className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
 
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Nhận xét của giáo viên</label>
-              <textarea
-                rows={3}
-                value={feedbackInput}
-                onChange={(e) => setFeedbackInput(e.target.value)}
-                placeholder="Nhận xét bài làm..."
-                className="w-full p-3 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
+                <label className="flex items-center gap-2 text-sm font-semibold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={publishParentInput}
+                    onChange={(e) => setPublishParentInput(e.target.checked)}
+                  />
+                  Công bố điểm bài này cho phụ huynh em {gradingRow.studentName}
+                </label>
+              </div>
 
-            <label className="flex items-center gap-2 text-sm font-semibold text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={publishParentInput}
-                onChange={(e) => setPublishParentInput(e.target.checked)}
-              />
-              Công bố điểm bài này cho phụ huynh em {gradingRow.studentName}
-            </label>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setGradingRow(null)}
-                className="rounded-xl bg-slate-100 hover:bg-slate-200 px-4 py-2 text-xs font-bold text-slate-700 cursor-pointer"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                className="btn-primary-gradient rounded-xl px-5 py-2 text-xs font-bold text-white cursor-pointer"
-              >
-                Lưu điểm &amp; Nhận xét
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+              <div className="p-4 border-t border-slate-100 flex justify-end gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setGradingRow(null)}
+                  className="rounded-xl bg-slate-100 hover:bg-slate-200 px-4 py-2 text-xs font-bold text-slate-700 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary-gradient rounded-xl px-5 py-2 text-xs font-bold text-white cursor-pointer"
+                >
+                  Xác nhận &amp; Lưu điểm
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
 
       {/* Confirm Close Assignment Modal */}
       {confirmClose && (

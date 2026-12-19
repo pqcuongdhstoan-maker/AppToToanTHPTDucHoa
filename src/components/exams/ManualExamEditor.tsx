@@ -1,11 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import 'mathlive';
 import {
   ArrowLeft,
   CheckCircle2,
   Copy,
   Eye,
-  ImagePlus,
   Keyboard,
   Plus,
   Save,
@@ -19,12 +18,22 @@ import {
   type DifficultyLevel,
   type Exam,
   type ExamCategory,
+  type ExamMediaItem,
   type GradeLevel,
   type Question,
   type QuestionType,
+  type TfScoringMode,
 } from '../../types';
 import { apiFetch } from '../../lib/api';
-import { MathText } from '../MathText';
+import { preloadMediaIds, uploadTeacherImageFile } from '../../lib/mediaCache';
+import { RichMathContent } from '../RichMathContent';
+import {
+  ImageAttachButton,
+  QuestionMediaManager,
+  makeNewOccurrenceId,
+  moveTokenParagraph,
+  removeOccurrenceTokenFromQuestion,
+} from './ImageAttachmentTools';
 
 interface ManualExamEditorProps {
   initialExam?: Exam | null;
@@ -127,21 +136,42 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
   const [durationMinutes, setDurationMinutes] = useState(initialExam?.durationMinutes || 90);
   const [maxAttempts, setMaxAttempts] = useState(initialExam?.maxAttempts || 1);
   const [maxScore, setMaxScore] = useState(initialExam?.maxScore || 10);
+  const [tfScoringMode, setTfScoringMode] = useState<TfScoringMode>(initialExam?.tfScoringMode || 'bgd_2025');
+  const [mediaMap, setMediaMap] = useState<Record<string, ExamMediaItem>>(initialExam?.mediaMap || {});
   const [questions, setQuestions] = useState<Question[]>(
     initialExam?.questions && initialExam.questions.length > 0
       ? initialExam.questions
       : [createEmptyQuestion(1, 'mcq')],
   );
 
+  useEffect(() => {
+    const ids = Object.values(mediaMap).map((m) => m.mediaId).filter(Boolean);
+    if (ids.length > 0) preloadMediaIds(ids);
+  }, [mediaMap]);
+
+  const reusableImages = useMemo(() => {
+    const seen = new Set<string>();
+    const out: ExamMediaItem[] = [];
+    for (const item of Object.values(mediaMap)) {
+      if (item.kind === 'image' && item.status !== 'missing' && item.mediaId && !seen.has(item.mediaId)) {
+        seen.add(item.mediaId);
+        out.push(item);
+      }
+    }
+    return out;
+  }, [mediaMap]);
+
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [showStudentPreview, setShowStudentPreview] = useState(false);
 
-  // Track currently focused textarea/input to insert math symbols at exact cursor position
+  // Track currently focused textarea/input to insert math symbols OR images at exact cursor position
   const activeFieldRef = useRef<{
+    questionId?: string;
     el: HTMLTextAreaElement | HTMLInputElement | null;
     apply: (newVal: string) => void;
     currentVal: () => string;
+    inlineMode?: boolean;
   } | null>(null);
 
   // MathLive interactive formula builder modal
@@ -200,20 +230,102 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
     );
   };
 
-  const handleImageUpload = (qId: string, e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 3 * 1024 * 1024) {
-      setError('Ảnh minh họa nên nhỏ hơn 3MB.');
+  const updateMediaItem = (occId: string, patch: Partial<ExamMediaItem>) => {
+    setMediaMap((prev) => ({
+      ...prev,
+      [occId]: { ...(prev[occId] || { id: occId, mediaId: '', mimeType: 'image/png', kind: 'image' }), ...patch },
+    }));
+  };
+
+  const insertImageIntoQuestion = (qId: string, item: ExamMediaItem) => {
+    setMediaMap((prev) => ({ ...prev, [item.id]: item }));
+    const active = activeFieldRef.current;
+    if (active && active.questionId === qId && active.el) {
+      const el = active.el;
+      const val = active.currentVal();
+      const start = el.selectionStart ?? val.length;
+      const end = el.selectionEnd ?? val.length;
+      const tok = active.inlineMode ? `[[media:${item.id}]]` : `\n[[media:${item.id}]]\n`;
+      const updated = `${val.slice(0, start)}${tok}${val.slice(end)}`.replace(/\n{3,}/g, '\n\n');
+      active.apply(updated);
+      setTimeout(() => {
+        el.focus();
+        const pos = Math.min(updated.length, start + tok.length);
+        el.setSelectionRange(pos, pos);
+      }, 0);
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        updateQuestion(qId, { imageDataUrl: reader.result });
+    setQuestions((prev) =>
+      prev.map((q) =>
+        q.id === qId ? { ...q, prompt: `${q.prompt}${q.prompt ? '\n' : ''}[[media:${item.id}]]` } : q,
+      ),
+    );
+  };
+
+  const handleReplaceMediaFile = async (occId: string, file: File) => {
+    const res = await uploadTeacherImageFile(file);
+    updateMediaItem(occId, {
+      mediaId: res.mediaId,
+      originalMediaId: undefined,
+      mimeType: res.mimeType,
+      filename: res.filename,
+      kind: 'image',
+      status: 'ok',
+      errorMessage: undefined,
+    });
+  };
+
+  const handleRemoveOccurrence = (qId: string, occId: string) => {
+    setQuestions((prev) => prev.map((q) => (q.id === qId ? removeOccurrenceTokenFromQuestion(q, occId) : q)));
+    setMediaMap((prev) => {
+      const copy = { ...prev };
+      delete copy[occId];
+      return copy;
+    });
+  };
+
+  const handlePasteOrDropOnField = async (
+    files: FileList | File[],
+    apply: (val: string) => void,
+    getCurrent: () => string,
+    el: HTMLTextAreaElement | HTMLInputElement | null,
+    inlineMode = false,
+  ) => {
+    const imgFiles = Array.from(files).filter((f) =>
+      ['image/png', 'image/jpeg', 'image/webp'].includes(f.type),
+    );
+    if (imgFiles.length === 0) return;
+    setError('');
+    try {
+      let curText = getCurrent();
+      let cursor = el?.selectionStart ?? curText.length;
+      for (const f of imgFiles) {
+        const res = await uploadTeacherImageFile(f);
+        const occId = makeNewOccurrenceId();
+        setMediaMap((prev) => ({
+          ...prev,
+          [occId]: {
+            id: occId,
+            mediaId: res.mediaId,
+            mimeType: res.mimeType,
+            filename: res.filename,
+            kind: 'image',
+            displayWidthPx: 320,
+            status: 'ok',
+          },
+        }));
+        const tok = inlineMode ? `[[media:${occId}]]` : `\n[[media:${occId}]]\n`;
+        curText = `${curText.slice(0, cursor)}${tok}${curText.slice(cursor)}`.replace(/\n{3,}/g, '\n\n');
+        cursor += tok.length;
       }
-    };
-    reader.readAsDataURL(file);
+      apply(curText);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `${err.message} (Nội dung đang soạn vẫn được giữ nguyên — vui lòng thử lại.)`
+          : 'Tải ảnh thất bại. Nội dung đang soạn vẫn được giữ nguyên.',
+      );
+    }
   };
 
   const totalConfiguredPoints = Math.round(questions.reduce((acc, q) => acc + (Number(q.points) || 0), 0) * 100) / 100;
@@ -236,6 +348,8 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
         durationMinutes,
         maxAttempts,
         maxScore,
+        tfScoringMode,
+        mediaMap,
         status,
         questions: questions.map((q, idx) => ({ ...q, number: idx + 1 })),
       };
@@ -420,6 +534,17 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
             />
           </div>
         </div>
+        <div className="sm:col-span-2 lg:col-span-4">
+          <label className="block text-xs font-bold text-slate-700 mb-1">Cách chấm câu Đúng / Sai (4 ý)</label>
+          <select
+            value={tfScoringMode}
+            onChange={(e) => setTfScoringMode(e.target.value as TfScoringMode)}
+            className="w-full sm:w-auto h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700"
+          >
+            <option value="bgd_2025">Chuẩn BGD 2025 (0→0 · 1 ý→0,1 · 2 ý→0,25 · 3 ý→0,5 · 4 ý→1,0đ)</option>
+            <option value="linear">Cộng đều từng ý</option>
+          </select>
+        </div>
       </div>
 
       {/* Sticky Visual Math Keyboard Toolbar */}
@@ -509,17 +634,12 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <label className="inline-flex items-center gap-1 rounded-xl bg-slate-100 hover:bg-slate-200 px-3 py-1.5 text-xs font-bold text-slate-700 cursor-pointer">
-                  <ImagePlus className="w-3.5 h-3.5" />
-                  Chèn ảnh
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => handleImageUpload(q.id, e)}
-                  />
-                </label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ImageAttachButton
+                  label="Đính kèm hình ảnh"
+                  onUploaded={(item) => insertImageIntoQuestion(q.id, item)}
+                  onError={(msg) => setError(msg)}
+                />
                 <button
                   type="button"
                   onClick={() => duplicateQuestion(q)}
@@ -539,23 +659,51 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
               </div>
             </div>
 
-            {/* Question Prompt + Live KaTeX Preview */}
+            {/* Question Prompt + Live KaTeX & Image Preview */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-bold text-slate-600 mb-1">
-                  Nội dung câu hỏi (dùng $...$ cho công thức Toán)
+                  Nội dung câu hỏi (dùng $...$ cho công thức · kéo thả hoặc dán Ctrl+V ảnh PNG/JPG/WebP)
                 </label>
                 <textarea
                   rows={3}
                   value={q.prompt}
                   onFocus={(e) => {
                     activeFieldRef.current = {
+                      questionId: q.id,
                       el: e.currentTarget,
                       apply: (v) => updateQuestion(q.id, { prompt: v }),
                       currentVal: () => q.prompt,
+                      inlineMode: false,
                     };
                   }}
                   onChange={(e) => updateQuestion(q.id, { prompt: e.target.value })}
+                  onPaste={(e) => {
+                    const files = e.clipboardData?.files;
+                    if (files && files.length > 0) {
+                      e.preventDefault();
+                      handlePasteOrDropOnField(
+                        files,
+                        (v) => updateQuestion(q.id, { prompt: v }),
+                        () => q.prompt,
+                        e.currentTarget,
+                        false,
+                      );
+                    }
+                  }}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    if (e.dataTransfer?.files?.length) {
+                      e.preventDefault();
+                      handlePasteOrDropOnField(
+                        e.dataTransfer.files,
+                        (v) => updateQuestion(q.id, { prompt: v }),
+                        () => q.prompt,
+                        e.currentTarget,
+                        false,
+                      );
+                    }
+                  }}
                   placeholder="Ví dụ: Tính tích phân $I = \int_0^1 (2x + 1)\,dx$"
                   className="w-full rounded-xl border border-slate-200 p-3 text-sm focus:outline-none focus:border-indigo-500"
                 />
@@ -563,10 +711,14 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
 
               <div className="rounded-xl bg-[#f8fafc] border border-slate-200 p-3">
                 <div className="text-[11px] font-bold uppercase text-slate-400 mb-1">
-                  Hiển thị trực tiếp (KaTeX)
+                  Hiển thị trực tiếp (KaTeX &amp; Hình gốc)
                 </div>
                 <div className="text-sm text-slate-900 min-h-[56px]">
-                  {q.prompt ? <MathText text={q.prompt} /> : <span className="text-slate-400">Xem trước công thức tại đây...</span>}
+                  {q.prompt ? (
+                    <RichMathContent text={q.prompt} mediaMap={mediaMap} enableLightbox />
+                  ) : (
+                    <span className="text-slate-400">Xem trước công thức và hình ảnh tại đây...</span>
+                  )}
                 </div>
                 {q.imageDataUrl && (
                   <div className="mt-2 relative inline-block">
@@ -589,38 +741,78 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
                 {q.options.map((opt) => (
                   <div
                     key={opt.key}
-                    className={`flex items-center gap-2 rounded-xl border p-2.5 ${
+                    className={`rounded-xl border p-2.5 space-y-1.5 ${
                       q.correctAnswer === opt.key ? 'border-emerald-400 bg-emerald-50/40' : 'border-slate-200'
                     }`}
                   >
-                    <input
-                      type="radio"
-                      name={`correct_${q.id}`}
-                      checked={q.correctAnswer === opt.key}
-                      onChange={() => updateQuestion(q.id, { correctAnswer: opt.key })}
-                    />
-                    <span className="font-extrabold text-sm text-slate-800 w-5">{opt.key}.</span>
-                    <input
-                      type="text"
-                      value={opt.text}
-                      onFocus={(e) => {
-                        activeFieldRef.current = {
-                          el: e.currentTarget,
-                          apply: (v) =>
-                            updateQuestion(q.id, {
-                              options: q.options?.map((o) => (o.key === opt.key ? { ...o, text: v } : o)),
-                            }),
-                          currentVal: () => opt.text,
-                        };
-                      }}
-                      onChange={(e) =>
-                        updateQuestion(q.id, {
-                          options: q.options?.map((o) => (o.key === opt.key ? { ...o, text: e.target.value } : o)),
-                        })
-                      }
-                      placeholder={`Nội dung đáp án ${opt.key}`}
-                      className="flex-1 bg-transparent text-sm focus:outline-none"
-                    />
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="radio"
+                        name={`correct_${q.id}`}
+                        checked={q.correctAnswer === opt.key}
+                        onChange={() => updateQuestion(q.id, { correctAnswer: opt.key })}
+                      />
+                      <span className="font-extrabold text-sm text-slate-800 w-5">{opt.key}.</span>
+                      <input
+                        type="text"
+                        value={opt.text}
+                        onFocus={(e) => {
+                          activeFieldRef.current = {
+                            questionId: q.id,
+                            el: e.currentTarget,
+                            apply: (v) =>
+                              updateQuestion(q.id, {
+                                options: q.options?.map((o) => (o.key === opt.key ? { ...o, text: v } : o)),
+                              }),
+                            currentVal: () => opt.text,
+                            inlineMode: true,
+                          };
+                        }}
+                        onChange={(e) =>
+                          updateQuestion(q.id, {
+                            options: q.options?.map((o) => (o.key === opt.key ? { ...o, text: e.target.value } : o)),
+                          })
+                        }
+                        onPaste={(e) => {
+                          const files = e.clipboardData?.files;
+                          if (files && files.length > 0) {
+                            e.preventDefault();
+                            handlePasteOrDropOnField(
+                              files,
+                              (v) =>
+                                updateQuestion(q.id, {
+                                  options: q.options?.map((o) => (o.key === opt.key ? { ...o, text: v } : o)),
+                                }),
+                              () => opt.text,
+                              e.currentTarget,
+                              true,
+                            );
+                          }
+                        }}
+                        placeholder={`Nội dung hoặc ảnh phương án ${opt.key}`}
+                        className="flex-1 bg-transparent text-sm focus:outline-none min-w-0"
+                      />
+                      <ImageAttachButton
+                        label="Ảnh"
+                        compact
+                        onUploaded={(item) => {
+                          setMediaMap((prev) => ({ ...prev, [item.id]: item }));
+                          updateQuestion(q.id, {
+                            options: q.options?.map((o) =>
+                              o.key === opt.key
+                                ? { ...o, text: `${o.text}${o.text ? ' ' : ''}[[media:${item.id}]]` }
+                                : o,
+                            ),
+                          });
+                        }}
+                        onError={(msg) => setError(msg)}
+                      />
+                    </div>
+                    {opt.text.includes('[[media:') && (
+                      <div className="pl-7 text-xs">
+                        <RichMathContent text={opt.text} mediaMap={mediaMap} enableLightbox />
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -629,64 +821,128 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
             {q.type === 'true_false' && q.subItems && (
               <div className="space-y-2">
                 {q.subItems.map((sub) => (
-                  <div key={sub.key} className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 p-2.5">
-                    <span className="font-extrabold text-sm text-indigo-700 w-6">{sub.key})</span>
-                    <input
-                      type="text"
-                      value={sub.text}
-                      onFocus={(e) => {
-                        activeFieldRef.current = {
-                          el: e.currentTarget,
-                          apply: (v) =>
-                            updateQuestion(q.id, {
-                              subItems: q.subItems?.map((s) => (s.key === sub.key ? { ...s, text: v } : s)),
-                            }),
-                          currentVal: () => sub.text,
-                        };
-                      }}
-                      onChange={(e) =>
-                        updateQuestion(q.id, {
-                          subItems: q.subItems?.map((s) =>
-                            s.key === sub.key ? { ...s, text: e.target.value } : s,
-                          ),
-                        })
-                      }
-                      placeholder={`Mệnh đề ý ${sub.key})`}
-                      className="flex-1 min-w-[200px] text-sm focus:outline-none"
-                    />
-                    <select
-                      value={sub.correct ? 'true' : 'false'}
-                      onChange={(e) =>
-                        updateQuestion(q.id, {
-                          subItems: q.subItems?.map((s) =>
-                            s.key === sub.key ? { ...s, correct: e.target.value === 'true' } : s,
-                          ),
-                        })
-                      }
-                      className="h-8 px-2 rounded-lg border border-slate-200 text-xs font-bold bg-white"
-                    >
-                      <option value="true">Đúng</option>
-                      <option value="false">Sai</option>
-                    </select>
-                    <input
-                      type="number"
-                      step="0.05"
-                      min={0}
-                      value={sub.points ?? 0.25}
-                      onChange={(e) =>
-                        updateQuestion(q.id, {
-                          subItems: q.subItems?.map((s) =>
-                            s.key === sub.key ? { ...s, points: Number(e.target.value) } : s,
-                          ),
-                        })
-                      }
-                      className="w-16 h-8 px-2 rounded-lg border border-slate-200 text-xs tabular-nums"
-                      title="Điểm ý này"
-                    />
+                  <div key={sub.key} className="rounded-xl border border-slate-200 p-2.5 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-extrabold text-sm text-indigo-700 w-6">{sub.key})</span>
+                      <input
+                        type="text"
+                        value={sub.text}
+                        onFocus={(e) => {
+                          activeFieldRef.current = {
+                            questionId: q.id,
+                            el: e.currentTarget,
+                            apply: (v) =>
+                              updateQuestion(q.id, {
+                                subItems: q.subItems?.map((s) => (s.key === sub.key ? { ...s, text: v } : s)),
+                              }),
+                            currentVal: () => sub.text,
+                            inlineMode: true,
+                          };
+                        }}
+                        onChange={(e) =>
+                          updateQuestion(q.id, {
+                            subItems: q.subItems?.map((s) =>
+                              s.key === sub.key ? { ...s, text: e.target.value } : s,
+                            ),
+                          })
+                        }
+                        onPaste={(e) => {
+                          const files = e.clipboardData?.files;
+                          if (files && files.length > 0) {
+                            e.preventDefault();
+                            handlePasteOrDropOnField(
+                              files,
+                              (v) =>
+                                updateQuestion(q.id, {
+                                  subItems: q.subItems?.map((s) => (s.key === sub.key ? { ...s, text: v } : s)),
+                                }),
+                              () => sub.text,
+                              e.currentTarget,
+                              true,
+                            );
+                          }
+                        }}
+                        placeholder={`Mệnh đề ý ${sub.key})`}
+                        className="flex-1 min-w-[200px] text-sm focus:outline-none"
+                      />
+                      <ImageAttachButton
+                        label="Ảnh"
+                        compact
+                        onUploaded={(item) => {
+                          setMediaMap((prev) => ({ ...prev, [item.id]: item }));
+                          updateQuestion(q.id, {
+                            subItems: q.subItems?.map((s) =>
+                              s.key === sub.key
+                                ? { ...s, text: `${s.text}${s.text ? ' ' : ''}[[media:${item.id}]]` }
+                                : s,
+                            ),
+                          });
+                        }}
+                        onError={(msg) => setError(msg)}
+                      />
+                      <select
+                        value={sub.correct ? 'true' : 'false'}
+                        onChange={(e) =>
+                          updateQuestion(q.id, {
+                            subItems: q.subItems?.map((s) =>
+                              s.key === sub.key ? { ...s, correct: e.target.value === 'true' } : s,
+                            ),
+                          })
+                        }
+                        className="h-8 px-2 rounded-lg border border-slate-200 text-xs font-bold bg-white"
+                      >
+                        <option value="true">Đúng</option>
+                        <option value="false">Sai</option>
+                      </select>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        value={sub.points ?? 0.25}
+                        onChange={(e) =>
+                          updateQuestion(q.id, {
+                            subItems: q.subItems?.map((s) =>
+                              s.key === sub.key ? { ...s, points: Number(e.target.value) } : s,
+                            ),
+                          })
+                        }
+                        className="w-16 h-8 px-2 rounded-lg border border-slate-200 text-xs tabular-nums"
+                        title="Điểm ý này"
+                      />
+                    </div>
+                    {sub.text.includes('[[media:') && (
+                      <div className="pl-7 text-xs">
+                        <RichMathContent text={sub.text} mediaMap={mediaMap} enableLightbox />
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
             )}
+
+            {/* Attached Image Manager for this Question */}
+            <QuestionMediaManager
+              question={q}
+              mediaMap={mediaMap}
+              reusableImages={reusableImages}
+              onUpdateMediaItem={updateMediaItem}
+              onReplaceMediaItemFile={handleReplaceMediaFile}
+              onRemoveOccurrence={(occId) => handleRemoveOccurrence(q.id, occId)}
+              onMovePromptToken={(occId, dir) =>
+                updateQuestion(q.id, { prompt: moveTokenParagraph(q.prompt, occId, dir) })
+              }
+              onReuseExistingImage={(src) => {
+                insertImageIntoQuestion(q.id, {
+                  id: makeNewOccurrenceId(),
+                  mediaId: src.mediaId,
+                  mimeType: src.mimeType,
+                  filename: src.filename,
+                  kind: 'image',
+                  displayWidthPx: src.displayWidthPx || 320,
+                  status: 'ok',
+                });
+              }}
+            />
 
             {q.type === 'short_answer' && (
               <div>
@@ -836,7 +1092,7 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
                 <div key={q.id} className="rounded-2xl border border-slate-200 p-4 space-y-3">
                   <div className="font-bold text-slate-900 flex items-start gap-2">
                     <span className="text-indigo-700 shrink-0">Câu {i + 1}:</span>
-                    <MathText text={q.prompt || '(Chưa nhập nội dung)'} />
+                    <RichMathContent text={q.prompt || '(Chưa nhập nội dung)'} mediaMap={mediaMap} enableLightbox />
                   </div>
                   {q.imageDataUrl && (
                     <img src={q.imageDataUrl} alt="Minh họa" className="max-h-48 rounded-lg border" />
@@ -846,7 +1102,7 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
                       {q.options.map((opt) => (
                         <div key={opt.key} className="rounded-xl border border-slate-200 px-3 py-2 text-sm flex gap-2">
                           <span className="font-bold text-indigo-700">{opt.key}.</span>
-                          <MathText text={opt.text} />
+                          <RichMathContent text={opt.text} mediaMap={mediaMap} enableLightbox />
                         </div>
                       ))}
                     </div>
@@ -856,7 +1112,7 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
                       {q.subItems.map((sub) => (
                         <div key={sub.key} className="flex items-center justify-between gap-2 text-sm bg-slate-50 px-3 py-2 rounded-xl">
                           <div>
-                            <strong>{sub.key})</strong> <MathText text={sub.text} />
+                            <strong>{sub.key})</strong> <RichMathContent text={sub.text} mediaMap={mediaMap} enableLightbox />
                           </div>
                           <span className="text-xs text-slate-400">[Đúng / Sai]</span>
                         </div>

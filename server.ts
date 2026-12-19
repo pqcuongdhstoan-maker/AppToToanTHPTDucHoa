@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
@@ -37,9 +38,11 @@ import {
   type TokenPayload,
 } from './server/cryptoUtils.ts';
 import { buildSheetCsvUrl, fetchSheetCsv, parseClassSheet } from './server/googleSheet.ts';
+import { parseWordDocxBuffer } from './server/wordParser.ts';
 import {
   canStudentSeeAnswers,
   canStudentSeeScore,
+  collectStudentAllowedMediaIds,
   computeDashboardStats,
   enterRealWorkspaceContext,
   flushRealWorkspaceContext,
@@ -48,14 +51,19 @@ import {
   HAS_DATABASE,
   initStorage,
   IS_EPHEMERAL_STORAGE,
+  loadMediaBatch,
+  loadMediaItem,
   loadPdfBytes,
   loadRealWorkspaceContext,
   persistIfReal,
   resetDemoWorkspace,
   round2,
   sanitizeExamForStudent,
+  saveMediaBatch,
+  saveMediaBytes,
   savePdfBytes,
   STORAGE_BACKEND,
+  validateExamPublishable,
 } from './server/store.ts';
 
 interface AuthedRequest extends Request {
@@ -232,6 +240,8 @@ export async function createApiApp(): Promise<Express> {
       isAdminSession(tokenPayload) &&
       (req.path === '/teacher/pdfs/upload' ||
         req.path === '/teacher/pdfs/save-student-version' ||
+        req.path === '/teacher/word/parse' ||
+        req.path === '/teacher/media/upload' ||
         req.path.startsWith('/teacher-ai-tool/'))
     ) {
       next();
@@ -1215,13 +1225,27 @@ export async function createApiApp(): Promise<Express> {
       title,
       grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
       category: body.category || 'Bài tập về nhà',
-      source: body.source === 'ai' || body.source === 'pdf' ? body.source : 'manual',
+      source:
+        body.source === 'ai' || body.source === 'pdf' || body.source === 'word'
+          ? body.source
+          : 'manual',
       difficulty: body.difficulty || 'Thông hiểu',
       topic: body.topic || 'Tổng hợp ôn thi',
       durationMinutes: Math.max(1, Number(body.durationMinutes) || 90),
       maxAttempts: Math.max(1, Number(body.maxAttempts) || 1),
       maxScore: Math.max(1, Number(body.maxScore) || 10),
       status: body.status === 'draft' ? 'draft' : 'published',
+      schoolName: typeof body.schoolName === 'string' ? body.schoolName : undefined,
+      examSubtitle: typeof body.examSubtitle === 'string' ? body.examSubtitle : undefined,
+      subjectName: typeof body.subjectName === 'string' ? body.subjectName : undefined,
+      schoolYearLabel: typeof body.schoolYearLabel === 'string' ? body.schoolYearLabel : undefined,
+      sections: Array.isArray(body.sections) ? body.sections : undefined,
+      tfScoringMode: body.tfScoringMode === 'bgd_2025' ? 'bgd_2025' : body.tfScoringMode === 'linear' ? 'linear' : undefined,
+      scoringConfirmed: body.scoringConfirmed !== undefined ? Boolean(body.scoringConfirmed) : undefined,
+      boundaryConfirmed: body.boundaryConfirmed !== undefined ? Boolean(body.boundaryConfirmed) : undefined,
+      mediaMap: body.mediaMap && typeof body.mediaMap === 'object' ? body.mediaMap : undefined,
+      importIssues: Array.isArray(body.importIssues) ? body.importIssues : undefined,
+      wordStats: body.wordStats && typeof body.wordStats === 'object' ? body.wordStats : undefined,
       pdfMode: body.pdfMode,
       pdfOriginalFileId: body.pdfOriginalFileId,
       pdfStudentFileId: body.pdfStudentFileId,
@@ -1233,6 +1257,14 @@ export async function createApiApp(): Promise<Express> {
       createdAt: now,
       updatedAt: now,
     };
+
+    if (exam.status === 'published') {
+      const blocking = validateExamPublishable(exam);
+      if (blocking.length > 0 && exam.source === 'word') {
+        res.status(400).json({ error: blocking[0], blockingErrors: blocking });
+        return;
+      }
+    }
 
     ws.exams.unshift(exam);
     persistIfReal(req.session!.mode);
@@ -1269,6 +1301,22 @@ export async function createApiApp(): Promise<Express> {
       maxAttempts: body.maxAttempts ? Math.max(1, Number(body.maxAttempts)) : existing.maxAttempts,
       maxScore: body.maxScore ? Math.max(1, Number(body.maxScore)) : existing.maxScore,
       status: body.status === 'draft' ? 'draft' : 'published',
+      schoolName: body.schoolName !== undefined ? body.schoolName : existing.schoolName,
+      examSubtitle: body.examSubtitle !== undefined ? body.examSubtitle : existing.examSubtitle,
+      subjectName: body.subjectName !== undefined ? body.subjectName : existing.subjectName,
+      schoolYearLabel: body.schoolYearLabel !== undefined ? body.schoolYearLabel : existing.schoolYearLabel,
+      sections: Array.isArray(body.sections) ? body.sections : existing.sections,
+      tfScoringMode:
+        body.tfScoringMode === 'bgd_2025' || body.tfScoringMode === 'linear'
+          ? body.tfScoringMode
+          : existing.tfScoringMode,
+      scoringConfirmed:
+        body.scoringConfirmed !== undefined ? Boolean(body.scoringConfirmed) : existing.scoringConfirmed,
+      boundaryConfirmed:
+        body.boundaryConfirmed !== undefined ? Boolean(body.boundaryConfirmed) : existing.boundaryConfirmed,
+      mediaMap: body.mediaMap && typeof body.mediaMap === 'object' ? body.mediaMap : existing.mediaMap,
+      importIssues: Array.isArray(body.importIssues) ? body.importIssues : existing.importIssues,
+      wordStats: body.wordStats && typeof body.wordStats === 'object' ? body.wordStats : existing.wordStats,
       pdfMode: body.pdfMode ?? existing.pdfMode,
       pdfOriginalFileId: body.pdfOriginalFileId ?? existing.pdfOriginalFileId,
       pdfStudentFileId: body.pdfStudentFileId ?? existing.pdfStudentFileId,
@@ -1282,6 +1330,14 @@ export async function createApiApp(): Promise<Express> {
       questions,
       updatedAt: new Date().toISOString(),
     };
+
+    if (updated.status === 'published' && updated.source === 'word') {
+      const blocking = validateExamPublishable(updated);
+      if (blocking.length > 0) {
+        res.status(400).json({ error: blocking[0], blockingErrors: blocking });
+        return;
+      }
+    }
 
     ws.exams[idx] = updated;
     persistIfReal(req.session!.mode);
@@ -1413,6 +1469,235 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
+  // WORD (.DOCX) IMPORT & PERSISTENT IMAGE/MEDIA STORAGE (Zero AI!)
+  // =========================================================================
+  function detectAllowedImageMime(buf: Buffer): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+    if (!buf || buf.length < 12) return null;
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+      return 'image/webp';
+    }
+    return null;
+  }
+
+  function isMediaAllowedForStudent(ws: ReturnType<typeof getWorkspace>, studentId: string, mediaId: string): boolean {
+    // Allow student's own essay attachment images
+    const ownSubHasMedia = ws.submissions.some(
+      (s) =>
+        s.studentId === studentId &&
+        Object.values(s.answers || {}).some((ans) =>
+          (ans.attachments || []).some((att) => att.mediaId === mediaId),
+        ),
+    );
+    if (ownSubHasMedia) return true;
+    if (mediaId.startsWith(`stu_${studentId.slice(-8)}_`)) return true;
+
+    // Allow ONLY media referenced in the sanitized version of exams currently assigned to this student
+    const myAsgs = ws.assignments.filter((a) => a.recipientIds.includes(studentId));
+    for (const asg of myAsgs) {
+      const exam = ws.exams.find((e) => e.id === asg.examId);
+      if (!exam) continue;
+      const latestSub = ws.submissions
+        .filter((s) => s.assignmentId === asg.id && s.studentId === studentId && s.status === 'submitted')
+        .sort((a, b) => b.attemptNumber - a.attemptNumber)[0];
+      const allowAns = latestSub ? canStudentSeeAnswers(asg, latestSub) : false;
+      const allowed = collectStudentAllowedMediaIds(exam, allowAns);
+      if (allowed.has(mediaId)) return true;
+    }
+    return false;
+  }
+
+  // Parse .docx exam completely offline from AI (no Gemini key required, never sends data to AI!)
+  app.post('/api/teacher/word/parse', requirePerm('exams'), upload.single('file'), async (req: AuthedRequest, res) => {
+    try {
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({ error: 'Vui lòng chọn tệp Word (.docx).' });
+        return;
+      }
+      const lowerName = (req.file.originalname || '').toLowerCase();
+      if (lowerName.endsWith('.doc') && !lowerName.endsWith('.docx')) {
+        res.status(400).json({
+          error:
+            'Tệp này đang ở định dạng Word cũ (.doc). Vui lòng mở tệp trong Microsoft Word, chọn File → Save As (Lưu thành) và chọn Word Document (.docx), sau đó nạp lại lên hệ thống.',
+        });
+        return;
+      }
+      const parsed = await parseWordDocxBuffer(req.file.buffer, req.file.originalname || 'de-thi.docx');
+      if (parsed.mediaBlobs.length > 0) {
+        await saveMediaBatch(req.session!.mode, parsed.mediaBlobs);
+      }
+      res.status(200).json({
+        draftExam: parsed.draftExam,
+        proposedScoring: parsed.proposedScoring,
+        stats: parsed.stats,
+        issues: parsed.issues,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể đọc tệp Word (.docx).';
+      console.error('Word parse error:', msg);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Upload untouched original PNG/JPG/WebP image for teacher exam authoring/editing
+  app.post('/api/teacher/media/upload', requirePerm('exams'), upload.single('file'), async (req: AuthedRequest, res) => {
+    try {
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({ error: 'Vui lòng chọn tệp hình ảnh (PNG, JPG/JPEG, WebP).' });
+        return;
+      }
+      if (req.file.buffer.length > 4 * 1024 * 1024) {
+        res.status(400).json({ error: 'Kích thước ảnh vượt quá giới hạn 4MB. Vui lòng chọn ảnh nhỏ hơn.' });
+        return;
+      }
+      const mimeType = detectAllowedImageMime(req.file.buffer);
+      if (!mimeType) {
+        res.status(400).json({ error: 'Chỉ hỗ trợ ảnh định dạng PNG, JPG/JPEG hoặc WebP hợp lệ.' });
+        return;
+      }
+      const mediaId = generateId('timg');
+      const filename = String(req.file.originalname || `image.${mimeType.split('/')[1]}`).slice(0, 140);
+      const saved = await saveMediaBytes(req.session!.mode, mediaId, mimeType, filename, req.file.buffer);
+      if (!saved) {
+        res.status(500).json({ error: 'Không thể lưu tệp hình ảnh.' });
+        return;
+      }
+      const sha256 = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+      res.status(201).json({
+        mediaId,
+        mimeType,
+        filename,
+        byteLength: req.file.buffer.length,
+        sha256,
+      });
+    } catch (err) {
+      console.error('Teacher image upload error:', err);
+      res.status(500).json({ error: 'Tải ảnh thất bại. Nội dung đang soạn vẫn được giữ nguyên — vui lòng thử lại.' });
+    }
+  });
+
+  // Upload student essay solution photo (PNG/JPG/WebP)
+  app.post('/api/student/media/upload', requireRole('student'), upload.single('file'), async (req: AuthedRequest, res) => {
+    try {
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({ error: 'Vui lòng chọn ảnh bài làm (PNG, JPG/JPEG, WebP).' });
+        return;
+      }
+      if (req.file.buffer.length > 4 * 1024 * 1024) {
+        res.status(400).json({ error: 'Ảnh bài làm không được vượt quá 4MB.' });
+        return;
+      }
+      const mimeType = detectAllowedImageMime(req.file.buffer);
+      if (!mimeType) {
+        res.status(400).json({ error: 'Chỉ hỗ trợ ảnh định dạng PNG, JPG/JPEG hoặc WebP.' });
+        return;
+      }
+      const sidSuffix = (req.session!.studentId || 'stu').replace(/[^a-zA-Z0-9]/g, '').slice(-8);
+      const mediaId = generateId(`stu_${sidSuffix}`);
+      const filename = String(req.file.originalname || `bai-lam.${mimeType.split('/')[1]}`).slice(0, 140);
+      const saved = await saveMediaBytes(req.session!.mode, mediaId, mimeType, filename, req.file.buffer);
+      if (!saved) {
+        res.status(500).json({ error: 'Không thể lưu ảnh bài làm.' });
+        return;
+      }
+      res.status(201).json({ mediaId, mimeType, filename });
+    } catch (err) {
+      console.error('Student image upload error:', err);
+      res.status(500).json({ error: 'Không thể tải ảnh bài làm lúc này. Vui lòng thử lại.' });
+    }
+  });
+
+  // Authorized single media binary delivery (returns exact untouched bytes!)
+  app.get('/api/media/:mediaId', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const session = req.session!;
+      const ws = getWorkspace(session.mode);
+      const mediaId = String(req.params.mediaId || '');
+
+      if (session.role === 'teacher') {
+        const resolved = resolveActiveTeacher(req, res);
+        if (!resolved) return;
+        if (
+          !resolved.isAdmin &&
+          !resolved.staff!.permissions.includes('exams') &&
+          !resolved.staff!.permissions.includes('assignments') &&
+          !resolved.staff!.permissions.includes('reports')
+        ) {
+          res.status(403).json({ error: 'Bạn không có quyền xem tệp hình ảnh này.' });
+          return;
+        }
+      } else if (session.role === 'student') {
+        if (!isMediaAllowedForStudent(ws, session.studentId!, mediaId)) {
+          res.status(403).json({ error: 'Bạn không có quyền truy cập hình ảnh này.' });
+          return;
+        }
+      } else {
+        res.status(403).json({ error: 'Bạn không có quyền xem tệp hình ảnh này.' });
+        return;
+      }
+
+      const rec = await loadMediaItem(session.mode, mediaId);
+      if (!rec) {
+        res.status(404).json({ error: 'Không tìm thấy tệp hình ảnh.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', rec.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      if (rec.mimeType === 'image/svg+xml') {
+        res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      }
+      res.send(rec.buffer);
+    } catch (err) {
+      console.error('Media delivery error:', err);
+      res.status(500).json({ error: 'Không thể tải hình ảnh lúc này.' });
+    }
+  });
+
+  // Authorized batch media fetch (loads all formulas & images of an exam in 1 fast SQL query!)
+  app.post('/api/media/batch', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const session = req.session!;
+      const ws = getWorkspace(session.mode);
+      const rawIds: string[] = Array.isArray(req.body?.ids)
+        ? req.body.ids.map(String).slice(0, 220)
+        : [];
+      if (rawIds.length === 0) {
+        res.json({ items: {} });
+        return;
+      }
+
+      let allowedIds = rawIds;
+      if (session.role === 'teacher') {
+        const resolved = resolveActiveTeacher(req, res);
+        if (!resolved) return;
+        if (
+          !resolved.isAdmin &&
+          !resolved.staff!.permissions.includes('exams') &&
+          !resolved.staff!.permissions.includes('assignments') &&
+          !resolved.staff!.permissions.includes('reports')
+        ) {
+          res.status(403).json({ error: 'Bạn không có quyền xem tệp hình ảnh này.' });
+          return;
+        }
+      } else if (session.role === 'student') {
+        allowedIds = rawIds.filter((id) => isMediaAllowedForStudent(ws, session.studentId!, id));
+      } else {
+        res.status(403).json({ error: 'Bạn không có quyền xem tệp hình ảnh này.' });
+        return;
+      }
+
+      const items = await loadMediaBatch(session.mode, allowedIds);
+      res.json({ items });
+    } catch (err) {
+      console.error('Batch media error:', err);
+      res.status(500).json({ error: 'Không thể tải danh sách hình ảnh/công thức.' });
+    }
+  });
+
+  // =========================================================================
   // STANDALONE TEACHER-ONLY AI EXAM TOOL (Strictly Teacher Only)
   // =========================================================================
   app.post('/api/teacher-ai-tool/prompt-preview', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
@@ -1515,9 +1800,11 @@ export async function createApiApp(): Promise<Express> {
       res.status(400).json({ error: 'Vui lòng chọn đề bài hợp lệ.' });
       return;
     }
-    if (exam.source === 'pdf' && (!exam.pdfStudentFileId || !exam.pdfStudentPreviewConfirmed)) {
+    const blockingErrors = validateExamPublishable(exam);
+    if (blockingErrors.length > 0) {
       res.status(400).json({
-        error: 'Đề PDF bắt buộc phải tạo và xem trước Bản học sinh (đã loại bỏ đáp án/lời giải) trước khi giao bài.',
+        error: blockingErrors[0],
+        blockingErrors,
       });
       return;
     }
@@ -1620,9 +1907,10 @@ export async function createApiApp(): Promise<Express> {
         sub.submittedAt = now;
         sub.submitReason = 'teacher_closed';
         if (exam) {
-          const graded = gradeSubmission(exam, sub.answers, sub.essayScore);
+          const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
           sub.autoScore = graded.autoScore;
           sub.totalScore = graded.totalScore;
+          sub.pendingEssayGrading = graded.pendingEssayGrading;
           sub.questionScores = graded.questionScores;
         }
       }
@@ -1640,12 +1928,34 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
     const exam = ws.exams.find((e) => e.id === sub.examId);
-    if (req.body?.essayScore !== undefined && req.body?.essayScore !== null && req.body?.essayScore !== '') {
-      sub.essayScore = Math.max(0, Number(req.body.essayScore));
-      sub.totalScore = round2(sub.autoScore + sub.essayScore);
-      if (exam && sub.totalScore > exam.maxScore) {
-        sub.totalScore = exam.maxScore;
+    const qScoresRaw = req.body?.essayQuestionScores;
+    if (qScoresRaw && typeof qScoresRaw === 'object' && !Array.isArray(qScoresRaw)) {
+      const cleaned: Record<string, number> = {};
+      let sum = 0;
+      let count = 0;
+      for (const [qId, val] of Object.entries(qScoresRaw)) {
+        if (val !== '' && val !== null && val !== undefined) {
+          const num = Math.max(0, Number(val));
+          if (Number.isFinite(num)) {
+            cleaned[qId] = round2(num);
+            sum += num;
+            count++;
+          }
+        }
       }
+      if (count > 0) {
+        sub.essayQuestionScores = cleaned;
+        sub.essayScore = round2(sum);
+        sub.questionScores = { ...(sub.questionScores || {}), ...cleaned };
+        const rawTotal = round2(sub.autoScore + sub.essayScore);
+        sub.totalScore = exam && rawTotal > exam.maxScore ? exam.maxScore : rawTotal;
+        sub.pendingEssayGrading = false;
+      }
+    } else if (req.body?.essayScore !== undefined && req.body?.essayScore !== null && req.body?.essayScore !== '') {
+      sub.essayScore = round2(Math.max(0, Number(req.body.essayScore)));
+      const rawTotal = round2(sub.autoScore + sub.essayScore);
+      sub.totalScore = exam && rawTotal > exam.maxScore ? exam.maxScore : rawTotal;
+      sub.pendingEssayGrading = false;
     }
     if (req.body?.teacherFeedback !== undefined) {
       sub.teacherFeedback = String(req.body.teacherFeedback);
@@ -2073,9 +2383,10 @@ export async function createApiApp(): Promise<Express> {
             sub.submittedAt = new Date().toISOString();
             sub.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
             if (exam) {
-              const graded = gradeSubmission(exam, sub.answers, sub.essayScore);
+              const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
               sub.autoScore = graded.autoScore;
               sub.totalScore = graded.totalScore;
+              sub.pendingEssayGrading = graded.pendingEssayGrading;
               sub.questionScores = graded.questionScores;
             }
             persistIfReal(req.session!.mode);
@@ -2117,6 +2428,8 @@ export async function createApiApp(): Promise<Express> {
                 canSeeScore: canStudentSeeScore(asg, latestSubmitted),
                 canSeeAnswers: canStudentSeeAnswers(asg, latestSubmitted),
                 score: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.totalScore : null,
+                autoScore: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.autoScore : null,
+                pendingEssayGrading: Boolean(latestSubmitted.pendingEssayGrading),
                 maxScore: latestSubmitted.maxScore,
               }
             : null,
@@ -2150,9 +2463,10 @@ export async function createApiApp(): Promise<Express> {
         existingActive.status = 'submitted';
         existingActive.submittedAt = new Date().toISOString();
         existingActive.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
-        const graded = gradeSubmission(exam, existingActive.answers, existingActive.essayScore);
+        const graded = gradeSubmission(exam, existingActive.answers, existingActive.essayScore, existingActive.essayQuestionScores);
         existingActive.autoScore = graded.autoScore;
         existingActive.totalScore = graded.totalScore;
+        existingActive.pendingEssayGrading = graded.pendingEssayGrading;
         existingActive.questionScores = graded.questionScores;
         persistIfReal(req.session!.mode);
         res.status(409).json({ error: 'Lượt làm bài trước đã hết giờ và được hệ thống tự động nộp.', expired: true });
@@ -2236,9 +2550,10 @@ export async function createApiApp(): Promise<Express> {
       sub.submittedAt = new Date().toISOString();
       sub.submitReason = asg?.closedManually ? 'teacher_closed' : 'timeout';
       if (exam) {
-        const graded = gradeSubmission(exam, sub.answers, sub.essayScore);
+        const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
         sub.autoScore = graded.autoScore;
         sub.totalScore = graded.totalScore;
+        sub.pendingEssayGrading = graded.pendingEssayGrading;
         sub.questionScores = graded.questionScores;
       }
       persistIfReal(req.session!.mode);
@@ -2295,9 +2610,10 @@ export async function createApiApp(): Promise<Express> {
     sub.submittedAt = new Date().toISOString();
     sub.submitReason = isPastDeadline && reqReason === 'manual' ? 'timeout' : reqReason;
 
-    const graded = gradeSubmission(exam, sub.answers, sub.essayScore);
+    const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
     sub.autoScore = graded.autoScore;
     sub.totalScore = graded.totalScore;
+    sub.pendingEssayGrading = graded.pendingEssayGrading;
     sub.questionScores = graded.questionScores;
 
     persistIfReal(req.session!.mode);

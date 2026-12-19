@@ -24,7 +24,7 @@ export const TEACHER_PERMISSION_META: TeacherPermissionMeta[] = [
   { id: 'overview', label: 'Tổng quan', description: 'Xem thống kê và biểu đồ tổng hợp lớp học.' },
   { id: 'years_classes', label: 'Năm học & Lớp', description: 'Quản lý năm học, lớp học và đồng bộ Google Sheet.' },
   { id: 'students', label: 'Học sinh', description: 'Xem, thêm/sửa/xóa, nhập Excel, cấp PIN và khóa HS/PH.' },
-  { id: 'exams', label: 'Đề bài', description: 'Xem, soạn đề thủ công, nạp đề PDF và quản lý kho đề.' },
+  { id: 'exams', label: 'Đề bài', description: 'Xem, soạn đề thủ công, nạp đề Word/PDF và quản lý kho đề.' },
   { id: 'ai_tool', label: 'Soạn đề bằng AI', description: 'Dùng công cụ Gemini AI soạn đề và nhập API key.' },
   { id: 'assignments', label: 'Giao bài & Chấm bài', description: 'Giao đề, theo dõi tiến độ, đóng đợt và chấm tự luận.' },
   { id: 'reports', label: 'Báo cáo phụ huynh', description: 'Xem, viết nhận xét và công bố phiếu báo cáo.' },
@@ -84,6 +84,68 @@ export const EXAM_CATEGORIES = [
 export type ExamCategory = (typeof EXAM_CATEGORIES)[number];
 
 export type QuestionType = 'mcq' | 'true_false' | 'short_answer' | 'essay';
+export type SectionKey = 'I' | 'II' | 'III' | 'IV';
+export type TfScoringMode = 'linear' | 'bgd_2025';
+
+export interface ExamMediaCrop {
+  top?: number;    // 0..100 percent
+  right?: number;  // 0..100 percent
+  bottom?: number; // 0..100 percent
+  left?: number;   // 0..100 percent
+}
+
+export interface ExamMediaItem {
+  id: string;                 // unique occurrence id used in [[media:<id>]]
+  mediaId: string;            // display binary/SVG id in app_media
+  originalMediaId?: string;   // untouched original binary id (teacher-only when converted/cropped)
+  mimeType: string;
+  filename?: string;
+  kind: 'image' | 'formula';
+  widthPt?: number;
+  heightPt?: number;
+  displayWidthPx?: number;    // locked-aspect display width chosen by teacher
+  verticalOffsetPt?: number;  // inline baseline alignment from Word w:position
+  caption?: string;
+  alt?: string;
+  crop?: ExamMediaCrop;
+  rotateDeg?: number;
+  status?: 'ok' | 'missing' | 'unrenderable';
+  errorMessage?: string;
+  sourceTarget?: string;      // teacher-only OOXML target hint
+}
+
+export interface ExamSection {
+  key: SectionKey;
+  title: string;
+  instructions?: string;
+  questionType: QuestionType;
+  pointsPerQuestion?: number;
+  totalPoints?: number;
+  tfScoringMode?: TfScoringMode;
+  rubricText?: string; // teacher-only scoring notes from answer region
+}
+
+export interface WordImportIssue {
+  id: string;
+  severity: 'error' | 'warning';
+  code: string;
+  message: string;
+  sectionKey?: SectionKey;
+  questionId?: string;
+  questionNumber?: number;
+  subItemKey?: string;
+  positionHint?: string;
+  mediaOccurrenceId?: string;
+}
+
+export interface WordImportStats {
+  mathTypeTotal: number;
+  mathTypeInExam: number;
+  mathTypeInAnswer: number;
+  imageCount: number;
+  ommlCount: number;
+  boundaryStatus: 'exact' | 'answer_heading_only' | 'ambiguous' | 'no_answer_section';
+}
 
 export interface McqOption {
   key: 'A' | 'B' | 'C' | 'D';
@@ -97,22 +159,36 @@ export interface TrueFalseSubItem {
   points?: number;
 }
 
+export interface EssaySubItem {
+  key: string; // 'a', 'b', 'c', ...
+  text: string;
+  points?: number;
+  rubric?: string; // teacher-only
+}
+
 export interface Question {
   id: string;
   number: number;
+  originalNumber?: number;
+  sectionKey?: SectionKey;
   section?: string;
   type: QuestionType;
   prompt: string;
   imageDataUrl?: string;
   options?: McqOption[];
   subItems?: TrueFalseSubItem[];
+  essaySubItems?: EssaySubItem[];
   correctAnswer?: string;
   solution?: string;
+  gradingRubric?: string; // teacher-only essay scoring guide
+  manualGradingConfirmed?: boolean;
   points: number;
   difficulty?: DifficultyLevel;
   topic?: string;
   answerApproved: boolean;
   uncertainScan?: boolean;
+  needsReview?: boolean;
+  reviewReason?: string;
 }
 
 export interface PdfRedactionBox {
@@ -129,13 +205,24 @@ export interface Exam {
   title: string;
   grade: GradeLevel;
   category: ExamCategory;
-  source: 'manual' | 'ai' | 'pdf';
+  source: 'manual' | 'ai' | 'pdf' | 'word';
   difficulty: DifficultyLevel;
   topic: string;
   durationMinutes: number;
   maxAttempts: number;
   maxScore: number;
   status: 'draft' | 'published';
+  schoolName?: string;
+  examSubtitle?: string;
+  subjectName?: string;
+  schoolYearLabel?: string;
+  sections?: ExamSection[];
+  tfScoringMode?: TfScoringMode;
+  scoringConfirmed?: boolean;
+  boundaryConfirmed?: boolean;
+  mediaMap?: Record<string, ExamMediaItem>;
+  importIssues?: WordImportIssue[];
+  wordStats?: WordImportStats;
   pdfMode?: 'general_essay' | 'answer_sheet';
   pdfOriginalFileId?: string;
   pdfStudentFileId?: string;
@@ -196,6 +283,12 @@ export interface Assignment {
   createdAt: string;
 }
 
+export interface StudentAttachmentRef {
+  mediaId: string;
+  filename: string;
+  mimeType: string;
+}
+
 export interface SubmissionAnswerValue {
   choice?: string; // 'A'|'B'|'C'|'D'
   tf?: Partial<Record<'a' | 'b' | 'c' | 'd', boolean>>;
@@ -203,6 +296,7 @@ export interface SubmissionAnswerValue {
   essayText?: string;
   attachmentName?: string;
   attachmentDataUrl?: string;
+  attachments?: StudentAttachmentRef[];
 }
 
 export type SubmitReason = 'manual' | 'timeout' | 'tab_switch' | 'teacher_closed';
@@ -222,6 +316,8 @@ export interface Submission {
   flaggedQuestionIds?: string[];
   autoScore: number;
   essayScore: number | null;
+  essayQuestionScores?: Record<string, number>;
+  pendingEssayGrading?: boolean;
   totalScore: number | null;
   maxScore: number;
   questionScores?: Record<string, number>;

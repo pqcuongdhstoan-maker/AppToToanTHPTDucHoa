@@ -14,7 +14,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Plus, Send, Bot, FileUp, PenTool, RotateCcw, X } from 'lucide-react';
+import { Plus, Send, Bot, FileText, FileUp, PenTool, RotateCcw, X } from 'lucide-react';
 import type { DashboardStats, WorkspaceMode } from '../../types';
 
 interface OverviewPageProps {
@@ -23,7 +23,7 @@ interface OverviewPageProps {
   canCreateExam?: boolean;
   canUseAi?: boolean;
   canAssign?: boolean;
-  onCreateExam: (kind: 'ai' | 'manual' | 'pdf') => void;
+  onCreateExam: (kind: 'ai' | 'manual' | 'pdf' | 'word') => void;
   onGoAssign: () => void;
   onResetDemo?: () => void;
 }
@@ -332,6 +332,25 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                         <div className="font-bold text-slate-900">+ Tạo đề thủ công (Bàn phím Toán MathLive &amp; KaTeX)</div>
                         <div className="text-xs text-slate-600 mt-0.5">
                           Gõ công thức trực quan, chèn hình minh họa, cấu hình điểm từng câu/ý.
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCreatePicker(false);
+                        onCreateExam('word');
+                      }}
+                      className="w-full flex items-center gap-4 p-4 rounded-2xl border border-emerald-100 bg-emerald-50/50 hover:bg-emerald-50 text-left transition cursor-pointer"
+                    >
+                      <div className="w-12 h-12 rounded-xl bg-[#16a34a] text-white flex items-center justify-center shrink-0">
+                        <FileText className="w-6 h-6" />
+                      </div>
+                      <div>
+                        <div className="font-bold text-slate-900">Nạp đề từ file Word (.docx · Không cần AI)</div>
+                        <div className="text-xs text-slate-600 mt-0.5">
+                          Tự đọc đề &amp; bảng đáp án 4 phần, giữ nguyên hình gốc và công thức MathType/OMML.
                         </div>
                       </div>
                     </button>

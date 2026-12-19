@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bot, FileUp, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
+import { Bot, FileText, FileUp, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
 import {
   DIFFICULTY_LEVELS,
   MATH_TOPICS,
@@ -18,7 +18,7 @@ interface EnrichedExam extends Exam {
 interface ExamsPageProps {
   canUseAi?: boolean;
   canAssign?: boolean;
-  onOpenEditor: (kind: 'ai' | 'manual' | 'pdf', exam?: Exam) => void;
+  onOpenEditor: (kind: 'ai' | 'manual' | 'pdf' | 'word', exam?: Exam) => void;
   onAssignExam: (examId: string) => void;
   onDataChanged: () => void;
 }
@@ -137,6 +137,15 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
           >
             <Plus className="w-5 h-5" />
             Tạo đề thủ công
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenEditor('word')}
+            className="inline-flex items-center gap-2 rounded-2xl bg-[#16a34a] hover:bg-[#15803d] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-emerald-500/20 transition cursor-pointer whitespace-nowrap"
+          >
+            <FileText className="w-4 h-4" />
+            Nạp đề từ file Word
           </button>
 
           <button
@@ -275,6 +284,11 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
                         {ex.source === 'pdf' && (
                           <span className="inline-flex items-center rounded-full bg-[#eef2ff] px-2.5 py-0.5 text-xs font-bold text-[#4f46e5] whitespace-nowrap">
                             PDF · {ex.pdfPageCount || 1} trang
+                          </span>
+                        )}
+                        {ex.source === 'word' && (
+                          <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-bold text-emerald-700 whitespace-nowrap">
+                            Word · {ex.sections?.length || 1} phần
                           </span>
                         )}
                         {ex.status === 'draft' && (

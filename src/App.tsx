@@ -1,6 +1,7 @@
 import React, { Component, useCallback, useEffect, useState } from 'react';
 import { hasTeacherPermission, type AuthSession, type DashboardStats, type Exam, type TeacherPermission } from './types';
 import { apiFetch, clearAuthToken } from './lib/api';
+import { clearMediaCache } from './lib/mediaCache';
 import { testFirestoreConnection } from './lib/firebase';
 import { LoginPage } from './components/LoginPage';
 import { TeacherLayout, type TeacherTab } from './components/teacher/TeacherLayout';
@@ -14,6 +15,7 @@ import { TeachersPage } from './components/teacher/TeachersPage';
 import { AccountPage } from './components/teacher/AccountPage';
 import { ManualExamEditor } from './components/exams/ManualExamEditor';
 import { PdfExamEditor } from './components/exams/PdfExamEditor';
+import { WordExamImporter } from './components/exams/WordExamImporter';
 import { AiExamToolModal } from './components/exams/AiExamToolModal';
 import { StudentPortal } from './components/student/StudentPortal';
 import { ParentPortal } from './components/parent/ParentPortal';
@@ -83,7 +85,7 @@ export default function App() {
 
   // Active exam editor view inside Teacher shell
   const [editorState, setEditorState] = useState<{
-    kind: 'manual' | 'pdf' | 'ai';
+    kind: 'manual' | 'pdf' | 'ai' | 'word';
     exam?: Exam | null;
     sourceOverride?: 'manual' | 'ai';
   } | null>(null);
@@ -121,6 +123,7 @@ export default function App() {
       // ignore
     }
     clearAuthToken();
+    clearMediaCache();
     setSession(null);
     setStats(null);
     setEditorState(null);
@@ -173,7 +176,7 @@ export default function App() {
   const canAssign = hasTeacherPermission(session, 'assignments');
   const effectiveTab = isTeacherTabAllowed(session, activeTab) ? activeTab : getDefaultTeacherTab(session);
 
-  const openEditorSafely = (kind: 'ai' | 'manual' | 'pdf', exam?: Exam | null) => {
+  const openEditorSafely = (kind: 'ai' | 'manual' | 'pdf' | 'word', exam?: Exam | null) => {
     if (kind === 'ai' && !exam && !canUseAi) return;
     if ((kind !== 'ai' || Boolean(exam)) && !canCreateExam) return;
     setEditorState({
@@ -223,6 +226,22 @@ export default function App() {
               onSaved={() => {
                 setEditorState(null);
                 setActiveTab(canCreateExam ? 'exams' : getDefaultTeacherTab(session));
+                refreshDashboard();
+              }}
+              onCancel={() => setEditorState(null)}
+            />
+          ) : editorState.kind === 'word' ? (
+            <WordExamImporter
+              initialExam={editorState.exam}
+              canAssign={canAssign}
+              onSaved={(savedExam, goAssign) => {
+                setEditorState(null);
+                if (goAssign && canAssign) {
+                  setPreselectedExamId(savedExam.id);
+                  setActiveTab('assignments');
+                } else {
+                  setActiveTab(canCreateExam ? 'exams' : getDefaultTeacherTab(session));
+                }
                 refreshDashboard();
               }}
               onCancel={() => setEditorState(null)}
