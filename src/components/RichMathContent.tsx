@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import katex from 'katex';
 import { AlertTriangle, RotateCcw, Upload, X, ZoomIn, ZoomOut } from 'lucide-react';
-import type { ExamMediaItem } from '../types';
+import type { ExamMediaItem, ExamTableData } from '../types';
 import {
   getCachedMediaUrl,
   preloadMediaIds,
@@ -11,6 +11,7 @@ import {
 interface RichMathContentProps {
   text: string;
   mediaMap?: Record<string, ExamMediaItem>;
+  tableMap?: Record<string, ExamTableData>;
   className?: string;
   enableLightbox?: boolean;
   onReplaceMissingMedia?: (occId: string) => void;
@@ -20,11 +21,12 @@ type Token =
   | { type: 'text'; content: string }
   | { type: 'inline_math'; content: string }
   | { type: 'display_math'; content: string }
-  | { type: 'media'; occId: string };
+  | { type: 'media'; occId: string }
+  | { type: 'table'; tableId: string };
 
 function tokenizeRichContent(input: string): Token[] {
   const tokens: Token[] = [];
-  const regex = /(\[\[media:[a-zA-Z0-9_-]+\]\]|\$\$[\s\S]+?\$\$|\$(?:\\.|[^$\n])+\$)/g;
+  const regex = /(\[\[media:[a-zA-Z0-9_-]+\]\]|\[\[table:[a-zA-Z0-9_-]+\]\]|\$\$[\s\S]+?\$\$|\$(?:\\.|[^$\n])+\$)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
@@ -35,6 +37,8 @@ function tokenizeRichContent(input: string): Token[] {
     const raw = match[0];
     if (raw.startsWith('[[media:') && raw.endsWith(']]')) {
       tokens.push({ type: 'media', occId: raw.slice(8, -2) });
+    } else if (raw.startsWith('[[table:') && raw.endsWith(']]')) {
+      tokens.push({ type: 'table', tableId: raw.slice(8, -2) });
     } else if (raw.startsWith('$$') && raw.endsWith('$$')) {
       tokens.push({ type: 'display_math', content: raw.slice(2, -2).trim() });
     } else {
@@ -52,6 +56,7 @@ function tokenizeRichContent(input: string): Token[] {
 export const RichMathContent: React.FC<RichMathContentProps> = ({
   text,
   mediaMap,
+  tableMap,
   className = '',
   enableLightbox = true,
   onReplaceMissingMedia,
@@ -117,8 +122,8 @@ export const RichMathContent: React.FC<RichMathContentProps> = ({
                   key={idx}
                   className={
                     tok.type === 'display_math'
-                      ? 'block my-2 overflow-x-auto max-w-full'
-                      : 'inline-block align-baseline mx-0.5 max-w-full overflow-x-auto'
+                      ? 'block my-2 overflow-x-auto overflow-y-hidden max-w-full py-0.5'
+                      : 'inline-block align-baseline mx-0.5 max-w-full overflow-x-auto overflow-y-hidden py-[2px]'
                   }
                   dangerouslySetInnerHTML={{ __html: html }}
                 />
@@ -130,6 +135,61 @@ export const RichMathContent: React.FC<RichMathContentProps> = ({
                 </code>
               );
             }
+          }
+
+          if (tok.type === 'table') {
+            const tbl = tableMap?.[tok.tableId];
+            if (!tbl || tbl.rows.length === 0) return null;
+            return (
+              <span key={idx} className="block my-3 overflow-x-auto max-w-full">
+                <table
+                  className={`min-w-[260px] w-full text-sm border-collapse ${
+                    tbl.hasBorders !== false ? 'border border-slate-300' : ''
+                  }`}
+                >
+                  <tbody>
+                    {tbl.rows.map((row, rIdx) => (
+                      <tr key={rIdx}>
+                        {row.map((cell, cIdx) => {
+                          const alignCls =
+                            cell.align === 'center'
+                              ? 'text-center'
+                              : cell.align === 'right'
+                                ? 'text-right'
+                                : 'text-left';
+                          const bgStyle = cell.bgFill ? { backgroundColor: `#${cell.bgFill}` } : undefined;
+                          const isDarkBg =
+                            cell.bgFill &&
+                            parseInt(cell.bgFill.slice(0, 2), 16) * 0.299 +
+                              parseInt(cell.bgFill.slice(2, 4), 16) * 0.587 +
+                              parseInt(cell.bgFill.slice(4, 6), 16) * 0.114 <
+                              145;
+                          return (
+                            <td
+                              key={cIdx}
+                              colSpan={cell.colSpan}
+                              rowSpan={cell.rowSpan}
+                              style={bgStyle}
+                              className={`px-3 py-2 align-middle ${alignCls} ${
+                                tbl.hasBorders !== false ? 'border border-slate-300' : ''
+                              } ${isDarkBg ? 'text-white font-bold' : 'text-slate-800'}`}
+                            >
+                              <RichMathContent
+                                text={cell.text}
+                                mediaMap={mediaMap}
+                                tableMap={tableMap}
+                                enableLightbox={enableLightbox}
+                                onReplaceMissingMedia={onReplaceMissingMedia}
+                              />
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </span>
+            );
           }
 
           // Media token: [[media:occId]]
@@ -170,7 +230,7 @@ export const RichMathContent: React.FC<RichMathContentProps> = ({
             return (
               <span
                 key={idx}
-                className="inline-block max-w-full overflow-x-auto align-baseline mx-0.5"
+                className="inline-block max-w-full overflow-x-auto overflow-y-hidden align-baseline mx-0.5"
                 style={{ verticalAlign: `${vAlignPx}px` }}
               >
                 {url ? (

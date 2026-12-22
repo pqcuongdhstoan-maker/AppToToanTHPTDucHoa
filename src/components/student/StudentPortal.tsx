@@ -34,6 +34,7 @@ import {
   uploadStudentImageFile,
 } from '../../lib/mediaCache';
 import { RichMathContent } from '../RichMathContent';
+import { QuestionCardView } from '../QuestionCardView';
 import { PdfViewerCanvas } from '../exams/PdfViewerCanvas';
 
 const STUDENT_MATH_SNIPPETS: { label: string; tex: string }[] = [
@@ -77,6 +78,7 @@ interface StudentAssignmentItem {
     submitReason?: SubmitReason;
     canSeeScore: boolean;
     canSeeAnswers: boolean;
+    canSeeSolutions?: boolean;
     score: number | null;
     autoScore?: number | null;
     pendingEssayGrading?: boolean;
@@ -158,6 +160,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     submission: Submission;
     canSeeScore: boolean;
     canSeeAnswers: boolean;
+    canSeeSolutions: boolean;
     exam?: Exam;
   } | null>(null);
 
@@ -254,6 +257,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           submission: Submission;
           canSeeScore: boolean;
           canSeeAnswers: boolean;
+          canSeeSolutions?: boolean;
           exam?: Exam;
         }>(`/api/student/submissions/${activeSession.submission.id}/submit`, {
           method: 'POST',
@@ -274,6 +278,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           submission: res.submission,
           canSeeScore: res.canSeeScore,
           canSeeAnswers: res.canSeeAnswers,
+          canSeeSolutions: Boolean(res.canSeeSolutions ?? res.canSeeAnswers),
           exam: res.exam,
         });
         await loadAssignments();
@@ -378,9 +383,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
         submission: Submission;
         canSeeScore: boolean;
         canSeeAnswers: boolean;
+        canSeeSolutions?: boolean;
         exam: Exam;
       }>(`/api/student/submissions/${submissionId}/review`);
-      setReviewData(res);
+      setReviewData({
+        ...res,
+        canSeeSolutions: Boolean(res.canSeeSolutions ?? res.canSeeAnswers),
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể mở kết quả bài làm.');
     }
@@ -455,7 +464,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     const isPdfExam = exam.source === 'pdf' && Boolean(exam.pdfStudentFileId);
 
     return (
-      <div className="min-h-screen flex flex-col bg-[#f4f6fd]">
+      <div className="min-h-screen flex flex-col bg-[#F5F5FC]">
         <div className="rainbow-top-bar h-1 w-full sticky top-0 z-30" />
 
         {/* Sticky Exam Top Bar with Always-Visible Countdown */}
@@ -527,15 +536,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
               mobilePane === 'sheet' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700'
             }`}
           >
-            Trả lời ({exam.questions.length - unansweredCount}/{exam.questions.length})
+            Danh sách câu hỏi ({exam.questions.length - unansweredCount}/{exam.questions.length})
           </button>
         </div>
 
         {/* Main 2-Column Exam Workspace */}
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 p-4 sm:p-6 max-w-[1600px] w-full mx-auto">
-          {/* Left Column: Exam Content (PDF.js original student pages OR Manual/AI questions) */}
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 p-4 sm:p-6 max-w-[1680px] w-full mx-auto">
+          {/* Left Column: Exam Content (PDF.js original student pages OR Manual/AI/Word cards) */}
           <div
-            className={`lg:col-span-7 ${
+            className={`${isPdfExam ? 'lg:col-span-7' : 'lg:col-span-8'} ${
               mobilePane === 'exam' ? 'block' : 'hidden lg:block'
             }`}
           >
@@ -558,88 +567,42 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                           )}
                         </div>
                         {secQuestions.map((q) => (
-                          <div
-                            id={`question-card-${q.id}`}
+                          <QuestionCardView
                             key={q.id}
-                            className="rounded-[22px] bg-white p-5 sm:p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-4"
-                          >
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="font-medium text-slate-900 text-sm sm:text-base min-w-0 flex-1">
-                                <span className="font-extrabold text-indigo-700 mr-2">
-                                  Câu {q.originalNumber ?? q.number} ({q.points}đ):
-                                </span>
-                                <RichMathContent text={q.prompt} mediaMap={exam.mediaMap} enableLightbox />
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => toggleFlag(q.id)}
-                                className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold shrink-0 cursor-pointer ${
-                                  flaggedIds.includes(q.id)
-                                    ? 'bg-amber-100 text-amber-800'
-                                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
-                                }`}
-                              >
-                                <Flag className="w-3.5 h-3.5" />
-                                {flaggedIds.includes(q.id) ? 'Đã đánh dấu' : 'Đánh dấu'}
-                              </button>
-                            </div>
-
-                            {q.imageDataUrl && (
-                              <img src={q.imageDataUrl} alt={`Hình câu ${q.originalNumber ?? q.number}`} className="max-h-64 rounded-xl border" />
-                            )}
-
-                            <QuestionAnswerControl
-                              question={q}
-                              mediaMap={exam.mediaMap}
-                              value={answers[q.id]}
-                              onChange={(val) => updateAnswer(q.id, val)}
-                              onBeforeFilePicker={beginSafeFilePicker}
-                              onAfterFilePicker={endSafeFilePicker}
-                            />
-                          </div>
+                            question={q}
+                            mediaMap={exam.mediaMap}
+                            tableMap={exam.tableMap}
+                            mode="student_taking"
+                            canSeeAnswers={false}
+                            canSeeSolutions={false}
+                            studentAnswer={answers[q.id]}
+                            onStudentAnswerChange={(val) => updateAnswer(q.id, val)}
+                            onBeforeFilePicker={beginSafeFilePicker}
+                            onAfterFilePicker={endSafeFilePicker}
+                            flagged={flaggedIds.includes(q.id)}
+                            onToggleFlag={() => toggleFlag(q.id)}
+                          />
                         ))}
                       </div>
                     );
                   })
                 ) : (
-                  exam.questions.map((q, idx) => (
-                    <div
-                      id={`question-card-${q.id}`}
+                  exam.questions.map((q) => (
+                    <QuestionCardView
                       key={q.id}
-                      className="rounded-[22px] bg-white p-5 sm:p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-4"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="font-bold text-slate-900 text-base min-w-0 flex-1">
-                          <span className="text-indigo-700 mr-2">Câu {q.originalNumber ?? idx + 1} ({q.points}đ):</span>
-                          <RichMathContent text={q.prompt} mediaMap={exam.mediaMap} enableLightbox />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => toggleFlag(q.id)}
-                          className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold shrink-0 cursor-pointer ${
-                            flaggedIds.includes(q.id)
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
-                          }`}
-                        >
-                          <Flag className="w-3.5 h-3.5" />
-                          {flaggedIds.includes(q.id) ? 'Đã đánh dấu' : 'Đánh dấu'}
-                        </button>
-                      </div>
-
-                      {q.imageDataUrl && (
-                        <img src={q.imageDataUrl} alt={`Hình câu ${idx + 1}`} className="max-h-64 rounded-xl border" />
-                      )}
-
-                      <QuestionAnswerControl
-                        question={q}
-                        mediaMap={exam.mediaMap}
-                        value={answers[q.id]}
-                        onChange={(val) => updateAnswer(q.id, val)}
-                        onBeforeFilePicker={beginSafeFilePicker}
-                        onAfterFilePicker={endSafeFilePicker}
-                      />
-                    </div>
+                      question={q}
+                      mediaMap={exam.mediaMap}
+                      tableMap={exam.tableMap}
+                      mode="student_taking"
+                      canSeeAnswers={false}
+                      canSeeSolutions={false}
+                      studentAnswer={answers[q.id]}
+                      onStudentAnswerChange={(val) => updateAnswer(q.id, val)}
+                      onBeforeFilePicker={beginSafeFilePicker}
+                      onAfterFilePicker={endSafeFilePicker}
+                      flagged={flaggedIds.includes(q.id)}
+                      onToggleFlag={() => toggleFlag(q.id)}
+                    />
                   ))
                 )}
               </div>
@@ -648,7 +611,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
 
           {/* Right Column: Answer Sheet & Color-Coded Navigator */}
           <div
-            className={`lg:col-span-5 ${
+            className={`${isPdfExam ? 'lg:col-span-5' : 'lg:col-span-4'} ${
               mobilePane === 'sheet' ? 'block' : 'hidden lg:block'
             }`}
           >
@@ -1000,7 +963,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
       {/* Submission Result & Review Modal */}
       {reviewData && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-[26px] bg-white shadow-2xl overflow-hidden">
+          <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-[26px] bg-white shadow-2xl overflow-hidden">
             <div className="rainbow-top-bar h-1 w-full shrink-0" />
             <div className="p-6 border-b border-slate-100 flex items-center justify-between shrink-0">
               <div>
@@ -1060,84 +1023,28 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                 </div>
               )}
 
-              {reviewData.canSeeAnswers && reviewData.exam && (
-                <div className="space-y-3">
-                  <h4 className="font-extrabold text-sm text-slate-900">Đáp án &amp; Lời giải chi tiết</h4>
-                  {reviewData.exam.questions.map((q, idx) => (
-                    <div key={q.id} className="rounded-2xl border border-slate-200 p-4 space-y-2 text-sm">
-                      <div className="font-bold text-slate-900">
-                        {q.sectionKey ? `Phần ${q.sectionKey} – ` : ''}Câu {q.originalNumber ?? idx + 1}:{' '}
-                        <RichMathContent text={q.prompt} mediaMap={reviewData.exam?.mediaMap} enableLightbox />
-                      </div>
-                      {q.type === 'mcq' && (
-                        <div className="text-xs space-y-1">
-                          <div>
-                            Em chọn: <strong>{reviewData.submission.answers[q.id]?.choice || 'Bỏ trống'}</strong>
-                          </div>
-                          {q.correctAnswer && (
-                            <div className="text-emerald-700 font-bold">Đáp án đúng: {q.correctAnswer}</div>
-                          )}
-                        </div>
-                      )}
-                      {q.type === 'true_false' && q.subItems && (
-                        <div className="space-y-1 text-xs">
-                          {q.subItems.map((sub) => {
-                            const chosen = reviewData.submission.answers[q.id]?.tf?.[sub.key];
-                            return (
-                              <div key={sub.key} className="flex flex-wrap items-center gap-2">
-                                <span className="font-bold text-indigo-700">{sub.key})</span>
-                                <span>
-                                  Em chọn:{' '}
-                                  <strong>
-                                    {chosen === true ? 'Đúng' : chosen === false ? 'Sai' : 'Chưa trả lời'}
-                                  </strong>
-                                </span>
-                                {typeof sub.correct === 'boolean' && (
-                                  <span className="text-emerald-700 font-bold">
-                                    · Đáp án: {sub.correct ? 'Đúng' : 'Sai'}
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                      {q.type === 'short_answer' && (
-                        <div className="text-xs space-y-1">
-                          <div>
-                            Em nhập:{' '}
-                            <strong>
-                              {reviewData.submission.answers[q.id]?.shortText !== undefined &&
-                              reviewData.submission.answers[q.id]?.shortText !== ''
-                                ? reviewData.submission.answers[q.id]?.shortText
-                                : 'Bỏ trống'}
-                            </strong>
-                          </div>
-                          {q.correctAnswer !== undefined && q.correctAnswer !== '' && (
-                            <div className="text-emerald-700 font-bold">Đáp án đúng: {q.correctAnswer}</div>
-                          )}
-                        </div>
-                      )}
-                      {q.type === 'essay' && (
-                        <div className="text-xs space-y-1.5">
-                          <div className="rounded-xl bg-slate-50 p-2.5 whitespace-pre-wrap">
-                            <strong>Bài làm của em:</strong>{' '}
-                            {reviewData.submission.answers[q.id]?.essayText || '(Chưa nhập chữ)'}
-                          </div>
-                          {typeof reviewData.submission.essayQuestionScores?.[q.id] === 'number' && (
-                            <div className="font-bold text-indigo-700">
-                              Điểm giáo viên chấm: {reviewData.submission.essayQuestionScores[q.id]} / {q.points}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                      {q.solution && (
-                        <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-700">
-                          <strong>Lời giải:</strong>{' '}
-                          <RichMathContent text={q.solution} mediaMap={reviewData.exam?.mediaMap} enableLightbox />
-                        </div>
-                      )}
-                    </div>
+              {(reviewData.canSeeAnswers || reviewData.canSeeSolutions) && reviewData.exam && (
+                <div className="space-y-4">
+                  <h4 className="font-extrabold text-sm text-slate-900">
+                    {reviewData.canSeeAnswers && reviewData.canSeeSolutions
+                      ? 'Đáp án & Lời giải chi tiết'
+                      : reviewData.canSeeAnswers
+                        ? 'Đối chiếu đáp án'
+                        : 'Lời giải chi tiết'}
+                  </h4>
+                  {reviewData.exam.questions.map((q) => (
+                    <QuestionCardView
+                      key={`rev_${q.id}`}
+                      question={q}
+                      mediaMap={reviewData.exam?.mediaMap}
+                      tableMap={reviewData.exam?.tableMap}
+                      mode="student_result"
+                      canSeeScore={reviewData.canSeeScore}
+                      canSeeAnswers={reviewData.canSeeAnswers}
+                      canSeeSolutions={reviewData.canSeeSolutions}
+                      studentAnswer={reviewData.submission.answers[q.id]}
+                      studentQuestionScore={reviewData.submission.questionScores?.[q.id]}
+                    />
                   ))}
                 </div>
               )}

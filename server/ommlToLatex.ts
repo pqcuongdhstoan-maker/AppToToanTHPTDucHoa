@@ -97,7 +97,12 @@ const UNICODE_TO_LATEX: Record<string, string> = {
   '\u2102': '\\mathbb{C}',
   '\u00B0': '^\\circ ',
   '\u2032': "'",
+  '\u2009': '\\,',
+  '\u200A': '\\,',
+  '\u00A0': '\\ ',
 };
+
+const DOUBLE_STRUCK_LETTERS = new Set(['R', 'N', 'Z', 'Q', 'C', 'H', 'P', 'E', 'F']);
 
 function mapMathText(raw: string): string {
   let out = '';
@@ -140,11 +145,28 @@ function renderNode(node: OrderedNode): string {
       return renderNodes(children);
 
     case 'r': {
+      const rPr = findChild(children, 'rPr');
+      const scr = getValAttr(rPr, 'scr');
+      const sty = getValAttr(rPr, 'sty');
       const tNodes = findChildren(children, 't');
-      if (tNodes.length > 0) {
-        return tNodes.map((t) => renderNodes(getChildren(t))).join('');
+      const rawText =
+        tNodes.length > 0
+          ? tNodes.map((t) => renderNodes(getChildren(t))).join('')
+          : renderNodes(children);
+      if (scr === 'double-struck' && rawText.trim().length > 0) {
+        const trimmed = rawText.trim();
+        if (DOUBLE_STRUCK_LETTERS.has(trimmed)) {
+          return `\\mathbb{${trimmed}}`;
+        }
+        return `\\mathbb{${trimmed}}`;
       }
-      return renderNodes(children);
+      if (scr === 'script' && rawText.trim().length > 0) {
+        return `\\mathcal{${rawText.trim()}}`;
+      }
+      if (sty === 'b' && /^[A-Za-z0-9]+$/.test(rawText.trim())) {
+        return `\\mathbf{${rawText.trim()}}`;
+      }
+      return rawText;
     }
 
     case 't':
@@ -157,9 +179,11 @@ function renderNode(node: OrderedNode): string {
     }
 
     case 'rad': {
+      const radPr = findChild(children, 'radPr');
+      const degHide = getValAttr(radPr, 'degHide');
       const deg = findChild(children, 'deg');
       const e = findChild(children, 'e');
-      const degStr = deg ? renderNode(deg).trim() : '';
+      const degStr = degHide === 'on' || degHide === '1' ? '' : deg ? renderNode(deg).trim() : '';
       const baseStr = e ? renderNode(e) : '';
       return degStr ? `\\sqrt[${degStr}]{${baseStr}}` : `\\sqrt{${baseStr}}`;
     }
@@ -194,9 +218,27 @@ function renderNode(node: OrderedNode): string {
       const dPr = findChild(children, 'dPr');
       const beg = getValAttr(dPr, 'begChr') || '(';
       const end = getValAttr(dPr, 'endChr') || ')';
-      const sep = getValAttr(dPr, 'sepChr') || ',';
-      const es = findChildren(children, 'e').map(renderNode);
-      const mapDelim = (d: string) => (d === '{' || d === '}' ? `\\${d}` : d === '' ? '.' : d);
+      const sepNode = dPr ? findChild(getChildren(dPr), 'sepChr') : undefined;
+      const sep = sepNode ? getAttr(sepNode, 'val') : ',';
+      const eNodes = findChildren(children, 'e');
+      // Detect system of equations: { with eqArr or matrix inside and no closing delimiter
+      if (beg === '{' && (end === '' || end === ' ') && eNodes.length === 1) {
+        const innerChildren = getChildren(eNodes[0]);
+        const eqArr = findChild(innerChildren, 'eqArr');
+        const mat = findChild(innerChildren, 'm');
+        if (eqArr) {
+          const rows = findChildren(getChildren(eqArr), 'e').map(renderNode);
+          return `\\begin{cases}${rows.join(' \\\\ ')}\\end{cases}`;
+        }
+        if (mat) {
+          const rows = findChildren(getChildren(mat), 'mr').map((mr) =>
+            findChildren(getChildren(mr), 'e').map(renderNode).join(' & '),
+          );
+          return `\\begin{cases}${rows.join(' \\\\ ')}\\end{cases}`;
+        }
+      }
+      const es = eNodes.map(renderNode);
+      const mapDelim = (d: string) => (d === '{' || d === '}' ? `\\${d}` : d === '' || d === ' ' ? '.' : d);
       return `\\left${mapDelim(beg)}${es.join(sep)}\\right${mapDelim(end)}`;
     }
 

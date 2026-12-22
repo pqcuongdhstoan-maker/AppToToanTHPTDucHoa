@@ -348,7 +348,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                         <FileText className="w-6 h-6" />
                       </div>
                       <div>
-                        <div className="font-bold text-slate-900">Nạp đề từ file Word (.docx · Không cần AI)</div>
+                        <div className="font-bold text-slate-900">Nạp đề từ Word (.docx · Không cần AI)</div>
                         <div className="text-xs text-slate-600 mt-0.5">
                           Tự đọc đề &amp; bảng đáp án 4 phần, giữ nguyên hình gốc và công thức MathType/OMML.
                         </div>

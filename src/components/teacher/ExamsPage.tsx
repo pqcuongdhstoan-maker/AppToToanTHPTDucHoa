@@ -145,7 +145,7 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
             className="inline-flex items-center gap-2 rounded-2xl bg-[#16a34a] hover:bg-[#15803d] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-emerald-500/20 transition cursor-pointer whitespace-nowrap"
           >
             <FileText className="w-4 h-4" />
-            Nạp đề từ file Word
+            Nạp đề từ Word (.docx)
           </button>
 
           <button

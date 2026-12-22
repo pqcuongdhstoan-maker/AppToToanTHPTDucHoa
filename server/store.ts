@@ -576,7 +576,15 @@ export function gradeSubmission(
             correctCount++;
           }
         }
-        const ratio = BGD_2025_TF_TIERS[correctCount] ?? 0;
+        const tiers = exam.tfScoringTiers;
+        const tierMap: Record<number, number> = {
+          0: 0,
+          1: tiers?.one ?? BGD_2025_TF_TIERS[1],
+          2: tiers?.two ?? BGD_2025_TF_TIERS[2],
+          3: tiers?.three ?? BGD_2025_TF_TIERS[3],
+          4: tiers?.four ?? BGD_2025_TF_TIERS[4],
+        };
+        const ratio = tierMap[correctCount] ?? 0;
         qEarned = ratio * q.points;
       } else {
         const defaultPerItem = q.points / q.subItems.length;
@@ -608,6 +616,7 @@ export function round2(n: number): number {
 }
 
 const MEDIA_TOKEN_RE = /\[\[media:([a-zA-Z0-9_-]+)\]\]/g;
+const TABLE_TOKEN_RE = /\[\[table:([a-zA-Z0-9_-]+)\]\]/g;
 
 export function extractMediaOccurrenceIds(text: string | undefined): string[] {
   if (!text) return [];
@@ -620,34 +629,79 @@ export function extractMediaOccurrenceIds(text: string | undefined): string[] {
   return ids;
 }
 
-export function collectStudentVisibleOccurrenceIds(exam: Exam, allowAnswers: boolean): Set<string> {
-  const occIds = new Set<string>();
-  const addFrom = (s?: string) => {
-    for (const id of extractMediaOccurrenceIds(s)) occIds.add(id);
-  };
-  for (const sec of exam.sections || []) {
-    addFrom(sec.title);
-    addFrom(sec.instructions);
+export function extractTableIds(text: string | undefined): string[] {
+  if (!text) return [];
+  const ids: string[] = [];
+  let m: RegExpExecArray | null;
+  const re = new RegExp(TABLE_TOKEN_RE.source, 'g');
+  while ((m = re.exec(text)) !== null) {
+    ids.push(m[1]);
   }
-  for (const q of exam.questions) {
-    addFrom(q.prompt);
-    for (const opt of q.options || []) addFrom(opt.text);
-    for (const sub of q.subItems || []) addFrom(sub.text);
-    for (const es of q.essaySubItems || []) addFrom(es.text);
-    if (allowAnswers && q.answerApproved) {
-      addFrom(q.solution);
-    }
-  }
-  return occIds;
+  return ids;
 }
 
-export function collectStudentAllowedMediaIds(exam: Exam, allowAnswers: boolean): Set<string> {
-  const occIds = collectStudentVisibleOccurrenceIds(exam, allowAnswers);
-  const mediaIds = new Set<string>();
+export function collectStudentVisibleAssets(
+  exam: Exam,
+  allowAnswers: boolean,
+  allowSolutions: boolean = allowAnswers,
+): { occIds: Set<string>; tableIds: Set<string>; audioMediaIds: Set<string> } {
+  const occIds = new Set<string>();
+  const tableIds = new Set<string>();
+  const audioMediaIds = new Set<string>();
+
+  const scanText = (s?: string) => {
+    if (!s) return;
+    for (const id of extractMediaOccurrenceIds(s)) occIds.add(id);
+    for (const tid of extractTableIds(s)) {
+      if (!tableIds.has(tid)) {
+        tableIds.add(tid);
+        const tbl = exam.tableMap?.[tid];
+        if (tbl) {
+          for (const row of tbl.rows) {
+            for (const cell of row) scanText(cell.text);
+          }
+        }
+      }
+    }
+  };
+
+  for (const sec of exam.sections || []) {
+    scanText(sec.title);
+    scanText(sec.instructions);
+  }
+  for (const q of exam.questions) {
+    scanText(q.prompt);
+    for (const rmid of q.rightSideMediaIds || []) occIds.add(rmid);
+    if (q.audioMediaId) audioMediaIds.add(q.audioMediaId);
+    for (const opt of q.options || []) scanText(opt.text);
+    for (const sub of q.subItems || []) scanText(sub.text);
+    for (const es of q.essaySubItems || []) scanText(es.text);
+    if (allowSolutions && (q.answerApproved || q.type === 'essay')) {
+      scanText(q.solution);
+    }
+  }
+  return { occIds, tableIds, audioMediaIds };
+}
+
+export function collectStudentVisibleOccurrenceIds(
+  exam: Exam,
+  allowAnswers: boolean,
+  allowSolutions: boolean = allowAnswers,
+): Set<string> {
+  return collectStudentVisibleAssets(exam, allowAnswers, allowSolutions).occIds;
+}
+
+export function collectStudentAllowedMediaIds(
+  exam: Exam,
+  allowAnswers: boolean,
+  allowSolutions: boolean = allowAnswers,
+): Set<string> {
+  const { occIds, audioMediaIds } = collectStudentVisibleAssets(exam, allowAnswers, allowSolutions);
+  const mediaIds = new Set<string>(audioMediaIds);
   if (exam.mediaMap) {
     for (const occId of occIds) {
       const item = exam.mediaMap[occId];
-      // NEVER expose originalMediaId (which may be uncropped source or raw WMF/EMF) to students
+      // NEVER expose originalMediaId or oleMediaId to students
       if (item && item.mediaId) {
         mediaIds.add(item.mediaId);
       }
@@ -658,6 +712,7 @@ export function collectStudentAllowedMediaIds(exam: Exam, allowAnswers: boolean)
 
 /**
  * Validates whether an exam has critical errors that must block publishing/assigning.
+ * Missing solutions alone NEVER block publishing!
  */
 export function validateExamPublishable(exam: Exam): string[] {
   const blocking: string[] = [];
@@ -675,7 +730,7 @@ export function validateExamPublishable(exam: Exam): string[] {
       );
     }
 
-    const usedOccIds = collectStudentVisibleOccurrenceIds(exam, false);
+    const { occIds: usedOccIds } = collectStudentVisibleAssets(exam, false, false);
     for (const occId of usedOccIds) {
       const item = exam.mediaMap?.[occId];
       if (!item || item.status === 'missing' || item.status === 'unrenderable' || !item.mediaId) {
@@ -685,14 +740,25 @@ export function validateExamPublishable(exam: Exam): string[] {
       }
     }
 
+    const seenComposite = new Set<string>();
     for (const q of exam.questions) {
-      const qLabel = `${q.sectionKey ? `Phần ${q.sectionKey} – ` : ''}Câu ${q.originalNumber ?? q.number}`;
+      const qLabel = `${q.sectionKey ? `Phần ${q.sectionKey} – ` : ''}${q.labelPrefix || 'Câu'} ${q.originalNumber ?? q.number}`;
+      const cKey = `${q.sectionKey || 'I'}:${q.originalNumber ?? q.number}`;
+      if (seenComposite.has(cKey)) {
+        blocking.push(`Trùng số câu: ${qLabel} xuất hiện nhiều hơn một lần trong cùng phần.`);
+      }
+      seenComposite.add(cKey);
+
+      if (q.answerConflicts && q.answerConflicts.length > 0) {
+        blocking.push(`${qLabel}: còn xung đột đáp án chưa được giáo viên chọn quyết định.`);
+      }
+
       if (q.type === 'mcq') {
         if (!q.options || q.options.length < 4 || q.options.some((o) => !o.text.trim())) {
           blocking.push(`${qLabel}: chưa đủ 4 phương án A, B, C, D.`);
         }
-        if (!q.correctAnswer || !/^[A-D]$/.test(q.correctAnswer.trim().toUpperCase())) {
-          blocking.push(`${qLabel}: thiếu đáp án đúng (A/B/C/D) để tự chấm.`);
+        if (!q.correctAnswer || !/^[A-Z]$/.test(q.correctAnswer.trim().toUpperCase())) {
+          blocking.push(`${qLabel}: thiếu đáp án đúng để tự chấm.`);
         }
       } else if (q.type === 'true_false') {
         if (!q.subItems || q.subItems.length < 4) {
@@ -704,11 +770,8 @@ export function validateExamPublishable(exam: Exam): string[] {
         if (q.correctAnswer === undefined || q.correctAnswer.trim() === '') {
           blocking.push(`${qLabel}: thiếu đáp án trả lời ngắn.`);
         }
-      } else if (q.type === 'essay') {
-        if (!q.gradingRubric?.trim() && !q.manualGradingConfirmed) {
-          blocking.push(`${qLabel} (Tự luận): chưa có hướng dẫn chấm và chưa xác nhận chấm thủ công.`);
-        }
       }
+      // Note: Essay questions without rubric/solution do NOT block publishing; teacher grades manually.
     }
   }
 
@@ -716,11 +779,19 @@ export function validateExamPublishable(exam: Exam): string[] {
 }
 
 /**
- * Strips answers, solutions, rubrics, and teacher-only media from an Exam before sending to students.
- * Only reveals approved answers/solutions if `allowAnswers` is true.
+ * Strips answers, solutions, rubrics, original Word blocks, and teacher-only media from an Exam before sending to students.
+ * Independently enforces `allowAnswers` and `allowSolutions` on the server!
  */
-export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam {
-  const visibleOccIds = collectStudentVisibleOccurrenceIds(exam, allowAnswers);
+export function sanitizeExamForStudent(
+  exam: Exam,
+  allowAnswers: boolean,
+  allowSolutions: boolean = allowAnswers,
+): Exam {
+  const { occIds: visibleOccIds, tableIds: visibleTableIds } = collectStudentVisibleAssets(
+    exam,
+    allowAnswers,
+    allowSolutions,
+  );
   const sanitizedMediaMap: Exam['mediaMap'] = exam.mediaMap ? {} : undefined;
   if (exam.mediaMap && sanitizedMediaMap) {
     for (const occId of visibleOccIds) {
@@ -731,6 +802,7 @@ export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam 
           mediaId: item.mediaId,
           mimeType: item.mimeType,
           kind: item.kind,
+          positionHint: item.positionHint,
           widthPt: item.widthPt,
           heightPt: item.heightPt,
           displayWidthPx: item.displayWidthPx,
@@ -740,9 +812,16 @@ export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam 
           crop: item.crop,
           rotateDeg: item.rotateDeg,
           status: item.status,
-          // NEVER include originalMediaId, sourceTarget, or internal error paths
+          // NEVER include originalMediaId, oleMediaId, sourceTarget, or internal error paths
         };
       }
+    }
+  }
+
+  const sanitizedTableMap: Exam['tableMap'] = exam.tableMap ? {} : undefined;
+  if (exam.tableMap && sanitizedTableMap) {
+    for (const tid of visibleTableIds) {
+      if (exam.tableMap[tid]) sanitizedTableMap[tid] = exam.tableMap[tid];
     }
   }
 
@@ -758,22 +837,28 @@ export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam 
   }));
 
   const sanitizedQuestions: Question[] = exam.questions.map((q) => {
-    const canReveal = allowAnswers && q.answerApproved;
+    const canRevealAns = allowAnswers && (q.answerApproved || q.type === 'essay');
+    const canRevealSol = allowSolutions && (q.answerApproved || q.type === 'essay');
     return {
       id: q.id,
       number: q.number,
       originalNumber: q.originalNumber,
+      labelPrefix: q.labelPrefix,
+      questionCode: q.questionCode,
       sectionKey: q.sectionKey,
       section: q.section,
       type: q.type,
       prompt: q.prompt,
       imageDataUrl: q.imageDataUrl,
+      rightSideMediaIds: q.rightSideMediaIds,
+      audioMediaId: q.audioMediaId,
+      audioFilename: q.audioFilename,
       options: q.options,
       subItems: q.subItems?.map((sub) => ({
         key: sub.key,
         text: sub.text,
         points: sub.points,
-        ...(canReveal ? { correct: sub.correct } : {}),
+        ...(canRevealAns ? { correct: sub.correct } : {}),
       })),
       essaySubItems: q.essaySubItems?.map((es) => ({
         key: es.key,
@@ -785,12 +870,18 @@ export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam 
       difficulty: q.difficulty,
       topic: q.topic,
       answerApproved: q.answerApproved,
-      ...(canReveal
+      ...(canRevealAns
         ? {
             correctAnswer: q.correctAnswer,
+            referenceAnswer: q.referenceAnswer,
+          }
+        : {}),
+      ...(canRevealSol
+        ? {
             solution: q.solution,
           }
         : {}),
+      // NEVER expose gradingRubric, answerEvidence, answerConflicts, sourceBlockRange, reviewReason
     };
   });
 
@@ -798,6 +889,11 @@ export function sanitizeExamForStudent(exam: Exam, allowAnswers: boolean): Exam 
     ...exam,
     sections: sanitizedSections,
     mediaMap: sanitizedMediaMap,
+    tableMap: sanitizedTableMap && Object.keys(sanitizedTableMap).length > 0 ? sanitizedTableMap : undefined,
+    wordOriginalBlocks: undefined,
+    unmatchedSolutions: undefined,
+    tfUnderlineConventionDetected: undefined,
+    tfUnderlineConventionConfirmed: undefined,
     importIssues: undefined,
     wordStats: undefined,
     pdfOriginalFileId: undefined, // NEVER expose original PDF file ID to students
@@ -932,4 +1028,21 @@ export function canStudentSeeAnswers(assignment: Assignment, submission: Submiss
     return assignment.closedManually || Date.now() >= new Date(assignment.closeAt).getTime();
   }
   return submission.publishedToParent;
+}
+
+export function canStudentSeeSolutions(assignment: Assignment, submission: Submission): boolean {
+  if (submission.status !== 'submitted') return false;
+  const policy = assignment.showSolutionPolicy ?? assignment.showAnswerPolicy;
+  if (policy === 'never') return false;
+  if (policy === 'after_submit') return true;
+  if (policy === 'after_close') {
+    return assignment.closedManually || Date.now() >= new Date(assignment.closeAt).getTime();
+  }
+  return submission.publishedToParent;
+}
+
+export function resolveAssignmentExam(ws: WorkspaceData, assignment: Assignment | undefined): Exam | undefined {
+  if (!assignment) return undefined;
+  if (assignment.examSnapshot) return assignment.examSnapshot;
+  return ws.exams.find((e) => e.id === assignment.examId);
 }

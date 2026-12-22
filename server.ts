@@ -42,6 +42,7 @@ import { parseWordDocxBuffer } from './server/wordParser.ts';
 import {
   canStudentSeeAnswers,
   canStudentSeeScore,
+  canStudentSeeSolutions,
   collectStudentAllowedMediaIds,
   computeDashboardStats,
   enterRealWorkspaceContext,
@@ -57,6 +58,7 @@ import {
   loadRealWorkspaceContext,
   persistIfReal,
   resetDemoWorkspace,
+  resolveAssignmentExam,
   round2,
   sanitizeExamForStudent,
   saveMediaBatch,
@@ -1241,9 +1243,17 @@ export async function createApiApp(): Promise<Express> {
       schoolYearLabel: typeof body.schoolYearLabel === 'string' ? body.schoolYearLabel : undefined,
       sections: Array.isArray(body.sections) ? body.sections : undefined,
       tfScoringMode: body.tfScoringMode === 'bgd_2025' ? 'bgd_2025' : body.tfScoringMode === 'linear' ? 'linear' : undefined,
+      tfScoringTiers: body.tfScoringTiers && typeof body.tfScoringTiers === 'object' ? body.tfScoringTiers : undefined,
       scoringConfirmed: body.scoringConfirmed !== undefined ? Boolean(body.scoringConfirmed) : undefined,
       boundaryConfirmed: body.boundaryConfirmed !== undefined ? Boolean(body.boundaryConfirmed) : undefined,
+      tfUnderlineConventionDetected:
+        body.tfUnderlineConventionDetected !== undefined ? Boolean(body.tfUnderlineConventionDetected) : undefined,
+      tfUnderlineConventionConfirmed:
+        body.tfUnderlineConventionConfirmed !== undefined ? Boolean(body.tfUnderlineConventionConfirmed) : undefined,
       mediaMap: body.mediaMap && typeof body.mediaMap === 'object' ? body.mediaMap : undefined,
+      tableMap: body.tableMap && typeof body.tableMap === 'object' ? body.tableMap : undefined,
+      wordOriginalBlocks: Array.isArray(body.wordOriginalBlocks) ? body.wordOriginalBlocks : undefined,
+      unmatchedSolutions: Array.isArray(body.unmatchedSolutions) ? body.unmatchedSolutions : undefined,
       importIssues: Array.isArray(body.importIssues) ? body.importIssues : undefined,
       wordStats: body.wordStats && typeof body.wordStats === 'object' ? body.wordStats : undefined,
       pdfMode: body.pdfMode,
@@ -1310,11 +1320,30 @@ export async function createApiApp(): Promise<Express> {
         body.tfScoringMode === 'bgd_2025' || body.tfScoringMode === 'linear'
           ? body.tfScoringMode
           : existing.tfScoringMode,
+      tfScoringTiers:
+        body.tfScoringTiers && typeof body.tfScoringTiers === 'object'
+          ? body.tfScoringTiers
+          : existing.tfScoringTiers,
       scoringConfirmed:
         body.scoringConfirmed !== undefined ? Boolean(body.scoringConfirmed) : existing.scoringConfirmed,
       boundaryConfirmed:
         body.boundaryConfirmed !== undefined ? Boolean(body.boundaryConfirmed) : existing.boundaryConfirmed,
+      tfUnderlineConventionDetected:
+        body.tfUnderlineConventionDetected !== undefined
+          ? Boolean(body.tfUnderlineConventionDetected)
+          : existing.tfUnderlineConventionDetected,
+      tfUnderlineConventionConfirmed:
+        body.tfUnderlineConventionConfirmed !== undefined
+          ? Boolean(body.tfUnderlineConventionConfirmed)
+          : existing.tfUnderlineConventionConfirmed,
       mediaMap: body.mediaMap && typeof body.mediaMap === 'object' ? body.mediaMap : existing.mediaMap,
+      tableMap: body.tableMap && typeof body.tableMap === 'object' ? body.tableMap : existing.tableMap,
+      wordOriginalBlocks: Array.isArray(body.wordOriginalBlocks)
+        ? body.wordOriginalBlocks
+        : existing.wordOriginalBlocks,
+      unmatchedSolutions: Array.isArray(body.unmatchedSolutions)
+        ? body.unmatchedSolutions
+        : existing.unmatchedSolutions,
       importIssues: Array.isArray(body.importIssues) ? body.importIssues : existing.importIssues,
       wordStats: body.wordStats && typeof body.wordStats === 'object' ? body.wordStats : existing.wordStats,
       pdfMode: body.pdfMode ?? existing.pdfMode,
@@ -1481,8 +1510,36 @@ export async function createApiApp(): Promise<Express> {
     return null;
   }
 
+  function detectAllowedTeacherMediaMime(
+    buf: Buffer,
+    originalname = '',
+  ): 'image/png' | 'image/jpeg' | 'image/webp' | 'audio/mpeg' | 'audio/wav' | 'audio/ogg' | 'audio/mp4' | 'audio/webm' | null {
+    const img = detectAllowedImageMime(buf);
+    if (img) return img;
+    if (!buf || buf.length < 12) return null;
+    const ext = originalname.toLowerCase().split('.').pop() || '';
+    if (
+      buf.subarray(0, 3).toString('ascii') === 'ID3' ||
+      (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 && ext === 'mp3')
+    ) {
+      return 'audio/mpeg';
+    }
+    if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WAVE') {
+      return 'audio/wav';
+    }
+    if (buf.subarray(0, 4).toString('ascii') === 'OggS') {
+      return 'audio/ogg';
+    }
+    if (buf.subarray(4, 8).toString('ascii') === 'ftyp' && (ext === 'm4a' || ext === 'mp4')) {
+      return 'audio/mp4';
+    }
+    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3 && ext === 'webm') {
+      return 'audio/webm';
+    }
+    return null;
+  }
+
   function isMediaAllowedForStudent(ws: ReturnType<typeof getWorkspace>, studentId: string, mediaId: string): boolean {
-    // Allow student's own essay attachment images
     const ownSubHasMedia = ws.submissions.some(
       (s) =>
         s.studentId === studentId &&
@@ -1493,16 +1550,16 @@ export async function createApiApp(): Promise<Express> {
     if (ownSubHasMedia) return true;
     if (mediaId.startsWith(`stu_${studentId.slice(-8)}_`)) return true;
 
-    // Allow ONLY media referenced in the sanitized version of exams currently assigned to this student
     const myAsgs = ws.assignments.filter((a) => a.recipientIds.includes(studentId));
     for (const asg of myAsgs) {
-      const exam = ws.exams.find((e) => e.id === asg.examId);
+      const exam = resolveAssignmentExam(ws, asg);
       if (!exam) continue;
       const latestSub = ws.submissions
         .filter((s) => s.assignmentId === asg.id && s.studentId === studentId && s.status === 'submitted')
         .sort((a, b) => b.attemptNumber - a.attemptNumber)[0];
       const allowAns = latestSub ? canStudentSeeAnswers(asg, latestSub) : false;
-      const allowed = collectStudentAllowedMediaIds(exam, allowAns);
+      const allowSol = latestSub ? canStudentSeeSolutions(asg, latestSub) : false;
+      const allowed = collectStudentAllowedMediaIds(exam, allowAns, allowSol);
       if (allowed.has(mediaId)) return true;
     }
     return false;
@@ -1551,12 +1608,12 @@ export async function createApiApp(): Promise<Express> {
         res.status(400).json({ error: 'Kích thước ảnh vượt quá giới hạn 4MB. Vui lòng chọn ảnh nhỏ hơn.' });
         return;
       }
-      const mimeType = detectAllowedImageMime(req.file.buffer);
+      const mimeType = detectAllowedTeacherMediaMime(req.file.buffer, req.file.originalname || '');
       if (!mimeType) {
-        res.status(400).json({ error: 'Chỉ hỗ trợ ảnh định dạng PNG, JPG/JPEG hoặc WebP hợp lệ.' });
+        res.status(400).json({ error: 'Chỉ hỗ trợ ảnh (PNG, JPG/JPEG, WebP) hoặc âm thanh (MP3, WAV, OGG, M4A) hợp lệ.' });
         return;
       }
-      const mediaId = generateId('timg');
+      const mediaId = generateId(mimeType.startsWith('audio/') ? 'taud' : 'timg');
       const filename = String(req.file.originalname || `image.${mimeType.split('/')[1]}`).slice(0, 140);
       const saved = await saveMediaBytes(req.session!.mode, mediaId, mimeType, filename, req.file.buffer);
       if (!saved) {
@@ -1747,7 +1804,7 @@ export async function createApiApp(): Promise<Express> {
   app.get('/api/teacher/assignments', requirePerm('assignments'), (req: AuthedRequest, res) => {
     const ws = getWorkspace(req.session!.mode);
     const items = ws.assignments.map((asg) => {
-      const exam = ws.exams.find((e) => e.id === asg.examId);
+      const exam = resolveAssignmentExam(ws, asg);
       const classNames = asg.classIds
         .map((cid) => ws.classrooms.find((c) => c.id === cid)?.name)
         .filter(Boolean) as string[];
@@ -1777,6 +1834,7 @@ export async function createApiApp(): Promise<Express> {
 
       return {
         ...asg,
+        examSnapshot: undefined,
         examTitle: exam?.title || 'Đề đã xóa',
         examGrade: exam?.grade || 12,
         examDifficulty: exam?.difficulty || 'Thông hiểu',
@@ -1837,6 +1895,13 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
 
+    const snapshotExam: Exam = JSON.parse(
+      JSON.stringify({
+        ...exam,
+        wordOriginalBlocks: undefined,
+      }),
+    );
+
     const assignment: Assignment = {
       id: generateId('asg'),
       title: String(body.title || exam.title).trim(),
@@ -1850,6 +1915,8 @@ export async function createApiApp(): Promise<Express> {
       maxAttempts: Math.max(1, Number(body.maxAttempts) || exam.maxAttempts || 1),
       showScorePolicy: body.showScorePolicy || 'after_submit',
       showAnswerPolicy: body.showAnswerPolicy || 'after_close',
+      showSolutionPolicy: body.showSolutionPolicy || body.showAnswerPolicy || 'after_close',
+      examSnapshot: snapshotExam,
       closedManually: false,
       createdAt: new Date().toISOString(),
     };
@@ -1866,7 +1933,7 @@ export async function createApiApp(): Promise<Express> {
       res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
       return;
     }
-    const exam = ws.exams.find((e) => e.id === asg.examId);
+    const exam = resolveAssignmentExam(ws, asg);
     const rows = asg.recipientIds.map((sid) => {
       const stu = ws.students.find((s) => s.id === sid);
       const cls = ws.classrooms.find((c) => c.id === stu?.classId);
@@ -1897,7 +1964,7 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
     asg.closedManually = true;
-    const exam = ws.exams.find((e) => e.id === asg.examId);
+    const exam = resolveAssignmentExam(ws, asg);
     const now = new Date().toISOString();
 
     // Auto-submit any currently in-progress attempts
@@ -1927,7 +1994,8 @@ export async function createApiApp(): Promise<Express> {
       res.status(404).json({ error: 'Không tìm thấy bài nộp.' });
       return;
     }
-    const exam = ws.exams.find((e) => e.id === sub.examId);
+    const asgForGrade = ws.assignments.find((a) => a.id === sub.assignmentId);
+    const exam = resolveAssignmentExam(ws, asgForGrade) || ws.exams.find((e) => e.id === sub.examId);
     const qScoresRaw = req.body?.essayQuestionScores;
     if (qScoresRaw && typeof qScoresRaw === 'object' && !Array.isArray(qScoresRaw)) {
       const cleaned: Record<string, number> = {};
@@ -2371,7 +2439,7 @@ export async function createApiApp(): Promise<Express> {
     const myAssignments = ws.assignments
       .filter((a) => a.recipientIds.includes(sid))
       .map((asg) => {
-        const exam = ws.exams.find((e) => e.id === asg.examId);
+        const exam = resolveAssignmentExam(ws, asg);
         const mySubs = ws.submissions
           .filter((s) => s.assignmentId === asg.id && s.studentId === sid)
           .sort((a, b) => b.attemptNumber - a.attemptNumber);
@@ -2427,6 +2495,7 @@ export async function createApiApp(): Promise<Express> {
                 submitReason: latestSubmitted.submitReason,
                 canSeeScore: canStudentSeeScore(asg, latestSubmitted),
                 canSeeAnswers: canStudentSeeAnswers(asg, latestSubmitted),
+                canSeeSolutions: canStudentSeeSolutions(asg, latestSubmitted),
                 score: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.totalScore : null,
                 autoScore: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.autoScore : null,
                 pendingEssayGrading: Boolean(latestSubmitted.pendingEssayGrading),
@@ -2447,7 +2516,7 @@ export async function createApiApp(): Promise<Express> {
       res.status(403).json({ error: 'Bạn không được giao bài tập này.' });
       return;
     }
-    const exam = ws.exams.find((e) => e.id === asg.examId);
+    const exam = resolveAssignmentExam(ws, asg);
     if (!exam) {
       res.status(404).json({ error: 'Đề bài không còn tồn tại.' });
       return;
@@ -2474,8 +2543,8 @@ export async function createApiApp(): Promise<Express> {
       }
       res.json({
         submission: existingActive,
-        exam: sanitizeExamForStudent(exam, false),
-        assignment: asg,
+        exam: sanitizeExamForStudent(exam, false, false),
+        assignment: { ...asg, examSnapshot: undefined },
         serverTime: new Date().toISOString(),
       });
       return;
@@ -2523,8 +2592,8 @@ export async function createApiApp(): Promise<Express> {
 
     res.status(201).json({
       submission: sub,
-      exam: sanitizeExamForStudent(exam, false),
-      assignment: asg,
+      exam: sanitizeExamForStudent(exam, false, false),
+      assignment: { ...asg, examSnapshot: undefined },
       serverTime: new Date().toISOString(),
     });
   });
@@ -2542,7 +2611,7 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
     const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
-    const exam = ws.exams.find((e) => e.id === sub.examId);
+    const exam = resolveAssignmentExam(ws, asg) || ws.exams.find((e) => e.id === sub.examId);
     const nowMs = Date.now();
 
     if (nowMs > new Date(sub.deadlineAt).getTime() + 3000 || asg?.closedManually) {
@@ -2581,19 +2650,24 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
     const asg = ws.assignments.find((a) => a.id === sub.assignmentId)!;
-    const exam = ws.exams.find((e) => e.id === sub.examId)!;
+    const exam = resolveAssignmentExam(ws, asg)!;
 
     // Idempotent: never create duplicate submission for same attempt
     if (sub.status === 'submitted') {
+      const showScore = canStudentSeeScore(asg, sub);
+      const showAns = canStudentSeeAnswers(asg, sub);
+      const showSol = canStudentSeeSolutions(asg, sub);
       res.json({
         alreadySubmitted: true,
         submission: {
           ...sub,
-          totalScore: canStudentSeeScore(asg, sub) ? sub.totalScore : null,
-          autoScore: canStudentSeeScore(asg, sub) ? sub.autoScore : null,
+          totalScore: showScore ? sub.totalScore : null,
+          autoScore: showScore ? sub.autoScore : null,
         },
-        canSeeScore: canStudentSeeScore(asg, sub),
-        canSeeAnswers: canStudentSeeAnswers(asg, sub),
+        canSeeScore: showScore,
+        canSeeAnswers: showAns,
+        canSeeSolutions: showSol,
+        exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
       });
       return;
     }
@@ -2620,6 +2694,7 @@ export async function createApiApp(): Promise<Express> {
 
     const showScore = canStudentSeeScore(asg, sub);
     const showAns = canStudentSeeAnswers(asg, sub);
+    const showSol = canStudentSeeSolutions(asg, sub);
     res.json({
       ok: true,
       submission: {
@@ -2629,7 +2704,8 @@ export async function createApiApp(): Promise<Express> {
       },
       canSeeScore: showScore,
       canSeeAnswers: showAns,
-      exam: showAns ? sanitizeExamForStudent(exam, true) : undefined,
+      canSeeSolutions: showSol,
+      exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
     });
   });
 
@@ -2642,13 +2718,14 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
     const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
-    const exam = ws.exams.find((e) => e.id === sub.examId);
+    const exam = resolveAssignmentExam(ws, asg);
     if (!asg || !exam) {
       res.status(404).json({ error: 'Không tìm thấy thông tin bài kiểm tra.' });
       return;
     }
     const showScore = canStudentSeeScore(asg, sub);
     const showAns = canStudentSeeAnswers(asg, sub);
+    const showSol = canStudentSeeSolutions(asg, sub);
     res.json({
       submission: {
         ...sub,
@@ -2657,7 +2734,8 @@ export async function createApiApp(): Promise<Express> {
       },
       canSeeScore: showScore,
       canSeeAnswers: showAns,
-      exam: sanitizeExamForStudent(exam, showAns),
+      canSeeSolutions: showSol,
+      exam: sanitizeExamForStudent(exam, showAns, showSol),
       assignmentTitle: asg.title,
     });
   });

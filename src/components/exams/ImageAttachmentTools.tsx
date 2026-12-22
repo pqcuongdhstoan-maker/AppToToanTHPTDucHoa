@@ -60,6 +60,14 @@ export function collectQuestionImageSlots(
   };
 
   scan(q.prompt, 'prompt', 'Phần dẫn câu hỏi');
+  for (const rId of q.rightSideMediaIds || []) {
+    if (!slots.some((s) => s.occId === rId)) {
+      const item = mediaMap[rId];
+      if (!item || item.kind === 'image' || item.status === 'missing' || item.status === 'unrenderable') {
+        slots.push({ occId: rId, fieldKind: 'prompt', fieldLabel: 'Hình vẽ bên phải' });
+      }
+    }
+  }
   for (const opt of q.options || []) {
     scan(opt.text, 'option', `Phương án ${opt.key}`, opt.key);
   }

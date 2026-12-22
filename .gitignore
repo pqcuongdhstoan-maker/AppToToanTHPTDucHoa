@@ -8,3 +8,7 @@ coverage/
 *.log
 .env*
 !.env.example
+Bo-kiem-thu-Word/
+**/Bo-kiem-thu-Word/
+*.docx
+!README.md

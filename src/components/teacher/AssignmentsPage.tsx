@@ -77,6 +77,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const [formMaxAttempts, setFormMaxAttempts] = useState(1);
   const [formScorePolicy, setFormScorePolicy] = useState<ScoreVisibilityPolicy>('after_submit');
   const [formAnswerPolicy, setFormAnswerPolicy] = useState<AnswerVisibilityPolicy>('after_close');
+  const [formSolutionPolicy, setFormSolutionPolicy] = useState<AnswerVisibilityPolicy>('after_close');
 
   // Progress Modal
   const [progressData, setProgressData] = useState<{
@@ -164,6 +165,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     setFormCloseAt(toLocalDateTimeInputValue(nextWeek));
     setFormScorePolicy('after_submit');
     setFormAnswerPolicy('after_close');
+    setFormSolutionPolicy('after_close');
     setShowCreate(true);
     setError('');
   };
@@ -204,6 +206,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           maxAttempts: formMaxAttempts,
           showScorePolicy: formScorePolicy,
           showAnswerPolicy: formAnswerPolicy,
+          showSolutionPolicy: formSolutionPolicy,
         }),
       });
       setShowCreate(false);
@@ -686,7 +689,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
               </div>
 
               {/* Visibility policies */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Thời điểm xem điểm</label>
                   <select
@@ -700,7 +703,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Thời điểm xem đáp án &amp; lời giải</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Thời điểm xem đáp án</label>
                   <select
                     value={formAnswerPolicy}
                     onChange={(e) => setFormAnswerPolicy(e.target.value as AnswerVisibilityPolicy)}
@@ -710,6 +713,19 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                     <option value="after_close">Sau khi hết hạn đóng bài</option>
                     <option value="teacher_publish">Khi giáo viên công bố</option>
                     <option value="never">Không hiển thị đáp án</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Thời điểm xem lời giải</label>
+                  <select
+                    value={formSolutionPolicy}
+                    onChange={(e) => setFormSolutionPolicy(e.target.value as AnswerVisibilityPolicy)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                  >
+                    <option value="after_submit">Ngay sau khi nộp bài</option>
+                    <option value="after_close">Sau khi hết hạn đóng bài</option>
+                    <option value="teacher_publish">Khi giáo viên công bố</option>
+                    <option value="never">Không hiển thị lời giải</option>
                   </select>
                 </div>
               </div>

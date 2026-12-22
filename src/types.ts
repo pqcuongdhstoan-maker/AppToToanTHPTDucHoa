@@ -98,9 +98,11 @@ export interface ExamMediaItem {
   id: string;                 // unique occurrence id used in [[media:<id>]]
   mediaId: string;            // display binary/SVG id in app_media
   originalMediaId?: string;   // untouched original binary id (teacher-only when converted/cropped)
+  oleMediaId?: string;        // untouched MathType/OLE .bin id (teacher-only, never executed)
   mimeType: string;
   filename?: string;
   kind: 'image' | 'formula';
+  positionHint?: 'inline' | 'block' | 'right';
   widthPt?: number;
   heightPt?: number;
   displayWidthPx?: number;    // locked-aspect display width chosen by teacher
@@ -112,6 +114,62 @@ export interface ExamMediaItem {
   status?: 'ok' | 'missing' | 'unrenderable';
   errorMessage?: string;
   sourceTarget?: string;      // teacher-only OOXML target hint
+}
+
+export interface ExamTableCell {
+  text: string;               // rich text supporting [[media:...]] and $...$
+  colSpan?: number;
+  rowSpan?: number;
+  align?: 'left' | 'center' | 'right';
+  bgFill?: string;            // hex without #
+  isHeader?: boolean;
+}
+
+export interface ExamTableData {
+  id: string;                 // referenced via [[table:<id>]]
+  rows: ExamTableCell[][];
+  hasBorders?: boolean;
+}
+
+export interface WordOriginalBlock {
+  index: number;
+  kind: 'p' | 'tbl' | 'page_break';
+  text?: string;
+  tableId?: string;
+  align?: 'left' | 'center' | 'right';
+  isHeading?: boolean;
+  isAnswerRegion?: boolean;
+  questionId?: string;
+}
+
+export interface AnswerEvidence {
+  source: 'underline' | 'tf_table_mark' | 'answer_table' | 'solution_key' | 'inline_label' | 'manual';
+  value: string;
+  subItemKey?: string;
+  detail: string;
+}
+
+export interface AnswerConflict {
+  id: string;
+  subItemKey?: string;
+  evidences: AnswerEvidence[];
+  message: string;
+}
+
+export interface UnmatchedSolutionItem {
+  id: string;
+  label: string;
+  sectionKey?: SectionKey;
+  questionNumber?: number;
+  questionCode?: string;
+  content: string;
+}
+
+export interface TfScoringTiers {
+  one: number;
+  two: number;
+  three: number;
+  four: number;
 }
 
 export interface ExamSection {
@@ -148,7 +206,7 @@ export interface WordImportStats {
 }
 
 export interface McqOption {
-  key: 'A' | 'B' | 'C' | 'D';
+  key: string; // 'A' | 'B' | 'C' | 'D' | ...
   text: string;
 }
 
@@ -170,18 +228,28 @@ export interface Question {
   id: string;
   number: number;
   originalNumber?: number;
+  labelPrefix?: 'Câu' | 'Bài';
+  questionCode?: string;      // e.g. 2D1N1-1 from file (never auto-invented)
   sectionKey?: SectionKey;
   section?: string;
   type: QuestionType;
   prompt: string;
   imageDataUrl?: string;
+  rightSideMediaIds?: string[]; // occurrence IDs rendered on right side of MCQ/question (Image 02)
   options?: McqOption[];
   subItems?: TrueFalseSubItem[];
   essaySubItems?: EssaySubItem[];
   correctAnswer?: string;
+  referenceAnswer?: string;   // e.g. "5" from "ĐS: 5" on essay questions (hidden while taking exam)
   solution?: string;
-  gradingRubric?: string; // teacher-only essay scoring guide
+  gradingRubric?: string;     // teacher-only essay scoring guide
   manualGradingConfirmed?: boolean;
+  answerEvidence?: AnswerEvidence[]; // teacher-only
+  answerConflicts?: AnswerConflict[]; // teacher-only
+  sourceBlockRange?: [number, number]; // teacher-only anchor for "Đối chiếu Word gốc"
+  tags?: string[];
+  audioMediaId?: string;
+  audioFilename?: string;
   points: number;
   difficulty?: DifficultyLevel;
   topic?: string;
@@ -218,9 +286,15 @@ export interface Exam {
   schoolYearLabel?: string;
   sections?: ExamSection[];
   tfScoringMode?: TfScoringMode;
+  tfScoringTiers?: TfScoringTiers;
   scoringConfirmed?: boolean;
   boundaryConfirmed?: boolean;
+  tfUnderlineConventionDetected?: boolean;
+  tfUnderlineConventionConfirmed?: boolean;
   mediaMap?: Record<string, ExamMediaItem>;
+  tableMap?: Record<string, ExamTableData>;
+  wordOriginalBlocks?: WordOriginalBlock[]; // teacher-only
+  unmatchedSolutions?: UnmatchedSolutionItem[]; // teacher-only
   importIssues?: WordImportIssue[];
   wordStats?: WordImportStats;
   pdfMode?: 'general_essay' | 'answer_sheet';
@@ -279,6 +353,8 @@ export interface Assignment {
   maxAttempts: number;
   showScorePolicy: ScoreVisibilityPolicy;
   showAnswerPolicy: AnswerVisibilityPolicy;
+  showSolutionPolicy?: AnswerVisibilityPolicy;
+  examSnapshot?: Exam;
   closedManually: boolean;
   createdAt: string;
 }
