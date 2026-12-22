@@ -117,13 +117,16 @@ export const RichMathContent: React.FC<RichMathContentProps> = ({
                 strict: false,
                 trust: false,
               });
+              const isLongInline = tok.type === 'inline_math' && tok.content.length > 75;
               return (
                 <span
                   key={idx}
                   className={
                     tok.type === 'display_math'
                       ? 'block my-2 overflow-x-auto overflow-y-hidden max-w-full py-0.5'
-                      : 'inline-block align-baseline mx-0.5 max-w-full overflow-x-auto overflow-y-hidden py-[2px]'
+                      : isLongInline
+                        ? 'inline-block align-middle mx-0.5 max-w-full overflow-x-auto overflow-y-hidden py-[2px]'
+                        : 'inline align-baseline mx-0.5'
                   }
                   dangerouslySetInnerHTML={{ __html: html }}
                 />
@@ -222,32 +225,65 @@ export const RichMathContent: React.FC<RichMathContentProps> = ({
           const url = getCachedMediaUrl(item.mediaId);
 
           if (item.kind === 'formula') {
-            const heightPx = item.heightPt ? Math.max(14, Math.round(item.heightPt * 1.45)) : 22;
-            const vAlignPx =
+            // Word body font is typically 12pt; MathType WMF Times New Roman (cap-height ~0.66em)
+            // aligns visually with modern sans-serif UI text (cap-height ~0.71em) at ~11.5pt per 1em.
+            // Scaling BOTH height and Word's <w:position> verticalOffsetPt by the exact same em ratio
+            // preserves exact baseline alignment across desktop, tablet, mobile, and option/table sizes.
+            const PT_PER_EM = 11.5;
+            const heightEm = item.heightPt
+              ? Math.max(0.75, Math.round((item.heightPt / PT_PER_EM) * 1000) / 1000)
+              : 1.25;
+            const vAlignEm =
               typeof item.verticalOffsetPt === 'number'
-                ? Math.round(item.verticalOffsetPt * 1.35)
-                : -3;
-            return (
-              <span
-                key={idx}
-                className="inline-block max-w-full overflow-x-auto overflow-y-hidden align-baseline mx-0.5"
-                style={{ verticalAlign: `${vAlignPx}px` }}
-              >
-                {url ? (
+                ? Math.round((item.verticalOffsetPt / PT_PER_EM) * 1000) / 1000
+                : -0.24;
+            const isWideFormula = typeof item.widthPt === 'number' && item.widthPt > 200;
+
+            if (!url) {
+              const widthEm = item.widthPt
+                ? Math.max(1.2, Math.round((item.widthPt / PT_PER_EM) * 1000) / 1000)
+                : 2;
+              return (
+                <span
+                  key={idx}
+                  className="inline-block bg-slate-100 animate-pulse rounded mx-[1px]"
+                  style={{ width: `${widthEm}em`, height: `${heightEm}em`, verticalAlign: `${vAlignEm}em` }}
+                />
+              );
+            }
+
+            if (isWideFormula) {
+              return (
+                <span
+                  key={idx}
+                  className="inline-block max-w-full overflow-x-auto overflow-y-hidden mx-[1px]"
+                  style={{ verticalAlign: `${vAlignEm}em`, lineHeight: 0 }}
+                >
                   <img
                     src={url}
                     alt={item.alt || 'Công thức Toán'}
                     draggable={false}
-                    style={{ height: `${heightPx}px`, width: 'auto', maxWidth: 'none' }}
-                    className="inline-block select-none"
+                    style={{ height: `${heightEm}em`, width: 'auto', maxWidth: 'none' }}
+                    className="block select-none"
                   />
-                ) : (
-                  <span
-                    className="inline-block bg-slate-100 animate-pulse rounded"
-                    style={{ width: `${Math.max(24, (item.widthPt || 24) * 1.45)}px`, height: `${heightPx}px` }}
-                  />
-                )}
-              </span>
+                </span>
+              );
+            }
+
+            return (
+              <img
+                key={idx}
+                src={url}
+                alt={item.alt || 'Công thức Toán'}
+                draggable={false}
+                style={{
+                  height: `${heightEm}em`,
+                  width: 'auto',
+                  maxWidth: '100%',
+                  verticalAlign: `${vAlignEm}em`,
+                }}
+                className="inline select-none mx-[1px]"
+              />
             );
           }
 
