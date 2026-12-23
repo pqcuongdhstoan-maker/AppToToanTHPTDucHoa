@@ -30,7 +30,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Tổng quan', emoji: '📊', permission: 'overview' },
   { id: 'years_classes', label: 'Năm học & Lớp', emoji: '🏫', permission: 'years_classes' },
   { id: 'students', label: 'Học sinh', emoji: '👨‍🎓', permission: 'students' },
-  { id: 'exams', label: 'Đề bài', emoji: '📝', permission: 'exams' },
+  { id: 'exams', label: 'Tạo đề kiểm tra', emoji: '📝', permission: 'exams' },
   { id: 've_hinh', label: 'Vẽ hình', emoji: '', permission: 'exams' },
   { id: 'assignments', label: 'Giao bài', emoji: '📤', permission: 'assignments' },
   { id: 'reports', label: 'Báo cáo phụ huynh', emoji: '📧', permission: 'reports' },

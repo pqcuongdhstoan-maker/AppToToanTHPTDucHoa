@@ -114,7 +114,7 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
       {/* Header Row with EXACT 3 buttons in order: AI (cyan), Manual (indigo-blue), PDF (coral red) */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl sm:text-[32px] font-extrabold text-[#111827] tracking-tight">Đề bài</h1>
+          <h1 className="text-2xl sm:text-[32px] font-extrabold text-[#111827] tracking-tight">Tạo đề kiểm tra</h1>
           <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4]" />
         </div>
 
