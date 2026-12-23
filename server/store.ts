@@ -59,6 +59,7 @@ const KV_KEYS = [
   'exams',
   'assignments',
   'parentReports',
+  'drawings',
   'staffTeachers',
   'staffCredentials',
 ] as const;
@@ -174,6 +175,8 @@ export async function loadRealWorkspaceContext(): Promise<RealWorkspaceContext> 
       ws.assignments = val;
     } else if (key === 'parentReports' && Array.isArray(val)) {
       ws.parentReports = val;
+    } else if (key === 'drawings' && Array.isArray(val)) {
+      ws.drawings = val;
     } else if (key === 'staffTeachers' && Array.isArray(val)) {
       ws.staffTeachers = val;
     } else if (key === 'staffCredentials' && val && typeof val === 'object') {

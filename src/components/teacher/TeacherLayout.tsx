@@ -4,12 +4,15 @@ import { hasTeacherPermission, type AuthSession, type TeacherPermission } from '
 import { apiFetch } from '../../lib/api';
 import { ApiKeyHeaderButton, ApiKeyModal, OPEN_GEMINI_SETTINGS_EVENT } from '../ApiKeySettings';
 import { getGeminiApiKey } from '../../lib/geminiSettings';
+import { isVeHinhEnabled } from '../../features/ve-hinh/featureFlag';
+import { VeHinhNavIcon } from '../../features/ve-hinh/icons/ToolIcons';
 
 export type TeacherTab =
   | 'overview'
   | 'years_classes'
   | 'students'
   | 'exams'
+  | 've_hinh'
   | 'assignments'
   | 'reports'
   | 'teachers'
@@ -28,6 +31,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'years_classes', label: 'Năm học & Lớp', emoji: '🏫', permission: 'years_classes' },
   { id: 'students', label: 'Học sinh', emoji: '👨‍🎓', permission: 'students' },
   { id: 'exams', label: 'Đề bài', emoji: '📝', permission: 'exams' },
+  { id: 've_hinh', label: 'Vẽ hình', emoji: '', permission: 'exams' },
   { id: 'assignments', label: 'Giao bài', emoji: '📤', permission: 'assignments' },
   { id: 'reports', label: 'Báo cáo phụ huynh', emoji: '📧', permission: 'reports' },
   { id: 'teachers', label: 'Quản lý giáo viên', emoji: '👩‍🏫', adminOnly: true },
@@ -56,7 +60,10 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
 
   const isAdmin = session.isAdmin !== false;
   const canUseAi = hasTeacherPermission(session, 'ai_tool');
+  const veHinhEnabled = isVeHinhEnabled();
+  const canUseVeHinh = veHinhEnabled && hasTeacherPermission(session, 'exams');
   const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.id === 've_hinh') return canUseVeHinh;
     if (item.adminOnly) return isAdmin;
     if (item.permission) return hasTeacherPermission(session, item.permission);
     return true;
@@ -148,8 +155,8 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
                   : 'text-slate-200 hover:bg-white/[0.07] hover:text-white border-l-4 border-transparent'
               }`}
             >
-              <span className="text-xl leading-none shrink-0" aria-hidden="true">
-                {item.emoji}
+              <span className="text-xl leading-none shrink-0 flex items-center justify-center w-6 h-6" aria-hidden="true">
+                {item.id === 've_hinh' ? <VeHinhNavIcon className="w-5 h-5 text-[#22d3ee]" /> : item.emoji}
               </span>
               <span className="truncate">{item.label}</span>
             </button>
@@ -222,6 +229,24 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
             </button>
           </div>
         </header>
+
+        {/* Mobile always-visible quick bar for standalone Vẽ hình (never hidden in drawer, never crowds header) */}
+        {canUseVeHinh && (
+          <div className="lg:hidden bg-[#f8faff] border-b border-indigo-100 px-4 py-2 flex items-center justify-between gap-3 no-print">
+            <span className="text-xs font-semibold text-slate-500 truncate">
+              Công cụ trực quan độc lập
+            </span>
+            <button
+              type="button"
+              onClick={() => onSelectTab('ve_hinh')}
+              data-nav-ve-hinh-mobile="true"
+              className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#4f46e5] to-[#2563eb] hover:from-[#4338ca] hover:to-[#1d4ed8] px-3.5 py-2 text-xs font-extrabold text-white shadow-sm transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <VeHinhNavIcon className="w-4 h-4 text-[#22d3ee] shrink-0" />
+              <span>Vẽ hình</span>
+            </button>
+          </div>
+        )}
 
         {/* Main Content Viewport */}
         <main className="flex-1 p-4 sm:p-6 lg:p-9 max-w-[1540px] w-full mx-auto">

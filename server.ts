@@ -1380,6 +1380,118 @@ export async function createApiApp(): Promise<Express> {
     res.json({ ok: true });
   });
 
+  // =========================================================================
+  // STANDALONE GEOMETRY DRAWING LIBRARY (Teacher-only, owner-isolated, never exposed to students)
+  // =========================================================================
+  const validateDrawingScenePayload = (rawScene: unknown): { ok: true; scene: any } | { ok: false; error: string } => {
+    if (!rawScene || typeof rawScene !== 'object') {
+      return { ok: false, error: 'Dữ liệu bản vẽ không hợp lệ.' };
+    }
+    const serialized = JSON.stringify(rawScene);
+    if (serialized.length > 3 * 1024 * 1024) {
+      return { ok: false, error: 'Bản vẽ vượt quá giới hạn dung lượng 3MB.' };
+    }
+    if (/<script|javascript:|onerror=|onload=/i.test(serialized)) {
+      return { ok: false, error: 'Dữ liệu bản vẽ chứa nội dung không an toàn.' };
+    }
+    const sc = rawScene as any;
+    if (sc.schemaVersion !== 1 || !Array.isArray(sc.objects) || !sc.viewport) {
+      return { ok: false, error: 'Cấu trúc bản vẽ không đúng phiên bản (schemaVersion: 1).' };
+    }
+    return { ok: true, scene: sc };
+  };
+
+  const getDrawingOwnerKey = (session: TokenPayload): string =>
+    session.teacherId ? `staff_${session.teacherId}` : 'owner_admin';
+
+  app.get('/api/teacher/drawings', requirePerm('exams'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const ownerKey = getDrawingOwnerKey(req.session!);
+    const list = Array.isArray(ws.drawings) ? ws.drawings : [];
+    res.json({ drawings: list.filter((d: any) => d?.ownerKey === ownerKey) });
+  });
+
+  app.post('/api/teacher/drawings', requirePerm('exams'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const title = String(req.body?.title || '').trim().slice(0, 120);
+    if (!title) {
+      res.status(400).json({ error: 'Vui lòng nhập tên bản vẽ.' });
+      return;
+    }
+    const checked = validateDrawingScenePayload(req.body?.scene);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
+    const now = new Date().toISOString();
+    const ownerName = req.session!.teacherId
+      ? ws.staffTeachers?.find((t) => t.id === req.session!.teacherId)?.displayName || req.session!.username
+      : ws.teacher?.displayName || req.session!.username;
+    const record = {
+      id: generateId('drw'),
+      title,
+      version: 1,
+      ownerKey: getDrawingOwnerKey(req.session!),
+      ownerName,
+      createdAt: now,
+      updatedAt: now,
+      scene: checked.scene,
+    };
+    if (!Array.isArray(ws.drawings)) ws.drawings = [];
+    ws.drawings.unshift(record);
+    persistIfReal(req.session!.mode);
+    res.status(201).json(record);
+  });
+
+  app.put('/api/teacher/drawings/:id', requirePerm('exams'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const list = Array.isArray(ws.drawings) ? ws.drawings : [];
+    const idx = list.findIndex((d: any) => d?.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Không tìm thấy bản vẽ.' });
+      return;
+    }
+    const existing = list[idx];
+    if (existing.ownerKey !== getDrawingOwnerKey(req.session!)) {
+      res.status(403).json({ error: 'Bạn không có quyền ghi đè bản vẽ của giáo viên khác.' });
+      return;
+    }
+    const title = String(req.body?.title || existing.title).trim().slice(0, 120);
+    const checked = validateDrawingScenePayload(req.body?.scene);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
+    const updated = {
+      ...existing,
+      title: title || existing.title,
+      version: (Number(existing.version) || 1) + 1,
+      updatedAt: new Date().toISOString(),
+      scene: checked.scene,
+    };
+    list[idx] = updated;
+    ws.drawings = list;
+    persistIfReal(req.session!.mode);
+    res.json(updated);
+  });
+
+  app.delete('/api/teacher/drawings/:id', requirePerm('exams'), (req: AuthedRequest, res) => {
+    const ws = getWorkspace(req.session!.mode);
+    const list = Array.isArray(ws.drawings) ? ws.drawings : [];
+    const existing = list.find((d: any) => d?.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Không tìm thấy bản vẽ.' });
+      return;
+    }
+    if (existing.ownerKey !== getDrawingOwnerKey(req.session!)) {
+      res.status(403).json({ error: 'Bạn không có quyền xóa bản vẽ của giáo viên khác.' });
+      return;
+    }
+    ws.drawings = list.filter((d: any) => d?.id !== req.params.id);
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true });
+  });
+
   // Upload Original PDF (Private storage, teacher-only)
   app.post('/api/teacher/pdfs/upload', requirePerm('exams'), upload.single('file'), async (req: AuthedRequest, res) => {
     try {

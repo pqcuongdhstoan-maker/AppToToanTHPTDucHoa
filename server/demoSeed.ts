@@ -37,6 +37,7 @@ export interface WorkspaceData {
   assignments: Assignment[];
   submissions: Submission[];
   parentReports: ParentReport[];
+  drawings?: any[];
   staffTeachers?: StaffTeacherAccount[];
   staffCredentials?: Record<string, PasswordHash>; // keyed by staffTeacher.id
   sheetConfig?: {

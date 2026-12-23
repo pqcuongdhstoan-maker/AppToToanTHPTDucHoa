@@ -1,5 +1,6 @@
-import React, { Component, useCallback, useEffect, useState } from 'react';
+import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { hasTeacherPermission, type AuthSession, type DashboardStats, type Exam, type TeacherPermission } from './types';
+import { isVeHinhEnabled } from './features/ve-hinh/featureFlag';
 import { apiFetch, clearAuthToken } from './lib/api';
 import { clearMediaCache } from './lib/mediaCache';
 import { testFirestoreConnection } from './lib/firebase';
@@ -19,6 +20,13 @@ import { WordExamImporter } from './components/exams/WordExamImporter';
 import { AiExamToolModal } from './components/exams/AiExamToolModal';
 import { StudentPortal } from './components/student/StudentPortal';
 import { ParentPortal } from './components/parent/ParentPortal';
+
+const LazyVeHinhPage = lazy(() => import('./features/ve-hinh/VeHinhPage'));
+
+function isVeHinhPathname(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.pathname.replace(/\/+$/, '') === '/ve-hinh';
+}
 
 class AppErrorBoundary extends Component<
   { children: React.ReactNode },
@@ -60,6 +68,7 @@ const ORDERED_TEACHER_TABS: TeacherTab[] = [
   'years_classes',
   'students',
   'exams',
+  've_hinh',
   'assignments',
   'reports',
   'teachers',
@@ -68,13 +77,14 @@ const ORDERED_TEACHER_TABS: TeacherTab[] = [
 
 function isTeacherTabAllowed(session: AuthSession | null, tab: TeacherTab): boolean {
   if (!session || session.role !== 'teacher') return false;
+  if (tab === 've_hinh') return isVeHinhEnabled() && hasTeacherPermission(session, 'exams');
   if (tab === 'account') return true;
   if (tab === 'teachers') return session.isAdmin !== false;
   return hasTeacherPermission(session, tab);
 }
 
 function getDefaultTeacherTab(session: AuthSession | null): TeacherTab {
-  return ORDERED_TEACHER_TABS.find((t) => isTeacherTabAllowed(session, t)) || 'account';
+  return ORDERED_TEACHER_TABS.find((t) => t !== 've_hinh' && isTeacherTabAllowed(session, t)) || 'account';
 }
 
 export default function App() {
@@ -82,6 +92,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TeacherTab>('overview');
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [preselectedExamId, setPreselectedExamId] = useState<string | null>(null);
+  const [pendingVeHinhRoute, setPendingVeHinhRoute] = useState<boolean>(() => isVeHinhPathname());
+  const previousTabRef = useRef<TeacherTab>('overview');
 
   // Active exam editor view inside Teacher shell
   const [editorState, setEditorState] = useState<{
@@ -106,13 +118,42 @@ export default function App() {
   }, [session]);
 
   useEffect(() => {
+    // Sync browser back/forward button for /ve-hinh route
+    const onPopState = () => {
+      if (!session || session.role !== 'teacher') return;
+      if (isVeHinhPathname()) {
+        if (isTeacherTabAllowed(session, 've_hinh')) {
+          setActiveTab('ve_hinh');
+        } else {
+          window.history.replaceState({}, '', '/');
+        }
+      } else if (activeTab === 've_hinh') {
+        const backTab = isTeacherTabAllowed(session, previousTabRef.current)
+          ? previousTabRef.current
+          : getDefaultTeacherTab(session);
+        setActiveTab(backTab);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [session, activeTab]);
+
+  useEffect(() => {
     if (session?.role === 'teacher') {
       if (!isTeacherTabAllowed(session, activeTab)) {
+        if (activeTab === 've_hinh' && isVeHinhPathname()) {
+          window.history.replaceState({}, '', '/');
+        }
         setEditorState(null);
         setActiveTab(getDefaultTeacherTab(session));
         return;
       }
-      refreshDashboard();
+      if (activeTab !== 've_hinh') {
+        refreshDashboard();
+      }
+    } else if (session && isVeHinhPathname()) {
+      // Non-teacher accounts must never remain on /ve-hinh
+      window.history.replaceState({}, '', '/');
     }
   }, [session, activeTab, refreshDashboard]);
 
@@ -124,6 +165,10 @@ export default function App() {
     }
     clearAuthToken();
     clearMediaCache();
+    if (isVeHinhPathname()) {
+      window.history.replaceState({}, '', '/');
+    }
+    setPendingVeHinhRoute(false);
     setSession(null);
     setStats(null);
     setEditorState(null);
@@ -145,7 +190,20 @@ export default function App() {
         <LoginPage
           onLoginSuccess={(newSession) => {
             setSession(newSession);
-            setActiveTab(newSession.role === 'teacher' ? getDefaultTeacherTab(newSession) : 'overview');
+            const wantsVeHinh = pendingVeHinhRoute || isVeHinhPathname();
+            setPendingVeHinhRoute(false);
+            if (wantsVeHinh && isTeacherTabAllowed(newSession, 've_hinh')) {
+              previousTabRef.current = getDefaultTeacherTab(newSession);
+              setActiveTab('ve_hinh');
+              if (!isVeHinhPathname()) {
+                window.history.replaceState({}, '', '/ve-hinh');
+              }
+            } else {
+              if (isVeHinhPathname()) {
+                window.history.replaceState({}, '', '/');
+              }
+              setActiveTab(newSession.role === 'teacher' ? getDefaultTeacherTab(newSession) : 'overview');
+            }
             setEditorState(null);
           }}
         />
@@ -196,15 +254,67 @@ export default function App() {
     });
   };
 
+  const openVeHinhWorkspace = () => {
+    if (!isTeacherTabAllowed(session, 've_hinh')) return;
+    if (effectiveTab !== 've_hinh') {
+      previousTabRef.current = effectiveTab;
+    }
+    setActiveTab('ve_hinh');
+    if (!isVeHinhPathname()) {
+      window.history.pushState({ tab: 've_hinh' }, '', '/ve-hinh');
+    }
+  };
+
+  const leaveVeHinhWorkspace = () => {
+    const backTab =
+      previousTabRef.current !== 've_hinh' && isTeacherTabAllowed(session, previousTabRef.current)
+        ? previousTabRef.current
+        : getDefaultTeacherTab(session);
+    setActiveTab(backTab);
+    if (isVeHinhPathname()) {
+      window.history.pushState({ tab: backTab }, '', '/');
+    }
+  };
+
+  const isViewingVeHinh = effectiveTab === 've_hinh';
+  const shellTab: TeacherTab = isViewingVeHinh
+    ? (previousTabRef.current !== 've_hinh' && isTeacherTabAllowed(session, previousTabRef.current)
+        ? previousTabRef.current
+        : getDefaultTeacherTab(session))
+    : effectiveTab;
+
   return (
     <AppErrorBoundary>
+      {isViewingVeHinh && (
+        <Suspense
+          fallback={
+            <div className="h-screen w-screen flex items-center justify-center bg-[#f4f5f7] text-sm font-bold text-slate-600">
+              Đang mở trang Vẽ hình Toán học...
+            </div>
+          }
+        >
+          <LazyVeHinhPage
+            onBack={leaveVeHinhWorkspace}
+            hasActiveExamEditor={Boolean(editorState)}
+          />
+        </Suspense>
+      )}
+      {/* Keep TeacherLayout + any active unsaved exam editor mounted (hidden) while on /ve-hinh so drafts never get lost! */}
+      <div className={isViewingVeHinh ? 'hidden' : undefined}>
       <TeacherLayout
         session={session}
-        activeTab={effectiveTab}
+        activeTab={shellTab}
         onSelectTab={(tab) => {
           if (!isTeacherTabAllowed(session, tab)) return;
+          if (tab === 've_hinh') {
+            openVeHinhWorkspace();
+            return;
+          }
           setEditorState(null);
           setActiveTab(tab);
+          if (isVeHinhPathname()) {
+            window.history.pushState({ tab }, '', '/');
+          }
         }}
         onLogout={handleLogout}
       >
@@ -258,7 +368,7 @@ export default function App() {
               onCancel={() => setEditorState(null)}
             />
           )
-        ) : effectiveTab === 'overview' ? (
+        ) : shellTab === 'overview' ? (
           <OverviewPage
             stats={stats}
             mode={session.mode}
@@ -269,11 +379,11 @@ export default function App() {
             onGoAssign={() => canAssign && setActiveTab('assignments')}
             onResetDemo={session.mode === 'demo' && isAdmin ? handleResetDemo : undefined}
           />
-        ) : effectiveTab === 'years_classes' ? (
+        ) : shellTab === 'years_classes' ? (
           <YearsClassesPage onDataChanged={refreshDashboard} />
-        ) : effectiveTab === 'students' ? (
+        ) : shellTab === 'students' ? (
           <StudentsPage onDataChanged={refreshDashboard} />
-        ) : effectiveTab === 'exams' ? (
+        ) : shellTab === 'exams' ? (
           <ExamsPage
             canUseAi={canUseAi}
             canAssign={canAssign}
@@ -285,15 +395,15 @@ export default function App() {
             }}
             onDataChanged={refreshDashboard}
           />
-        ) : effectiveTab === 'assignments' ? (
+        ) : shellTab === 'assignments' ? (
           <AssignmentsPage
             preselectedExamId={preselectedExamId}
             onClearPreselectedExam={() => setPreselectedExamId(null)}
             onDataChanged={refreshDashboard}
           />
-        ) : effectiveTab === 'reports' ? (
+        ) : shellTab === 'reports' ? (
           <ParentReportsPage />
-        ) : effectiveTab === 'teachers' && isAdmin ? (
+        ) : shellTab === 'teachers' && isAdmin ? (
           <TeachersPage />
         ) : (
           <AccountPage
@@ -307,6 +417,7 @@ export default function App() {
           />
         )}
       </TeacherLayout>
+      </div>
     </AppErrorBoundary>
   );
 }
