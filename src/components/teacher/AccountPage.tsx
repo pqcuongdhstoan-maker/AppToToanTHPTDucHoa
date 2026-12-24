@@ -228,7 +228,9 @@ export const AccountPage: React.FC<AccountPageProps> = ({
             />
           </div>
           <div>
-            <label className="block text-xs font-bold text-slate-600 mb-1">Email chủ ứng dụng</label>
+            <label className="block text-xs font-bold text-slate-600 mb-1">
+              {isAdmin ? 'Email chủ ứng dụng' : 'Email giáo viên'}
+            </label>
             <input
               type="email"
               value={email}

@@ -9,12 +9,26 @@ import type {
   Exam,
   GradeLevel,
   Question,
+  StudentRecord,
   Submission,
   SubmissionAnswerValue,
   WorkspaceMode,
 } from '../src/types.ts';
-import { safeResolvePdfPath } from './cryptoUtils.ts';
-import { buildDemoWorkspace, buildEmptyRealWorkspace, ensureDemoSamplePdfs, type WorkspaceData } from './demoSeed.ts';
+import { safeResolvePdfPath, type TokenPayload } from './cryptoUtils.ts';
+import {
+  buildDemoWorkspace,
+  buildEmptyRealWorkspace,
+  createEmptyTenantSpace,
+  ensureDemoSamplePdfs,
+  getStaffOwnerKey,
+  OWNER_ADMIN_KEY,
+  type StoredCredentials,
+  type TeacherTenantSpace,
+  type TenantDataSlice,
+  type WorkspaceData,
+} from './demoSeed.ts';
+
+export { OWNER_ADMIN_KEY, getStaffOwnerKey, createEmptyTenantSpace, type TeacherTenantSpace, type TenantDataSlice };
 
 const DATABASE_URL = process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || '';
 const USE_TMP_DATA_ROOT = Boolean(process.env.VERCEL && !process.env.DATA_DIR?.trim());
@@ -45,6 +59,13 @@ export interface StoredMediaRecord {
   mimeType: string;
   filename: string;
   buffer: Buffer;
+  ownerKey?: string;
+}
+
+export interface StoredPdfRecord {
+  fileId: string;
+  buffer: Buffer;
+  ownerKey: string;
 }
 
 const demoMediaMemory = new Map<string, StoredMediaRecord>();
@@ -66,6 +87,36 @@ const KV_KEYS = [
 
 type KvKey = (typeof KV_KEYS)[number];
 
+const TENANT_KV_KEYS = [
+  'meta',
+  'sheetConfig',
+  'schoolYears',
+  'classrooms',
+  'students',
+  'credentials',
+  'exams',
+  'assignments',
+  'parentReports',
+  'drawings',
+] as const;
+
+type TenantKvKey = (typeof TENANT_KV_KEYS)[number];
+
+const OWNER_KEY_RE = /^(owner_admin|staff_[a-zA-Z0-9_-]{2,80})$/;
+
+export function normalizeOwnerKey(raw: string | undefined | null): string {
+  const s = String(raw || '').trim();
+  return OWNER_KEY_RE.test(s) ? s : OWNER_ADMIN_KEY;
+}
+
+export function resolveSessionOwnerKey(session: TokenPayload | undefined | null): string {
+  if (!session) return OWNER_ADMIN_KEY;
+  if (session.role === 'teacher') {
+    return session.teacherId ? normalizeOwnerKey(getStaffOwnerKey(session.teacherId)) : OWNER_ADMIN_KEY;
+  }
+  return normalizeOwnerKey(session.ownerKey);
+}
+
 let sqlClient: ReturnType<typeof neon> | null = null;
 function getSql(): ReturnType<typeof neon> {
   if (!sqlClient) {
@@ -78,9 +129,45 @@ function serializeKv(value: unknown): string {
   return JSON.stringify(value ?? null);
 }
 
+function readTenantSliceValue(space: TeacherTenantSpace, key: TenantKvKey): unknown {
+  if (key === 'meta') {
+    return { ownerKey: space.ownerKey, initializedAt: space.initializedAt };
+  }
+  return space[key];
+}
+
+function applyTenantKvRow(space: TeacherTenantSpace, key: TenantKvKey, val: unknown): void {
+  if (key === 'meta' && val && typeof val === 'object') {
+    const m = val as { initializedAt?: string };
+    if (typeof m.initializedAt === 'string' && m.initializedAt) {
+      space.initializedAt = m.initializedAt;
+    }
+  } else if (key === 'sheetConfig') {
+    space.sheetConfig = val && typeof val === 'object' ? (val as TeacherTenantSpace['sheetConfig']) : undefined;
+  } else if (key === 'schoolYears' && Array.isArray(val)) {
+    space.schoolYears = val;
+  } else if (key === 'classrooms' && Array.isArray(val)) {
+    space.classrooms = val;
+  } else if (key === 'students' && Array.isArray(val)) {
+    space.students = val;
+  } else if (key === 'credentials' && val && typeof val === 'object') {
+    space.credentials = val as Record<string, StoredCredentials>;
+  } else if (key === 'exams' && Array.isArray(val)) {
+    space.exams = val;
+  } else if (key === 'assignments' && Array.isArray(val)) {
+    space.assignments = val;
+  } else if (key === 'parentReports' && Array.isArray(val)) {
+    space.parentReports = val;
+  } else if (key === 'drawings' && Array.isArray(val)) {
+    space.drawings = val;
+  }
+}
+
 export interface RealWorkspaceContext {
   ws: WorkspaceData;
-  kvSnapshots: Record<KvKey, string>;
+  scopeOwnerKey: string | null;
+  kvSnapshots: Partial<Record<KvKey, string>>;
+  tenantKvSnapshots: Map<string, Partial<Record<TenantKvKey, string>>>;
   subSnapshots: Map<string, string>;
   dirty: boolean;
 }
@@ -102,23 +189,44 @@ export function initStorage(): Promise<void> {
             value JSONB NOT NULL,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           )`,
+          sql`CREATE TABLE IF NOT EXISTS app_tenant_kv (
+            owner_key TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value JSONB NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (owner_key, key)
+          )`,
+          sql`CREATE TABLE IF NOT EXISTS app_student_directory (
+            username TEXT PRIMARY KEY,
+            owner_key TEXT NOT NULL,
+            student_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )`,
           sql`CREATE TABLE IF NOT EXISTS app_submissions (
             id TEXT PRIMARY KEY,
             data JSONB NOT NULL,
+            owner_key TEXT NOT NULL DEFAULT 'owner_admin',
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           )`,
+          sql`ALTER TABLE app_submissions ADD COLUMN IF NOT EXISTS owner_key TEXT NOT NULL DEFAULT 'owner_admin'`,
+          sql`CREATE INDEX IF NOT EXISTS idx_app_submissions_owner ON app_submissions (owner_key)`,
           sql`CREATE TABLE IF NOT EXISTS app_pdfs (
             file_id TEXT PRIMARY KEY,
             data BYTEA NOT NULL,
+            owner_key TEXT NOT NULL DEFAULT 'owner_admin',
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           )`,
+          sql`ALTER TABLE app_pdfs ADD COLUMN IF NOT EXISTS owner_key TEXT NOT NULL DEFAULT 'owner_admin'`,
           sql`CREATE TABLE IF NOT EXISTS app_media (
             media_id TEXT PRIMARY KEY,
             mime_type TEXT NOT NULL,
             filename TEXT NOT NULL DEFAULT '',
             data BYTEA NOT NULL,
+            owner_key TEXT NOT NULL DEFAULT 'owner_admin',
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           )`,
+          sql`ALTER TABLE app_media ADD COLUMN IF NOT EXISTS owner_key TEXT NOT NULL DEFAULT 'owner_admin'`,
         ]);
       } else if (IS_EPHEMERAL_STORAGE) {
         console.warn(
@@ -141,66 +249,199 @@ export function initStorage(): Promise<void> {
   return initPromise;
 }
 
-export async function loadRealWorkspaceContext(): Promise<RealWorkspaceContext> {
+export function ensureTeacherTenantSpace(
+  ws: WorkspaceData,
+  rawOwnerKey: string,
+  carryOverLegacyDrawings = false,
+): TeacherTenantSpace {
+  const ownerKey = normalizeOwnerKey(rawOwnerKey);
+  if (!ws.teacherWorkspaces) ws.teacherWorkspaces = {};
+  const existing = ws.teacherWorkspaces[ownerKey];
+  if (existing && existing.initializedAt) {
+    if (!Array.isArray(existing.drawings)) existing.drawings = [];
+    return existing;
+  }
+  const space = createEmptyTenantSpace(ownerKey);
+  // Preserve any pre-multitenant drawings already tagged specifically with this staff teacher's ownerKey.
+  if (carryOverLegacyDrawings && Array.isArray(ws.drawings) && ws.drawings.length > 0) {
+    const ownedLegacy = ws.drawings.filter((d: any) => d?.ownerKey === ownerKey);
+    if (ownedLegacy.length > 0) {
+      space.drawings = ownedLegacy;
+    }
+  }
+  ws.teacherWorkspaces[ownerKey] = space;
+  return space;
+}
+
+export async function loadRealWorkspaceContext(
+  scopeOwnerKey: string | null = OWNER_ADMIN_KEY,
+): Promise<RealWorkspaceContext> {
   await initStorage();
   const sql = getSql();
-  const [kvRaw, subRaw] = await sql.transaction(
-    [
-      sql`SELECT key, value FROM app_kv`,
-      sql`SELECT id, data FROM app_submissions ORDER BY id ASC`,
-    ],
-    { readOnly: true },
-  );
-
   const ws = buildEmptyRealWorkspace();
-  const kvRows = kvRaw as Record<string, any>[];
-  for (const row of kvRows) {
+  const kvSnapshots: Partial<Record<KvKey, string>> = {};
+  const tenantKvSnapshots = new Map<string, Partial<Record<TenantKvKey, string>>>();
+  const subSnapshots = new Map<string, string>();
+
+  if (scopeOwnerKey === OWNER_ADMIN_KEY) {
+    const [kvRaw, subRaw] = await sql.transaction(
+      [
+        sql`SELECT key, value FROM app_kv`,
+        sql`SELECT id, data FROM app_submissions WHERE COALESCE(owner_key, 'owner_admin') = 'owner_admin' ORDER BY id ASC`,
+      ],
+      { readOnly: true },
+    );
+
+    const kvRows = kvRaw as Record<string, any>[];
+    for (const row of kvRows) {
+      const key = String(row.key || '') as KvKey;
+      const val = row.value;
+      if (key === 'teacher' && val && typeof val === 'object') {
+        ws.teacher = { ...ws.teacher, ...val };
+      } else if (key === 'sheetConfig') {
+        ws.sheetConfig = val && typeof val === 'object' ? val : undefined;
+      } else if (key === 'schoolYears' && Array.isArray(val)) {
+        ws.schoolYears = val;
+      } else if (key === 'classrooms' && Array.isArray(val)) {
+        ws.classrooms = val;
+      } else if (key === 'students' && Array.isArray(val)) {
+        ws.students = val;
+      } else if (key === 'credentials' && val && typeof val === 'object') {
+        ws.credentials = val;
+      } else if (key === 'exams' && Array.isArray(val)) {
+        ws.exams = val;
+      } else if (key === 'assignments' && Array.isArray(val)) {
+        ws.assignments = val;
+      } else if (key === 'parentReports' && Array.isArray(val)) {
+        ws.parentReports = val;
+      } else if (key === 'drawings' && Array.isArray(val)) {
+        ws.drawings = val;
+      } else if (key === 'staffTeachers' && Array.isArray(val)) {
+        ws.staffTeachers = val;
+      } else if (key === 'staffCredentials' && val && typeof val === 'object') {
+        ws.staffCredentials = val;
+      }
+    }
+
+    const subRows = subRaw as Record<string, any>[];
+    ws.submissions = [];
+    for (const row of subRows) {
+      if (row.data && typeof row.data === 'object') {
+        const sub = row.data as Submission;
+        ws.submissions.push(sub);
+        subSnapshots.set(String(row.id), JSON.stringify(sub));
+      }
+    }
+
+    for (const key of KV_KEYS) {
+      kvSnapshots[key] = serializeKv(ws[key]);
+    }
+    return { ws, scopeOwnerKey: OWNER_ADMIN_KEY, kvSnapshots, tenantKvSnapshots, subSnapshots, dirty: false };
+  }
+
+  if (scopeOwnerKey && scopeOwnerKey.startsWith('staff_')) {
+    // Strictly load ONLY auth metadata + THIS staff teacher's isolated rows.
+    // Admin's classes, students, exams, assignments, submissions, reports, and sheetConfig are NEVER loaded!
+    const [metaKvRaw, tenantKvRaw, subRaw] = await sql.transaction(
+      [
+        sql`SELECT key, value FROM app_kv WHERE key IN ('teacher', 'staffTeachers', 'staffCredentials', 'drawings')`,
+        sql`SELECT key, value FROM app_tenant_kv WHERE owner_key = ${scopeOwnerKey}`,
+        sql`SELECT id, data FROM app_submissions WHERE owner_key = ${scopeOwnerKey} ORDER BY id ASC`,
+      ],
+      { readOnly: true },
+    );
+
+    let legacyDrawingsForTenant: any[] = [];
+    for (const row of metaKvRaw as Record<string, any>[]) {
+      const key = String(row.key || '') as KvKey;
+      const val = row.value;
+      if (key === 'teacher' && val && typeof val === 'object') {
+        // Keep only non-personal global flag (demoEnabled) — never leak admin personal info into staff request
+        ws.teacher = {
+          ...ws.teacher,
+          username: '',
+          displayName: '',
+          email: '',
+          passwordHash: null,
+          ownerVerified: false,
+          demoEnabled: Boolean((val as any).demoEnabled),
+        };
+      } else if (key === 'staffTeachers' && Array.isArray(val)) {
+        ws.staffTeachers = val;
+      } else if (key === 'staffCredentials' && val && typeof val === 'object') {
+        ws.staffCredentials = val;
+      } else if (key === 'drawings' && Array.isArray(val)) {
+        legacyDrawingsForTenant = val.filter((d: any) => d?.ownerKey === scopeOwnerKey);
+      }
+    }
+
+    const tenantRows = tenantKvRaw as Record<string, any>[];
+    const space = createEmptyTenantSpace(scopeOwnerKey);
+    const hasExistingTenantRows = tenantRows.length > 0;
+    if (hasExistingTenantRows) {
+      for (const row of tenantRows) {
+        applyTenantKvRow(space, String(row.key || '') as TenantKvKey, row.value);
+      }
+    } else if (legacyDrawingsForTenant.length > 0) {
+      space.drawings = legacyDrawingsForTenant;
+    }
+
+    const subRows = subRaw as Record<string, any>[];
+    space.submissions = [];
+    for (const row of subRows) {
+      if (row.data && typeof row.data === 'object') {
+        const sub = row.data as Submission;
+        space.submissions.push(sub);
+        subSnapshots.set(String(row.id), JSON.stringify(sub));
+      }
+    }
+
+    ws.teacherWorkspaces = { [scopeOwnerKey]: space };
+
+    // Only allow staff request to flush staffTeachers / staffCredentials if staff edits own profile/password
+    kvSnapshots.staffTeachers = serializeKv(ws.staffTeachers);
+    kvSnapshots.staffCredentials = serializeKv(ws.staffCredentials);
+
+    const tSnap: Partial<Record<TenantKvKey, string>> = {};
+    for (const key of TENANT_KV_KEYS) {
+      tSnap[key] = hasExistingTenantRows ? serializeKv(readTenantSliceValue(space, key)) : '__UNINITIALIZED__';
+    }
+    tenantKvSnapshots.set(scopeOwnerKey, tSnap);
+
+    // If this is a legacy staff account logging in for the very first time without app_tenant_kv rows,
+    // persist its one-time empty initialization cleanly.
+    const needsFirstInitPersist = !hasExistingTenantRows;
+    return {
+      ws,
+      scopeOwnerKey,
+      kvSnapshots,
+      tenantKvSnapshots,
+      subSnapshots,
+      dirty: needsFirstInitPersist,
+    };
+  }
+
+  // Unauthenticated / login / status context: load ONLY minimal auth keys (never bulk exams/submissions)
+  const kvRaw = await sql`SELECT key, value FROM app_kv WHERE key IN ('teacher', 'staffTeachers', 'staffCredentials', 'students', 'credentials')`;
+  for (const row of kvRaw as Record<string, any>[]) {
     const key = String(row.key || '') as KvKey;
     const val = row.value;
     if (key === 'teacher' && val && typeof val === 'object') {
       ws.teacher = { ...ws.teacher, ...val };
-    } else if (key === 'sheetConfig') {
-      ws.sheetConfig = val && typeof val === 'object' ? val : undefined;
-    } else if (key === 'schoolYears' && Array.isArray(val)) {
-      ws.schoolYears = val;
-    } else if (key === 'classrooms' && Array.isArray(val)) {
-      ws.classrooms = val;
-    } else if (key === 'students' && Array.isArray(val)) {
-      ws.students = val;
-    } else if (key === 'credentials' && val && typeof val === 'object') {
-      ws.credentials = val;
-    } else if (key === 'exams' && Array.isArray(val)) {
-      ws.exams = val;
-    } else if (key === 'assignments' && Array.isArray(val)) {
-      ws.assignments = val;
-    } else if (key === 'parentReports' && Array.isArray(val)) {
-      ws.parentReports = val;
-    } else if (key === 'drawings' && Array.isArray(val)) {
-      ws.drawings = val;
     } else if (key === 'staffTeachers' && Array.isArray(val)) {
       ws.staffTeachers = val;
     } else if (key === 'staffCredentials' && val && typeof val === 'object') {
       ws.staffCredentials = val;
+    } else if (key === 'students' && Array.isArray(val)) {
+      ws.students = val;
+    } else if (key === 'credentials' && val && typeof val === 'object') {
+      ws.credentials = val;
     }
   }
-
-  const subRows = subRaw as Record<string, any>[];
-  const subSnapshots = new Map<string, string>();
-  ws.submissions = [];
-  for (const row of subRows) {
-    if (row.data && typeof row.data === 'object') {
-      const sub = row.data as Submission;
-      ws.submissions.push(sub);
-      subSnapshots.set(String(row.id), JSON.stringify(sub));
-    }
-  }
-
-  const kvSnapshots = {} as Record<KvKey, string>;
-  for (const key of KV_KEYS) {
-    kvSnapshots[key] = serializeKv(ws[key]);
-  }
-
-  return { ws, kvSnapshots, subSnapshots, dirty: false };
+  kvSnapshots.teacher = serializeKv(ws.teacher);
+  kvSnapshots.staffTeachers = serializeKv(ws.staffTeachers);
+  kvSnapshots.staffCredentials = serializeKv(ws.staffCredentials);
+  return { ws, scopeOwnerKey: null, kvSnapshots, tenantKvSnapshots, subSnapshots, dirty: false };
 }
 
 export function enterRealWorkspaceContext(ctx: RealWorkspaceContext, fn: () => void): void {
@@ -214,7 +455,9 @@ export async function flushRealWorkspaceContext(ctx: RealWorkspaceContext): Prom
 
   const queries: ReturnType<typeof sql>[] = [];
   const nextKv: Partial<Record<KvKey, string>> = {};
-  for (const key of KV_KEYS) {
+
+  // 1. Flush only top-level app_kv keys tracked in this context's snapshot
+  for (const key of Object.keys(ctx.kvSnapshots) as KvKey[]) {
     const serialized = serializeKv(ctx.ws[key]);
     if (serialized !== ctx.kvSnapshots[key]) {
       nextKv[key] = serialized;
@@ -226,26 +469,104 @@ export async function flushRealWorkspaceContext(ctx: RealWorkspaceContext): Prom
     }
   }
 
-  const seenSubIds = new Set<string>();
-  const nextSub: [string, string][] = [];
-  for (const sub of ctx.ws.submissions) {
-    seenSubIds.add(sub.id);
-    const serialized = JSON.stringify(sub);
-    if (serialized !== ctx.subSnapshots.get(sub.id)) {
-      nextSub.push([sub.id, serialized]);
-      queries.push(
-        sql`INSERT INTO app_submissions (id, data, updated_at)
-            VALUES (${sub.id}, ${serialized}::jsonb, NOW())
-            ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-      );
+  // Sync Admin student directory if Admin's students changed
+  if (ctx.scopeOwnerKey === OWNER_ADMIN_KEY && nextKv.students !== undefined) {
+    queries.push(sql`DELETE FROM app_student_directory WHERE owner_key = ${OWNER_ADMIN_KEY}`);
+    for (const stu of ctx.ws.students) {
+      const su = stu.studentUsername.trim().toLowerCase();
+      const pu = stu.parentUsername.trim().toLowerCase();
+      if (su) {
+        queries.push(
+          sql`INSERT INTO app_student_directory (username, owner_key, student_id, role, updated_at)
+              VALUES (${su}, ${OWNER_ADMIN_KEY}, ${stu.id}, 'student', NOW())
+              ON CONFLICT (username) DO UPDATE SET owner_key = EXCLUDED.owner_key, student_id = EXCLUDED.student_id, role = EXCLUDED.role, updated_at = NOW()`,
+        );
+      }
+      if (pu) {
+        queries.push(
+          sql`INSERT INTO app_student_directory (username, owner_key, student_id, role, updated_at)
+              VALUES (${pu}, ${OWNER_ADMIN_KEY}, ${stu.id}, 'parent', NOW())
+              ON CONFLICT (username) DO UPDATE SET owner_key = EXCLUDED.owner_key, student_id = EXCLUDED.student_id, role = EXCLUDED.role, updated_at = NOW()`,
+        );
+      }
     }
   }
 
+  // 2. Flush isolated per-teacher app_tenant_kv slices
+  const nextTenantKv = new Map<string, Partial<Record<TenantKvKey, string>>>();
+  for (const [ownerKey, space] of Object.entries(ctx.ws.teacherWorkspaces || {})) {
+    if (!ownerKey.startsWith('staff_')) continue;
+    const prevSnap = ctx.tenantKvSnapshots.get(ownerKey) || {};
+    const changed: Partial<Record<TenantKvKey, string>> = {};
+    for (const key of TENANT_KV_KEYS) {
+      const serialized = serializeKv(readTenantSliceValue(space, key));
+      if (serialized !== prevSnap[key]) {
+        changed[key] = serialized;
+        queries.push(
+          sql`INSERT INTO app_tenant_kv (owner_key, key, value, updated_at)
+              VALUES (${ownerKey}, ${key}, ${serialized}::jsonb, NOW())
+              ON CONFLICT (owner_key, key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        );
+      }
+    }
+    if (Object.keys(changed).length > 0) {
+      nextTenantKv.set(ownerKey, changed);
+    }
+    if (changed.students !== undefined) {
+      queries.push(sql`DELETE FROM app_student_directory WHERE owner_key = ${ownerKey}`);
+      for (const stu of space.students) {
+        const su = stu.studentUsername.trim().toLowerCase();
+        const pu = stu.parentUsername.trim().toLowerCase();
+        if (su) {
+          queries.push(
+            sql`INSERT INTO app_student_directory (username, owner_key, student_id, role, updated_at)
+                VALUES (${su}, ${ownerKey}, ${stu.id}, 'student', NOW())
+                ON CONFLICT (username) DO UPDATE SET owner_key = EXCLUDED.owner_key, student_id = EXCLUDED.student_id, role = EXCLUDED.role, updated_at = NOW()`,
+          );
+        }
+        if (pu) {
+          queries.push(
+            sql`INSERT INTO app_student_directory (username, owner_key, student_id, role, updated_at)
+                VALUES (${pu}, ${ownerKey}, ${stu.id}, 'parent', NOW())
+                ON CONFLICT (username) DO UPDATE SET owner_key = EXCLUDED.owner_key, student_id = EXCLUDED.student_id, role = EXCLUDED.role, updated_at = NOW()`,
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Flush submissions strictly scoped to ctx.scopeOwnerKey
+  const activeSubOwner = ctx.scopeOwnerKey;
+  const activeSubs: Submission[] =
+    activeSubOwner === OWNER_ADMIN_KEY
+      ? ctx.ws.submissions
+      : activeSubOwner && activeSubOwner.startsWith('staff_')
+        ? ctx.ws.teacherWorkspaces?.[activeSubOwner]?.submissions || []
+        : [];
+
+  const seenSubIds = new Set<string>();
+  const nextSub: [string, string][] = [];
   const deletedSubIds: string[] = [];
-  for (const prevId of ctx.subSnapshots.keys()) {
-    if (!seenSubIds.has(prevId)) {
-      deletedSubIds.push(prevId);
-      queries.push(sql`DELETE FROM app_submissions WHERE id = ${prevId}`);
+
+  if (activeSubOwner) {
+    for (const sub of activeSubs) {
+      seenSubIds.add(sub.id);
+      const serialized = JSON.stringify(sub);
+      if (serialized !== ctx.subSnapshots.get(sub.id)) {
+        nextSub.push([sub.id, serialized]);
+        queries.push(
+          sql`INSERT INTO app_submissions (id, data, owner_key, updated_at)
+              VALUES (${sub.id}, ${serialized}::jsonb, ${activeSubOwner}, NOW())
+              ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, owner_key = EXCLUDED.owner_key, updated_at = NOW()`,
+        );
+      }
+    }
+
+    for (const prevId of ctx.subSnapshots.keys()) {
+      if (!seenSubIds.has(prevId)) {
+        deletedSubIds.push(prevId);
+        queries.push(sql`DELETE FROM app_submissions WHERE id = ${prevId} AND owner_key = ${activeSubOwner}`);
+      }
     }
   }
 
@@ -253,6 +574,13 @@ export async function flushRealWorkspaceContext(ctx: RealWorkspaceContext): Prom
     await sql.transaction(queries);
     for (const [k, v] of Object.entries(nextKv)) {
       ctx.kvSnapshots[k as KvKey] = v as string;
+    }
+    for (const [ok, changed] of nextTenantKv.entries()) {
+      const snap = ctx.tenantKvSnapshots.get(ok) || {};
+      for (const [k, v] of Object.entries(changed)) {
+        snap[k as TenantKvKey] = v as string;
+      }
+      ctx.tenantKvSnapshots.set(ok, snap);
     }
     for (const [id, v] of nextSub) {
       ctx.subSnapshots.set(id, v);
@@ -269,7 +597,12 @@ function loadRealWorkspace(): WorkspaceData {
     if (fs.existsSync(REAL_STORE_PATH)) {
       const raw = fs.readFileSync(REAL_STORE_PATH, 'utf8');
       const parsed = JSON.parse(raw) as WorkspaceData;
-      // Ensure env TEACHER_ADMIN_PASSCODE override still takes effect cleanly
+      if (!parsed.teacherWorkspaces || typeof parsed.teacherWorkspaces !== 'object') {
+        parsed.teacherWorkspaces = {};
+      }
+      if (!Array.isArray(parsed.drawings)) {
+        parsed.drawings = [];
+      }
       return parsed;
     }
   } catch (err) {
@@ -290,6 +623,170 @@ export function getWorkspace(mode: WorkspaceMode): WorkspaceData {
   return requestWorkspaceStorage.getStore()?.ws ?? realWorkspace;
 }
 
+export function getTenantWorkspace(mode: WorkspaceMode, rawOwnerKey: string): TenantDataSlice {
+  const ws = getWorkspace(mode);
+  const ownerKey = normalizeOwnerKey(rawOwnerKey);
+  if (ownerKey === OWNER_ADMIN_KEY) {
+    if (!Array.isArray(ws.drawings)) ws.drawings = [];
+    return ws;
+  }
+  return ensureTeacherTenantSpace(ws, ownerKey, true);
+}
+
+export async function findStudentOrParentForLogin(
+  mode: WorkspaceMode,
+  rawUsername: string,
+): Promise<{
+  ownerKey: string;
+  role: 'student' | 'parent';
+  student: StudentRecord;
+  cred?: StoredCredentials;
+} | null> {
+  const u = rawUsername.trim().toLowerCase();
+  if (!u) return null;
+  const ws = getWorkspace(mode);
+
+  // 1. Check Admin's students first (zero extra DB query, preserves all existing admin students!)
+  const adminStu = ws.students.find((s) => s.studentUsername.toLowerCase() === u);
+  if (adminStu) {
+    return { ownerKey: OWNER_ADMIN_KEY, role: 'student', student: adminStu, cred: ws.credentials[adminStu.id] };
+  }
+  const adminPar = ws.students.find((s) => s.parentUsername.toLowerCase() === u);
+  if (adminPar) {
+    return { ownerKey: OWNER_ADMIN_KEY, role: 'parent', student: adminPar, cred: ws.credentials[adminPar.id] };
+  }
+
+  // 2. Database mode: look up student/parent in isolated per-teacher tenants
+  if (mode === 'real' && HAS_DATABASE) {
+    await initStorage();
+    const sql = getSql();
+    const dirRows = (await sql`SELECT owner_key, student_id, role FROM app_student_directory WHERE username = ${u} LIMIT 1`) as Record<
+      string,
+      any
+    >[];
+    if (dirRows.length > 0) {
+      const ok = normalizeOwnerKey(dirRows[0].owner_key);
+      const role = dirRows[0].role === 'parent' ? 'parent' : 'student';
+      const sid = String(dirRows[0].student_id || '');
+      if (ok.startsWith('staff_')) {
+        const kvRows = (await sql`SELECT key, value FROM app_tenant_kv WHERE owner_key = ${ok} AND key IN ('students', 'credentials')`) as Record<
+          string,
+          any
+        >[];
+        let students: StudentRecord[] = [];
+        let creds: Record<string, StoredCredentials> = {};
+        for (const r of kvRows) {
+          if (r.key === 'students' && Array.isArray(r.value)) students = r.value;
+          if (r.key === 'credentials' && r.value && typeof r.value === 'object') creds = r.value;
+        }
+        const matched = students.find(
+          (s) => s.id === sid || (role === 'student' ? s.studentUsername.toLowerCase() === u : s.parentUsername.toLowerCase() === u),
+        );
+        if (matched) {
+          return { ownerKey: ok, role, student: matched, cred: creds[matched.id] };
+        }
+      }
+    }
+
+    // Safety fallback scan across tenant students (covers any case where directory row was missing)
+    const tenantStuRows = (await sql`SELECT owner_key, value FROM app_tenant_kv WHERE key = 'students'`) as Record<
+      string,
+      any
+    >[];
+    for (const row of tenantStuRows) {
+      const ok = normalizeOwnerKey(row.owner_key);
+      const list = Array.isArray(row.value) ? (row.value as StudentRecord[]) : [];
+      const stuMatch = list.find((s) => s.studentUsername.toLowerCase() === u);
+      const parMatch = !stuMatch ? list.find((s) => s.parentUsername.toLowerCase() === u) : undefined;
+      const matched = stuMatch || parMatch;
+      if (matched) {
+        const credRows = (await sql`SELECT value FROM app_tenant_kv WHERE owner_key = ${ok} AND key = 'credentials' LIMIT 1`) as Record<
+          string,
+          any
+        >[];
+        const creds =
+          credRows[0]?.value && typeof credRows[0].value === 'object'
+            ? (credRows[0].value as Record<string, StoredCredentials>)
+            : {};
+        return {
+          ownerKey: ok,
+          role: stuMatch ? 'student' : 'parent',
+          student: matched,
+          cred: creds[matched.id],
+        };
+      }
+    }
+    return null;
+  }
+
+  // 3. Disk & Demo mode: scan all isolated teacherWorkspaces
+  for (const [ownerKey, space] of Object.entries(ws.teacherWorkspaces || {})) {
+    const stu = space.students.find((s) => s.studentUsername.toLowerCase() === u);
+    if (stu) {
+      return { ownerKey, role: 'student', student: stu, cred: space.credentials[stu.id] };
+    }
+    const par = space.students.find((s) => s.parentUsername.toLowerCase() === u);
+    if (par) {
+      return { ownerKey, role: 'parent', student: par, cred: space.credentials[par.id] };
+    }
+  }
+  return null;
+}
+
+export async function getAllTakenLoginUsernames(mode: WorkspaceMode): Promise<Set<string>> {
+  const ws = getWorkspace(mode);
+  const taken = new Set<string>();
+  if (ws.teacher?.username) taken.add(ws.teacher.username.toLowerCase());
+  for (const t of ws.staffTeachers || []) {
+    if (t.username) taken.add(t.username.toLowerCase());
+  }
+  for (const s of ws.students || []) {
+    if (s.studentUsername) taken.add(s.studentUsername.toLowerCase());
+    if (s.parentUsername) taken.add(s.parentUsername.toLowerCase());
+  }
+  for (const space of Object.values(ws.teacherWorkspaces || {})) {
+    for (const s of space.students || []) {
+      if (s.studentUsername) taken.add(s.studentUsername.toLowerCase());
+      if (s.parentUsername) taken.add(s.parentUsername.toLowerCase());
+    }
+  }
+
+  if (mode === 'real' && HAS_DATABASE) {
+    await initStorage();
+    const sql = getSql();
+    const [dirRows, adminStuRows, tenantStuRows, teacherRows] = await sql.transaction(
+      [
+        sql`SELECT username FROM app_student_directory`,
+        sql`SELECT value FROM app_kv WHERE key = 'students'`,
+        sql`SELECT value FROM app_tenant_kv WHERE key = 'students'`,
+        sql`SELECT key, value FROM app_kv WHERE key IN ('teacher', 'staffTeachers')`,
+      ],
+      { readOnly: true },
+    );
+    for (const r of dirRows as Record<string, any>[]) {
+      if (typeof r.username === 'string' && r.username) taken.add(r.username.toLowerCase());
+    }
+    for (const r of [...(adminStuRows as Record<string, any>[]), ...(tenantStuRows as Record<string, any>[])]) {
+      const list = Array.isArray(r.value) ? (r.value as StudentRecord[]) : [];
+      for (const s of list) {
+        if (s.studentUsername) taken.add(s.studentUsername.toLowerCase());
+        if (s.parentUsername) taken.add(s.parentUsername.toLowerCase());
+      }
+    }
+    for (const r of teacherRows as Record<string, any>[]) {
+      if (r.key === 'teacher' && r.value?.username) {
+        taken.add(String(r.value.username).toLowerCase());
+      } else if (r.key === 'staffTeachers' && Array.isArray(r.value)) {
+        for (const t of r.value) {
+          if (t?.username) taken.add(String(t.username).toLowerCase());
+        }
+      }
+    }
+  }
+
+  return taken;
+}
+
 export function persistIfReal(mode: WorkspaceMode): void {
   if (mode !== 'real') return;
   if (HAS_DATABASE) {
@@ -304,15 +801,21 @@ export function persistIfReal(mode: WorkspaceMode): void {
   saveRealWorkspace();
 }
 
-export async function savePdfBytes(mode: WorkspaceMode, fileId: string, buffer: Buffer): Promise<boolean> {
+export async function savePdfBytes(
+  mode: WorkspaceMode,
+  fileId: string,
+  buffer: Buffer,
+  rawOwnerKey: string = OWNER_ADMIN_KEY,
+): Promise<boolean> {
   if (!FILE_ID_RE.test(fileId)) return false;
+  const ownerKey = normalizeOwnerKey(rawOwnerKey);
   if (mode === 'real' && HAS_DATABASE) {
     await initStorage();
     const sql = getSql();
     const b64 = buffer.toString('base64');
-    await sql`INSERT INTO app_pdfs (file_id, data, updated_at)
-              VALUES (${fileId}, decode(${b64}, 'base64'), NOW())
-              ON CONFLICT (file_id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`;
+    await sql`INSERT INTO app_pdfs (file_id, data, owner_key, updated_at)
+              VALUES (${fileId}, decode(${b64}, 'base64'), ${ownerKey}, NOW())
+              ON CONFLICT (file_id) DO UPDATE SET data = EXCLUDED.data, owner_key = EXCLUDED.owner_key, updated_at = NOW()`;
     return true;
   }
   const pdfDir = getPdfDir(mode);
@@ -320,24 +823,46 @@ export async function savePdfBytes(mode: WorkspaceMode, fileId: string, buffer: 
   const targetPath = safeResolvePdfPath(pdfDir, fileId);
   if (!targetPath) return false;
   fs.writeFileSync(targetPath, buffer);
+  fs.writeFileSync(path.join(pdfDir, `${fileId}.meta.json`), JSON.stringify({ ownerKey }), 'utf8');
   return true;
 }
 
-export async function loadPdfBytes(mode: WorkspaceMode, fileId: string): Promise<Buffer | null> {
+export async function loadPdfRecord(mode: WorkspaceMode, fileId: string): Promise<StoredPdfRecord | null> {
   if (!FILE_ID_RE.test(fileId)) return null;
   if (mode === 'real' && HAS_DATABASE) {
     await initStorage();
     const sql = getSql();
-    const rows = (await sql`SELECT encode(data, 'base64') AS data_b64 FROM app_pdfs WHERE file_id = ${fileId}`) as Record<
+    const rows = (await sql`SELECT encode(data, 'base64') AS data_b64, COALESCE(owner_key, 'owner_admin') AS owner_key FROM app_pdfs WHERE file_id = ${fileId}`) as Record<
       string,
       any
     >[];
     const b64 = rows[0]?.data_b64;
-    return typeof b64 === 'string' && b64.length > 0 ? Buffer.from(b64, 'base64') : null;
+    if (typeof b64 !== 'string' || b64.length === 0) return null;
+    return {
+      fileId,
+      buffer: Buffer.from(b64, 'base64'),
+      ownerKey: normalizeOwnerKey(rows[0]?.owner_key),
+    };
   }
-  const targetPath = safeResolvePdfPath(getPdfDir(mode), fileId);
+  const pdfDir = getPdfDir(mode);
+  const targetPath = safeResolvePdfPath(pdfDir, fileId);
   if (!targetPath || !fs.existsSync(targetPath)) return null;
-  return fs.readFileSync(targetPath);
+  let ownerKey = OWNER_ADMIN_KEY;
+  const metaPath = path.join(pdfDir, `${fileId}.meta.json`);
+  if (fs.existsSync(metaPath)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      ownerKey = normalizeOwnerKey(m?.ownerKey);
+    } catch {
+      // default OWNER_ADMIN_KEY for legacy files
+    }
+  }
+  return { fileId, buffer: fs.readFileSync(targetPath), ownerKey };
+}
+
+export async function loadPdfBytes(mode: WorkspaceMode, fileId: string): Promise<Buffer | null> {
+  const rec = await loadPdfRecord(mode, fileId);
+  return rec ? rec.buffer : null;
 }
 
 export function resetDemoWorkspace(): void {
@@ -358,18 +883,20 @@ export async function saveMediaBytes(
   mimeType: string,
   filename: string,
   buffer: Buffer,
+  rawOwnerKey: string = OWNER_ADMIN_KEY,
 ): Promise<boolean> {
   if (!FILE_ID_RE.test(mediaId)) return false;
+  const ownerKey = normalizeOwnerKey(rawOwnerKey);
   if (mode === 'demo') {
-    demoMediaMemory.set(mediaId, { mediaId, mimeType, filename, buffer: Buffer.from(buffer) });
+    demoMediaMemory.set(mediaId, { mediaId, mimeType, filename, buffer: Buffer.from(buffer), ownerKey });
   }
   if (mode === 'real' && HAS_DATABASE) {
     await initStorage();
     const sql = getSql();
     const b64 = buffer.toString('base64');
-    await sql`INSERT INTO app_media (media_id, mime_type, filename, data, created_at)
-              VALUES (${mediaId}, ${mimeType}, ${filename}, decode(${b64}, 'base64'), NOW())
-              ON CONFLICT (media_id) DO UPDATE SET mime_type = EXCLUDED.mime_type, filename = EXCLUDED.filename, data = EXCLUDED.data`;
+    await sql`INSERT INTO app_media (media_id, mime_type, filename, data, owner_key, created_at)
+              VALUES (${mediaId}, ${mimeType}, ${filename}, decode(${b64}, 'base64'), ${ownerKey}, NOW())
+              ON CONFLICT (media_id) DO UPDATE SET mime_type = EXCLUDED.mime_type, filename = EXCLUDED.filename, data = EXCLUDED.data, owner_key = EXCLUDED.owner_key`;
     return true;
   }
   const mediaDir = getMediaDir(mode);
@@ -377,12 +904,17 @@ export async function saveMediaBytes(
   const binPath = path.join(mediaDir, `${mediaId}.bin`);
   const metaPath = path.join(mediaDir, `${mediaId}.json`);
   fs.writeFileSync(binPath, buffer);
-  fs.writeFileSync(metaPath, JSON.stringify({ mimeType, filename }), 'utf8');
+  fs.writeFileSync(metaPath, JSON.stringify({ mimeType, filename, ownerKey }), 'utf8');
   return true;
 }
 
-export async function saveMediaBatch(mode: WorkspaceMode, items: StoredMediaRecord[]): Promise<void> {
+export async function saveMediaBatch(
+  mode: WorkspaceMode,
+  items: StoredMediaRecord[],
+  rawOwnerKey: string = OWNER_ADMIN_KEY,
+): Promise<void> {
   if (items.length === 0) return;
+  const defaultOwner = normalizeOwnerKey(rawOwnerKey);
   const valid = items.filter((it) => FILE_ID_RE.test(it.mediaId));
   if (valid.length === 0) return;
 
@@ -395,9 +927,10 @@ export async function saveMediaBatch(mode: WorkspaceMode, items: StoredMediaReco
       const slice = valid.slice(i, i + CHUNK);
       const queries = slice.map((it) => {
         const b64 = it.buffer.toString('base64');
-        return sql`INSERT INTO app_media (media_id, mime_type, filename, data, created_at)
-                   VALUES (${it.mediaId}, ${it.mimeType}, ${it.filename}, decode(${b64}, 'base64'), NOW())
-                   ON CONFLICT (media_id) DO UPDATE SET mime_type = EXCLUDED.mime_type, filename = EXCLUDED.filename, data = EXCLUDED.data`;
+        const ownerKey = normalizeOwnerKey(it.ownerKey || defaultOwner);
+        return sql`INSERT INTO app_media (media_id, mime_type, filename, data, owner_key, created_at)
+                   VALUES (${it.mediaId}, ${it.mimeType}, ${it.filename}, decode(${b64}, 'base64'), ${ownerKey}, NOW())
+                   ON CONFLICT (media_id) DO UPDATE SET mime_type = EXCLUDED.mime_type, filename = EXCLUDED.filename, data = EXCLUDED.data, owner_key = EXCLUDED.owner_key`;
       });
       await sql.transaction(queries);
     }
@@ -405,20 +938,23 @@ export async function saveMediaBatch(mode: WorkspaceMode, items: StoredMediaReco
   }
 
   for (const it of valid) {
-    await saveMediaBytes(mode, it.mediaId, it.mimeType, it.filename, it.buffer);
+    await saveMediaBytes(mode, it.mediaId, it.mimeType, it.filename, it.buffer, it.ownerKey || defaultOwner);
   }
 }
 
-export async function loadMediaItem(mode: WorkspaceMode, mediaId: string): Promise<StoredMediaRecord | null> {
+export async function loadMediaItem(
+  mode: WorkspaceMode,
+  mediaId: string,
+): Promise<(StoredMediaRecord & { ownerKey: string }) | null> {
   if (!FILE_ID_RE.test(mediaId)) return null;
   if (mode === 'demo') {
     const mem = demoMediaMemory.get(mediaId);
-    if (mem) return mem;
+    if (mem) return { ...mem, ownerKey: normalizeOwnerKey(mem.ownerKey) };
   }
   if (mode === 'real' && HAS_DATABASE) {
     await initStorage();
     const sql = getSql();
-    const rows = (await sql`SELECT media_id, mime_type, filename, encode(data, 'base64') AS data_b64
+    const rows = (await sql`SELECT media_id, mime_type, filename, encode(data, 'base64') AS data_b64, COALESCE(owner_key, 'owner_admin') AS owner_key
                             FROM app_media WHERE media_id = ${mediaId}`) as Record<string, any>[];
     const row = rows[0];
     if (!row || typeof row.data_b64 !== 'string') return null;
@@ -427,6 +963,7 @@ export async function loadMediaItem(mode: WorkspaceMode, mediaId: string): Promi
       mimeType: String(row.mime_type || 'application/octet-stream'),
       filename: String(row.filename || ''),
       buffer: Buffer.from(row.data_b64, 'base64'),
+      ownerKey: normalizeOwnerKey(row.owner_key),
     };
   }
   const mediaDir = getMediaDir(mode);
@@ -435,31 +972,40 @@ export async function loadMediaItem(mode: WorkspaceMode, mediaId: string): Promi
   if (!fs.existsSync(binPath)) return null;
   let mimeType = 'application/octet-stream';
   let filename = '';
+  let ownerKey = OWNER_ADMIN_KEY;
   if (fs.existsSync(metaPath)) {
     try {
       const m = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
       if (m?.mimeType) mimeType = String(m.mimeType);
       if (m?.filename) filename = String(m.filename);
+      if (m?.ownerKey) ownerKey = normalizeOwnerKey(m.ownerKey);
     } catch {
       // ignore
     }
   }
-  return { mediaId, mimeType, filename, buffer: fs.readFileSync(binPath) };
+  return { mediaId, mimeType, filename, buffer: fs.readFileSync(binPath), ownerKey };
 }
 
 export async function loadMediaBatch(
   mode: WorkspaceMode,
   mediaIds: string[],
+  requiredOwnerKey?: string,
 ): Promise<Record<string, { mimeType: string; filename: string; dataBase64: string }>> {
   const uniqueIds = Array.from(new Set(mediaIds.filter((id) => FILE_ID_RE.test(id))));
   const out: Record<string, { mimeType: string; filename: string; dataBase64: string }> = {};
   if (uniqueIds.length === 0) return out;
+  const scopedOwner = requiredOwnerKey ? normalizeOwnerKey(requiredOwnerKey) : null;
 
   if (mode === 'real' && HAS_DATABASE) {
     await initStorage();
     const sql = getSql();
-    const rows = (await sql`SELECT media_id, mime_type, filename, encode(data, 'base64') AS data_b64
-                            FROM app_media WHERE media_id = ANY(${uniqueIds})`) as Record<string, any>[];
+    const rows = (scopedOwner
+      ? await sql`SELECT media_id, mime_type, filename, encode(data, 'base64') AS data_b64
+                  FROM app_media
+                  WHERE media_id = ANY(${uniqueIds}) AND COALESCE(owner_key, 'owner_admin') = ${scopedOwner}`
+      : await sql`SELECT media_id, mime_type, filename, encode(data, 'base64') AS data_b64
+                  FROM app_media
+                  WHERE media_id = ANY(${uniqueIds})`) as Record<string, any>[];
     for (const row of rows) {
       if (typeof row.data_b64 === 'string') {
         out[String(row.media_id)] = {
@@ -474,7 +1020,7 @@ export async function loadMediaBatch(
 
   for (const id of uniqueIds) {
     const rec = await loadMediaItem(mode, id);
-    if (rec) {
+    if (rec && (!scopedOwner || rec.ownerKey === scopedOwner)) {
       out[id] = {
         mimeType: rec.mimeType,
         filename: rec.filename,
@@ -908,7 +1454,7 @@ export function sanitizeExamForStudent(
  * Computes all KPIs and statistical charts dynamically from stored data.
  * Pending count = sum over every assignment of (recipients who have NOT submitted).
  */
-export function computeDashboardStats(ws: WorkspaceData): DashboardStats {
+export function computeDashboardStats(ws: TenantDataSlice): DashboardStats {
   const submittedSubs = ws.submissions.filter((s) => s.status === 'submitted');
   const inProgressSubs = ws.submissions.filter((s) => s.status === 'in_progress');
 
@@ -1044,7 +1590,7 @@ export function canStudentSeeSolutions(assignment: Assignment, submission: Submi
   return submission.publishedToParent;
 }
 
-export function resolveAssignmentExam(ws: WorkspaceData, assignment: Assignment | undefined): Exam | undefined {
+export function resolveAssignmentExam(ws: TenantDataSlice, assignment: Assignment | undefined): Exam | undefined {
   if (!assignment) return undefined;
   if (assignment.examSnapshot) return assignment.examSnapshot;
   return ws.exams.find((e) => e.id === assignment.examId);

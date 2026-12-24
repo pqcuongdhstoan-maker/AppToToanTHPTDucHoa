@@ -45,8 +45,13 @@ import {
   canStudentSeeSolutions,
   collectStudentAllowedMediaIds,
   computeDashboardStats,
+  ensureTeacherTenantSpace,
   enterRealWorkspaceContext,
+  findStudentOrParentForLogin,
   flushRealWorkspaceContext,
+  getAllTakenLoginUsernames,
+  getStaffOwnerKey,
+  getTenantWorkspace,
   getWorkspace,
   gradeSubmission,
   HAS_DATABASE,
@@ -54,11 +59,13 @@ import {
   IS_EPHEMERAL_STORAGE,
   loadMediaBatch,
   loadMediaItem,
-  loadPdfBytes,
+  loadPdfRecord,
   loadRealWorkspaceContext,
+  OWNER_ADMIN_KEY,
   persistIfReal,
   resetDemoWorkspace,
   resolveAssignmentExam,
+  resolveSessionOwnerKey,
   round2,
   sanitizeExamForStudent,
   saveMediaBatch,
@@ -66,6 +73,7 @@ import {
   savePdfBytes,
   STORAGE_BACKEND,
   validateExamPublishable,
+  type TenantDataSlice,
 } from './server/store.ts';
 
 interface AuthedRequest extends Request {
@@ -191,18 +199,43 @@ function getClientIp(req: Request): string {
   return req.socket.remoteAddress || 'unknown';
 }
 
-function generateUniqueStudentCode(existingCodes: Set<string>, className: string): string {
+function buildStudentCodePrefix(ownerKey: string, teacherUsername?: string): string {
+  if (ownerKey === OWNER_ADMIN_KEY) return 'TC';
+  const cleanUser = removeDiacritics(teacherUsername || ownerKey)
+    .replace(/[^a-z0-9]/g, '')
+    .toUpperCase()
+    .slice(0, 4);
+  return cleanUser || 'GV';
+}
+
+function generateUniqueStudentCode(
+  takenUsernames: Set<string>,
+  className: string,
+  prefix = 'TC',
+): string {
   const cleanClass = removeDiacritics(className).replace(/[^a-z0-9]/g, '').toUpperCase().slice(0, 6) || 'HS';
   let seq = 1;
   while (seq < 99999) {
-    const candidate = `TC${cleanClass}-${String(seq).padStart(4, '0')}`;
-    if (!existingCodes.has(candidate.toUpperCase())) {
-      existingCodes.add(candidate.toUpperCase());
+    const candidate = `${prefix}${cleanClass}-${String(seq).padStart(4, '0')}`;
+    const lower = candidate.toLowerCase();
+    if (!takenUsernames.has(lower) && !takenUsernames.has(`ph.${lower}`)) {
+      takenUsernames.add(lower);
+      takenUsernames.add(`ph.${lower}`);
       return candidate;
     }
     seq += 1;
   }
-  return `TC${cleanClass}-${Date.now().toString().slice(-5)}`;
+  const fallback = `${prefix}${cleanClass}-${Date.now().toString().slice(-5)}`;
+  takenUsernames.add(fallback.toLowerCase());
+  takenUsernames.add(`ph.${fallback.toLowerCase()}`);
+  return fallback;
+}
+
+function getRequestTenant(req: AuthedRequest): { ownerKey: string; tws: TenantDataSlice } {
+  const session = req.session!;
+  const ownerKey = resolveSessionOwnerKey(session);
+  const tws = getTenantWorkspace(session.mode, ownerKey);
+  return { ownerKey, tws };
 }
 
 export async function createApiApp(): Promise<Express> {
@@ -222,8 +255,15 @@ export async function createApiApp(): Promise<Express> {
     });
   });
 
-  // In database mode, load a fresh request-isolated real workspace snapshot from Postgres
-  // and atomically flush only modified keys/submissions before sending the HTTP response.
+  // Prevent browser/proxy HTTP cache from leaking one teacher's responses to another account on the same machine.
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
+
+  // In database mode, load a fresh request-isolated tenant snapshot from Postgres
+  // and atomically flush only modified keys/submissions for that authenticated tenant.
   app.use('/api', (req, res, next) => {
     if (
       !HAS_DATABASE ||
@@ -258,7 +298,13 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
 
-    loadRealWorkspaceContext()
+    // Determine minimal Postgres scope strictly from verified HMAC session identity
+    const scopeOwnerKey: string | null =
+      !tokenPayload || tokenPayload.mode === 'demo'
+        ? null
+        : resolveSessionOwnerKey(tokenPayload);
+
+    loadRealWorkspaceContext(scopeOwnerKey)
       .then((ctx) => {
         const origJson = res.json.bind(res);
         const origSend = res.send.bind(res);
@@ -358,6 +404,7 @@ export async function createApiApp(): Promise<Express> {
       role: 'teacher',
       mode: 'real',
       username: realWs.teacher.username,
+      ownerKey: OWNER_ADMIN_KEY,
       isAdmin: true,
     });
 
@@ -375,7 +422,7 @@ export async function createApiApp(): Promise<Express> {
   // =========================================================================
   // AUTHENTICATION (Auto-detect role from account, never user-selectable)
   // =========================================================================
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const rawUser = String(req.body?.username || '').trim().toLowerCase();
     const rawSecret = String(req.body?.secret || '').trim();
     const requestedMode = req.body?.mode === 'demo' ? 'demo' : 'real';
@@ -417,6 +464,7 @@ export async function createApiApp(): Promise<Express> {
             role: 'teacher',
             mode,
             username: ws.teacher.username,
+            ownerKey: OWNER_ADMIN_KEY,
             isAdmin: true,
           });
           res.json({
@@ -432,7 +480,7 @@ export async function createApiApp(): Promise<Express> {
         }
       }
 
-      // 1b. Check Staff Teacher accounts (issued by admin with feature permissions)
+      // 1b. Check Staff Teacher accounts (issued by admin with feature permissions + isolated workspace)
       const staff = (ws.staffTeachers || []).find((t) => t.username.toLowerCase() === rawUser);
       if (staff) {
         if (staff.locked) {
@@ -442,10 +490,12 @@ export async function createApiApp(): Promise<Express> {
         const staffHash = ws.staffCredentials?.[staff.id];
         if (verifySecret(rawSecret, staffHash)) {
           clearFailedLogin(rateKey);
+          const ownerKey = getStaffOwnerKey(staff.id);
           const { token } = signSessionToken({
             role: 'teacher',
             mode,
             username: staff.username,
+            ownerKey,
             teacherId: staff.id,
             isAdmin: false,
           });
@@ -463,63 +513,62 @@ export async function createApiApp(): Promise<Express> {
         }
       }
 
-      // 2. Check Student account
-      const stu = ws.students.find((s) => s.studentUsername.toLowerCase() === rawUser);
-      if (stu) {
-        if (stu.studentLocked) {
-          res.status(403).json({ error: 'Tài khoản học sinh này đang bị giáo viên tạm khóa.' });
-          return;
-        }
-        const cred = ws.credentials[stu.id];
-        if (verifySecret(rawSecret, cred?.studentHash)) {
-          clearFailedLogin(rateKey);
-          const { token } = signSessionToken({
-            role: 'student',
-            mode,
-            username: stu.studentUsername,
-            studentId: stu.id,
-          });
-          res.json({
-            token,
-            role: 'student',
-            mode,
-            username: stu.studentUsername,
-            displayName: stu.fullName,
-            studentId: stu.id,
-            classId: stu.classId,
-            studentName: stu.fullName,
-          });
-          return;
-        }
-      }
-
-      // 3. Check Parent account (prefix ph.)
-      const parStu = ws.students.find((s) => s.parentUsername.toLowerCase() === rawUser);
-      if (parStu) {
-        if (parStu.parentLocked) {
-          res.status(403).json({ error: 'Tài khoản phụ huynh này đang bị giáo viên tạm khóa.' });
-          return;
-        }
-        const cred = ws.credentials[parStu.id];
-        if (verifySecret(rawSecret, cred?.parentHash)) {
-          clearFailedLogin(rateKey);
-          const { token } = signSessionToken({
-            role: 'parent',
-            mode,
-            username: parStu.parentUsername,
-            studentId: parStu.id,
-          });
-          res.json({
-            token,
-            role: 'parent',
-            mode,
-            username: parStu.parentUsername,
-            displayName: parStu.parentName || `Phụ huynh em ${parStu.fullName}`,
-            studentId: parStu.id,
-            classId: parStu.classId,
-            studentName: parStu.fullName,
-          });
-          return;
+      // 2 & 3. Check Student and Parent accounts across Admin & all Staff Teacher isolated workspaces
+      const match = await findStudentOrParentForLogin(mode, rawUser);
+      if (match) {
+        const { ownerKey, role, student, cred } = match;
+        if (role === 'student') {
+          if (student.studentLocked) {
+            res.status(403).json({ error: 'Tài khoản học sinh này đang bị giáo viên tạm khóa.' });
+            return;
+          }
+          if (verifySecret(rawSecret, cred?.studentHash)) {
+            clearFailedLogin(rateKey);
+            const { token } = signSessionToken({
+              role: 'student',
+              mode,
+              username: student.studentUsername,
+              ownerKey,
+              studentId: student.id,
+            });
+            res.json({
+              token,
+              role: 'student',
+              mode,
+              username: student.studentUsername,
+              displayName: student.fullName,
+              studentId: student.id,
+              classId: student.classId,
+              studentName: student.fullName,
+            });
+            return;
+          }
+        } else {
+          if (student.parentLocked) {
+            res.status(403).json({ error: 'Tài khoản phụ huynh này đang bị giáo viên tạm khóa.' });
+            return;
+          }
+          if (verifySecret(rawSecret, cred?.parentHash)) {
+            clearFailedLogin(rateKey);
+            const { token } = signSessionToken({
+              role: 'parent',
+              mode,
+              username: student.parentUsername,
+              ownerKey,
+              studentId: student.id,
+            });
+            res.json({
+              token,
+              role: 'parent',
+              mode,
+              username: student.parentUsername,
+              displayName: student.parentName || `Phụ huynh em ${student.fullName}`,
+              studentId: student.id,
+              classId: student.classId,
+              studentName: student.fullName,
+            });
+            return;
+          }
         }
       }
     }
@@ -543,6 +592,7 @@ export async function createApiApp(): Promise<Express> {
         role: 'teacher',
         mode: 'demo',
         username: demoWs.teacher.username,
+        ownerKey: OWNER_ADMIN_KEY,
         isAdmin: true,
       });
       res.json({
@@ -561,6 +611,7 @@ export async function createApiApp(): Promise<Express> {
         role: 'student',
         mode: 'demo',
         username: primaryStudent.studentUsername,
+        ownerKey: OWNER_ADMIN_KEY,
         studentId: primaryStudent.id,
       });
       res.json({
@@ -580,6 +631,7 @@ export async function createApiApp(): Promise<Express> {
         role: 'parent',
         mode: 'demo',
         username: primaryStudent.parentUsername,
+        ownerKey: OWNER_ADMIN_KEY,
         studentId: primaryStudent.id,
       });
       res.json({
@@ -607,19 +659,30 @@ export async function createApiApp(): Promise<Express> {
   // TEACHER: DASHBOARD & DEMO RESET
   // =========================================================================
   app.get('/api/teacher/dashboard', requirePerm('overview'), (req: AuthedRequest, res) => {
+    const resolved = resolveActiveTeacher(req, res)!;
+    const { tws } = getRequestTenant(req);
+    const stats = computeDashboardStats(tws);
     const ws = getWorkspace(req.session!.mode);
-    const stats = computeDashboardStats(ws);
+    const teacherProfile = resolved.isAdmin
+      ? {
+          username: ws.teacher.username,
+          displayName: ws.teacher.displayName,
+          email: ws.teacher.email,
+          ownerVerified: ws.teacher.ownerVerified,
+          demoEnabled: getWorkspace('real').teacher.demoEnabled,
+          cloudSyncedAt: ws.teacher.cloudSyncedAt,
+        }
+      : {
+          username: resolved.staff!.username,
+          displayName: resolved.staff!.displayName,
+          email: resolved.staff!.email,
+          ownerVerified: false,
+          demoEnabled: false,
+        };
     res.json({
       stats,
       mode: req.session!.mode,
-      teacher: {
-        username: ws.teacher.username,
-        displayName: ws.teacher.displayName,
-        email: ws.teacher.email,
-        ownerVerified: ws.teacher.ownerVerified,
-        demoEnabled: getWorkspace('real').teacher.demoEnabled,
-        cloudSyncedAt: ws.teacher.cloudSyncedAt,
-      },
+      teacher: teacherProfile,
     });
   });
 
@@ -633,10 +696,10 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
-  // TEACHER: SCHOOL YEARS & CLASSROOMS
+  // TEACHER: SCHOOL YEARS & CLASSROOMS (Strictly tenant-isolated)
   // =========================================================================
   app.get('/api/teacher/years-classes', requireAnyPerm(['years_classes', 'students', 'assignments', 'reports']), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const classroomsWithCount = ws.classrooms.map((c) => ({
       ...c,
       studentCount: ws.students.filter((s) => s.classId === c.id).length,
@@ -649,7 +712,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/years', requirePerm('years_classes'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const name = String(req.body?.name || '').trim();
     if (!name || name.length > 40) {
       res.status(400).json({ error: 'Tên năm học không hợp lệ.' });
@@ -666,7 +729,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.put('/api/teacher/years/:id', requirePerm('years_classes'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const target = ws.schoolYears.find((y) => y.id === req.params.id);
     if (!target) {
       res.status(404).json({ error: 'Không tìm thấy năm học.' });
@@ -687,7 +750,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.delete('/api/teacher/years/:id', requirePerm('years_classes'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const hasClasses = ws.classrooms.some((c) => c.schoolYearId === req.params.id);
     if (hasClasses) {
       res.status(409).json({ error: 'Không thể xóa năm học đang còn lớp học. Hãy chuyển hoặc xóa lớp trước.' });
@@ -699,7 +762,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/classes', requirePerm('years_classes'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const name = String(req.body?.name || '').trim();
     const grade = Number(req.body?.grade) as GradeLevel;
     const schoolYearId = String(req.body?.schoolYearId || '').trim();
@@ -727,7 +790,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.put('/api/teacher/classes/:id', requirePerm('years_classes'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const target = ws.classrooms.find((c) => c.id === req.params.id);
     if (!target) {
       res.status(404).json({ error: 'Không tìm thấy lớp học.' });
@@ -755,7 +818,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.delete('/api/teacher/classes/:id', requirePerm('years_classes'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     // Preserve submission history! Only remove classroom & unassign classId from students
     ws.classrooms = ws.classrooms.filter((c) => c.id !== req.params.id);
     ws.students.forEach((s) => {
@@ -782,7 +845,7 @@ export async function createApiApp(): Promise<Express> {
   };
 
   function buildSheetPlan(
-    ws: ReturnType<typeof getWorkspace>,
+    ws: TenantDataSlice,
     parsed: ReturnType<typeof parseClassSheet>,
   ): { items: SheetPlanItem[]; skipped: { rowNumber: number; reason: string }[]; error?: string } {
     const defaultYear = ws.schoolYears[ws.schoolYears.length - 1];
@@ -823,19 +886,19 @@ export async function createApiApp(): Promise<Express> {
     return { items, skipped };
   }
 
-  async function loadSheetPlan(ws: ReturnType<typeof getWorkspace>, url: string) {
+  async function loadSheetPlan(ws: TenantDataSlice, url: string) {
     const csv = await fetchSheetCsv(url);
     const parsed = parseClassSheet(csv);
     return { parsed, plan: buildSheetPlan(ws, parsed) };
   }
 
   app.get('/api/teacher/sheet-sync/config', requirePerm('years_classes'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     res.json({ config: ws.sheetConfig || null });
   });
 
   app.put('/api/teacher/sheet-sync/config', requirePerm('years_classes'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const url = String(req.body?.url || '').trim();
     if (!url) {
       ws.sheetConfig = undefined;
@@ -855,7 +918,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/sheet-sync/preview', requirePerm('years_classes'), async (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const url = String(req.body?.url || ws.sheetConfig?.url || '').trim();
     if (!url) {
       res.status(400).json({ error: 'Chưa có đường dẫn Google Sheet.' });
@@ -881,7 +944,7 @@ export async function createApiApp(): Promise<Express> {
 
   app.post('/api/teacher/sheet-sync/sync', requirePerm('years_classes'), async (req: AuthedRequest, res) => {
     const mode = req.session!.mode;
-    const ws = getWorkspace(mode);
+    const { tws: ws } = getRequestTenant(req);
     const url = String(req.body?.url || ws.sheetConfig?.url || '').trim();
     if (!url) {
       res.status(400).json({ error: 'Chưa có đường dẫn Google Sheet.' });
@@ -927,10 +990,10 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
-  // TEACHER: STUDENTS & BULK IMPORT & ONE-TIME PIN RESET
+  // TEACHER: STUDENTS & BULK IMPORT & ONE-TIME PIN RESET (Strictly tenant-isolated)
   // =========================================================================
   app.get('/api/teacher/students', requireAnyPerm(['students', 'assignments']), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const classId = String(req.query.classId || '');
     const search = removeDiacritics(String(req.query.q || '').trim());
 
@@ -953,8 +1016,8 @@ export async function createApiApp(): Promise<Express> {
     res.json({ students: list });
   });
 
-  app.post('/api/teacher/students', requirePerm('students'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+  app.post('/api/teacher/students', requirePerm('students'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const fullName = String(req.body?.fullName || '').trim();
     const classId = String(req.body?.classId || '').trim();
     const parentName = String(req.body?.parentName || '').trim();
@@ -971,15 +1034,22 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
 
-    const existingCodes = new Set(ws.students.map((s) => s.code.toUpperCase()));
+    const takenUsernames = await getAllTakenLoginUsernames(req.session!.mode);
+    const ownCodes = new Set(ws.students.map((s) => s.code.toUpperCase()));
+    const codePrefix = buildStudentCodePrefix(ownerKey, req.session!.username);
     let code = requestedCode;
     if (code) {
-      if (existingCodes.has(code)) {
+      const stuLower = code.toLowerCase();
+      if (ownCodes.has(code)) {
         res.status(409).json({ error: `Mã học sinh "${code}" đã tồn tại.` });
         return;
       }
+      if (takenUsernames.has(stuLower) || takenUsernames.has(`ph.${stuLower}`)) {
+        res.status(409).json({ error: `Mã học sinh "${code}" không khả dụng trên hệ thống. Vui lòng chọn mã khác hoặc để trống để hệ thống tự sinh.` });
+        return;
+      }
     } else {
-      code = generateUniqueStudentCode(existingCodes, classroom.name);
+      code = generateUniqueStudentCode(takenUsernames, classroom.name, codePrefix);
     }
 
     const studentUsername = code.toLowerCase();
@@ -1019,8 +1089,8 @@ export async function createApiApp(): Promise<Express> {
     });
   });
 
-  app.post('/api/teacher/students/import', requirePerm('students'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+  app.post('/api/teacher/students/import', requirePerm('students'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
     const defaultClassId = String(req.body?.defaultClassId || '').trim();
 
@@ -1029,7 +1099,9 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
 
-    const existingCodes = new Set(ws.students.map((s) => s.code.toUpperCase()));
+    const takenUsernames = await getAllTakenLoginUsernames(req.session!.mode);
+    const ownCodes = new Set(ws.students.map((s) => s.code.toUpperCase()));
+    const codePrefix = buildStudentCodePrefix(ownerKey, req.session!.username);
     const created: { student: StudentRecord; studentPin: string; parentPin: string }[] = [];
     const errors: { row: number; reason: string }[] = [];
 
@@ -1059,13 +1131,17 @@ export async function createApiApp(): Promise<Express> {
 
       let code = rawCode;
       if (code) {
-        if (existingCodes.has(code)) {
-          errors.push({ row: index + 1, reason: `Trùng mã học sinh "${code}"` });
+        const lower = code.toLowerCase();
+        if (ownCodes.has(code) || takenUsernames.has(lower) || takenUsernames.has(`ph.${lower}`)) {
+          errors.push({ row: index + 1, reason: `Mã học sinh "${code}" bị trùng hoặc không khả dụng` });
           return;
         }
-        existingCodes.add(code);
+        ownCodes.add(code);
+        takenUsernames.add(lower);
+        takenUsernames.add(`ph.${lower}`);
       } else {
-        code = generateUniqueStudentCode(existingCodes, classroom.name);
+        code = generateUniqueStudentCode(takenUsernames, classroom.name, codePrefix);
+        ownCodes.add(code);
       }
 
       const studentUsername = code.toLowerCase();
@@ -1100,14 +1176,21 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.put('/api/teacher/students/:id', requirePerm('students'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const target = ws.students.find((s) => s.id === req.params.id);
     if (!target) {
       res.status(404).json({ error: 'Không tìm thấy học sinh.' });
       return;
     }
     if (req.body?.fullName) target.fullName = String(req.body.fullName).trim();
-    if (req.body?.classId !== undefined) target.classId = String(req.body.classId).trim();
+    if (req.body?.classId !== undefined) {
+      const nextClassId = String(req.body.classId).trim();
+      if (nextClassId && !ws.classrooms.some((c) => c.id === nextClassId)) {
+        res.status(400).json({ error: 'Lớp học không thuộc phạm vi tài khoản của bạn.' });
+        return;
+      }
+      target.classId = nextClassId;
+    }
     if (req.body?.parentName !== undefined) target.parentName = String(req.body.parentName).trim();
     if (req.body?.parentPhone !== undefined) target.parentPhone = String(req.body.parentPhone).trim();
     persistIfReal(req.session!.mode);
@@ -1115,7 +1198,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.delete('/api/teacher/students/:id', requirePerm('students'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     ws.students = ws.students.filter((s) => s.id !== req.params.id);
     delete ws.credentials[req.params.id];
     persistIfReal(req.session!.mode);
@@ -1123,7 +1206,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/students/:id/reset-pin', requirePerm('students'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const target = ws.students.find((s) => s.id === req.params.id);
     if (!target) {
       res.status(404).json({ error: 'Không tìm thấy học sinh.' });
@@ -1154,7 +1237,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/students/:id/toggle-lock', requirePerm('students'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const target = ws.students.find((s) => s.id === req.params.id);
     if (!target) {
       res.status(404).json({ error: 'Không tìm thấy học sinh.' });
@@ -1171,10 +1254,10 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
-  // TEACHER: EXAMS & PRIVATE PDF UPLOAD / STUDENT VERSION GENERATION
+  // TEACHER: EXAMS & PRIVATE PDF UPLOAD / STUDENT VERSION GENERATION (Strictly tenant-isolated)
   // =========================================================================
   app.get('/api/teacher/exams', requireAnyPerm(['exams', 'assignments']), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     // Attach completion stats per exam so teacher can filter exams by student completion status!
     const enriched = ws.exams.map((exam) => {
       const relatedAssignments = ws.assignments.filter((a) => a.examId === exam.id);
@@ -1204,7 +1287,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/exams', requirePerm('exams'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const body = req.body || {};
     const title = String(body.title || '').trim();
     if (!title) {
@@ -1282,7 +1365,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.put('/api/teacher/exams/:id', requirePerm('exams'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const idx = ws.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Không tìm thấy đề bài.' });
@@ -1374,14 +1457,14 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.delete('/api/teacher/exams/:id', requirePerm('exams'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     ws.exams = ws.exams.filter((e) => e.id !== req.params.id);
     persistIfReal(req.session!.mode);
     res.json({ ok: true });
   });
 
   // =========================================================================
-  // STANDALONE GEOMETRY DRAWING LIBRARY (Teacher-only, owner-isolated, never exposed to students)
+  // STANDALONE GEOMETRY DRAWING LIBRARY (Teacher-only, strictly tenant-isolated, never exposed to students)
   // =========================================================================
   const validateDrawingScenePayload = (rawScene: unknown): { ok: true; scene: any } | { ok: false; error: string } => {
     if (!rawScene || typeof rawScene !== 'object') {
@@ -1401,18 +1484,19 @@ export async function createApiApp(): Promise<Express> {
     return { ok: true, scene: sc };
   };
 
-  const getDrawingOwnerKey = (session: TokenPayload): string =>
-    session.teacherId ? `staff_${session.teacherId}` : 'owner_admin';
-
   app.get('/api/teacher/drawings', requirePerm('exams'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
-    const ownerKey = getDrawingOwnerKey(req.session!);
-    const list = Array.isArray(ws.drawings) ? ws.drawings : [];
-    res.json({ drawings: list.filter((d: any) => d?.ownerKey === ownerKey) });
+    const { ownerKey, tws } = getRequestTenant(req);
+    const list = Array.isArray(tws.drawings) ? tws.drawings : [];
+    res.json({
+      drawings: list.filter((d: any) =>
+        ownerKey === OWNER_ADMIN_KEY ? !d?.ownerKey || d.ownerKey === OWNER_ADMIN_KEY : d?.ownerKey === ownerKey,
+      ),
+    });
   });
 
   app.post('/api/teacher/drawings', requirePerm('exams'), (req: AuthedRequest, res) => {
     const ws = getWorkspace(req.session!.mode);
+    const { ownerKey, tws } = getRequestTenant(req);
     const title = String(req.body?.title || '').trim().slice(0, 120);
     if (!title) {
       res.status(400).json({ error: 'Vui lòng nhập tên bản vẽ.' });
@@ -1431,28 +1515,29 @@ export async function createApiApp(): Promise<Express> {
       id: generateId('drw'),
       title,
       version: 1,
-      ownerKey: getDrawingOwnerKey(req.session!),
+      ownerKey,
       ownerName,
       createdAt: now,
       updatedAt: now,
       scene: checked.scene,
     };
-    if (!Array.isArray(ws.drawings)) ws.drawings = [];
-    ws.drawings.unshift(record);
+    if (!Array.isArray(tws.drawings)) tws.drawings = [];
+    tws.drawings.unshift(record);
     persistIfReal(req.session!.mode);
     res.status(201).json(record);
   });
 
   app.put('/api/teacher/drawings/:id', requirePerm('exams'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
-    const list = Array.isArray(ws.drawings) ? ws.drawings : [];
+    const { ownerKey, tws } = getRequestTenant(req);
+    const list = Array.isArray(tws.drawings) ? tws.drawings : [];
     const idx = list.findIndex((d: any) => d?.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Không tìm thấy bản vẽ.' });
       return;
     }
     const existing = list[idx];
-    if (existing.ownerKey !== getDrawingOwnerKey(req.session!)) {
+    const isOwner = ownerKey === OWNER_ADMIN_KEY ? !existing.ownerKey || existing.ownerKey === OWNER_ADMIN_KEY : existing.ownerKey === ownerKey;
+    if (!isOwner) {
       res.status(403).json({ error: 'Bạn không có quyền ghi đè bản vẽ của giáo viên khác.' });
       return;
     }
@@ -1470,29 +1555,30 @@ export async function createApiApp(): Promise<Express> {
       scene: checked.scene,
     };
     list[idx] = updated;
-    ws.drawings = list;
+    tws.drawings = list;
     persistIfReal(req.session!.mode);
     res.json(updated);
   });
 
   app.delete('/api/teacher/drawings/:id', requirePerm('exams'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
-    const list = Array.isArray(ws.drawings) ? ws.drawings : [];
+    const { ownerKey, tws } = getRequestTenant(req);
+    const list = Array.isArray(tws.drawings) ? tws.drawings : [];
     const existing = list.find((d: any) => d?.id === req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Không tìm thấy bản vẽ.' });
       return;
     }
-    if (existing.ownerKey !== getDrawingOwnerKey(req.session!)) {
+    const isOwner = ownerKey === OWNER_ADMIN_KEY ? !existing.ownerKey || existing.ownerKey === OWNER_ADMIN_KEY : existing.ownerKey === ownerKey;
+    if (!isOwner) {
       res.status(403).json({ error: 'Bạn không có quyền xóa bản vẽ của giáo viên khác.' });
       return;
     }
-    ws.drawings = list.filter((d: any) => d?.id !== req.params.id);
+    tws.drawings = list.filter((d: any) => d?.id !== req.params.id);
     persistIfReal(req.session!.mode);
     res.json({ ok: true });
   });
 
-  // Upload Original PDF (Private storage, teacher-only)
+  // Upload Original PDF (Private storage, strictly tenant-owned)
   app.post('/api/teacher/pdfs/upload', requirePerm('exams'), upload.single('file'), async (req: AuthedRequest, res) => {
     try {
       if (!req.file || !req.file.buffer) {
@@ -1506,10 +1592,11 @@ export async function createApiApp(): Promise<Express> {
         return;
       }
 
+      const ownerKey = resolveSessionOwnerKey(req.session!);
       const pdfDoc = await PDFDocument.load(req.file.buffer, { ignoreEncryption: true });
       const pageCount = pdfDoc.getPageCount();
       const fileId = generateId('pdf_orig');
-      const saved = await savePdfBytes(req.session!.mode, fileId, req.file.buffer);
+      const saved = await savePdfBytes(req.session!.mode, fileId, req.file.buffer, ownerKey);
       if (!saved) {
         res.status(400).json({ error: 'Mã tệp không hợp lệ.' });
         return;
@@ -1521,7 +1608,7 @@ export async function createApiApp(): Promise<Express> {
     }
   });
 
-  // Save Cleaned / Flattened Student PDF (Hidden text permanently stripped!)
+  // Save Cleaned / Flattened Student PDF (Hidden text permanently stripped, strictly tenant-owned!)
   app.post(
     '/api/teacher/pdfs/save-student-version',
     requirePerm('exams'),
@@ -1537,10 +1624,11 @@ export async function createApiApp(): Promise<Express> {
           res.status(400).json({ error: 'Bản PDF học sinh không hợp lệ.' });
           return;
         }
+        const ownerKey = resolveSessionOwnerKey(req.session!);
         const pdfDoc = await PDFDocument.load(req.file.buffer);
         const pageCount = pdfDoc.getPageCount();
         const studentFileId = generateId('pdf_stu');
-        const saved = await savePdfBytes(req.session!.mode, studentFileId, req.file.buffer);
+        const saved = await savePdfBytes(req.session!.mode, studentFileId, req.file.buffer, ownerKey);
         if (!saved) {
           res.status(400).json({ error: 'Mã tệp không hợp lệ.' });
           return;
@@ -1553,11 +1641,12 @@ export async function createApiApp(): Promise<Express> {
     },
   );
 
-  // Authorized Private PDF Delivery
+  // Authorized Private PDF Delivery (Strict multi-tenant ownership enforcement)
   app.get('/api/pdfs/:fileId', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const session = req.session!;
-      const ws = getWorkspace(session.mode);
+      const ownerKey = resolveSessionOwnerKey(session);
+      const tws = getTenantWorkspace(session.mode, ownerKey);
       const fileId = String(req.params.fileId || '');
 
       if (session.role === 'teacher') {
@@ -1579,13 +1668,13 @@ export async function createApiApp(): Promise<Express> {
       }
 
       if (session.role === 'student') {
-        // Student may ONLY access pdfStudentFileId of an exam currently assigned to them
+        // Student may ONLY access pdfStudentFileId of an exam currently assigned to them in their teacher's workspace
         const assignedExamIds = new Set(
-          ws.assignments
+          tws.assignments
             .filter((a) => a.recipientIds.includes(session.studentId!))
             .map((a) => a.examId),
         );
-        const allowedExam = ws.exams.find(
+        const allowedExam = tws.exams.find(
           (e) => assignedExamIds.has(e.id) && e.pdfStudentFileId === fileId,
         );
         if (!allowedExam) {
@@ -1594,15 +1683,19 @@ export async function createApiApp(): Promise<Express> {
         }
       }
 
-      const pdfBuffer = await loadPdfBytes(session.mode, fileId);
-      if (!pdfBuffer) {
+      const pdfRec = await loadPdfRecord(session.mode, fileId);
+      if (!pdfRec) {
         res.status(404).json({ error: 'Không tìm thấy tệp PDF.' });
+        return;
+      }
+      if (pdfRec.ownerKey !== ownerKey) {
+        res.status(403).json({ error: 'Bạn không có quyền truy cập tệp PDF của giáo viên khác.' });
         return;
       }
 
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Cache-Control', 'private, no-store');
-      res.send(pdfBuffer);
+      res.send(pdfRec.buffer);
     } catch (err) {
       console.error('PDF delivery error:', err);
       res.status(500).json({ error: 'Không thể tải tệp PDF lúc này.' });
@@ -1651,7 +1744,7 @@ export async function createApiApp(): Promise<Express> {
     return null;
   }
 
-  function isMediaAllowedForStudent(ws: ReturnType<typeof getWorkspace>, studentId: string, mediaId: string): boolean {
+  function isMediaAllowedForStudent(ws: TenantDataSlice, studentId: string, mediaId: string): boolean {
     const ownSubHasMedia = ws.submissions.some(
       (s) =>
         s.studentId === studentId &&
@@ -1692,9 +1785,10 @@ export async function createApiApp(): Promise<Express> {
         });
         return;
       }
+      const ownerKey = resolveSessionOwnerKey(req.session!);
       const parsed = await parseWordDocxBuffer(req.file.buffer, req.file.originalname || 'de-thi.docx');
       if (parsed.mediaBlobs.length > 0) {
-        await saveMediaBatch(req.session!.mode, parsed.mediaBlobs);
+        await saveMediaBatch(req.session!.mode, parsed.mediaBlobs, ownerKey);
       }
       res.status(200).json({
         draftExam: parsed.draftExam,
@@ -1725,9 +1819,10 @@ export async function createApiApp(): Promise<Express> {
         res.status(400).json({ error: 'Chỉ hỗ trợ ảnh (PNG, JPG/JPEG, WebP) hoặc âm thanh (MP3, WAV, OGG, M4A) hợp lệ.' });
         return;
       }
+      const ownerKey = resolveSessionOwnerKey(req.session!);
       const mediaId = generateId(mimeType.startsWith('audio/') ? 'taud' : 'timg');
       const filename = String(req.file.originalname || `image.${mimeType.split('/')[1]}`).slice(0, 140);
-      const saved = await saveMediaBytes(req.session!.mode, mediaId, mimeType, filename, req.file.buffer);
+      const saved = await saveMediaBytes(req.session!.mode, mediaId, mimeType, filename, req.file.buffer, ownerKey);
       if (!saved) {
         res.status(500).json({ error: 'Không thể lưu tệp hình ảnh.' });
         return;
@@ -1762,10 +1857,11 @@ export async function createApiApp(): Promise<Express> {
         res.status(400).json({ error: 'Chỉ hỗ trợ ảnh định dạng PNG, JPG/JPEG hoặc WebP.' });
         return;
       }
+      const ownerKey = resolveSessionOwnerKey(req.session!);
       const sidSuffix = (req.session!.studentId || 'stu').replace(/[^a-zA-Z0-9]/g, '').slice(-8);
       const mediaId = generateId(`stu_${sidSuffix}`);
       const filename = String(req.file.originalname || `bai-lam.${mimeType.split('/')[1]}`).slice(0, 140);
-      const saved = await saveMediaBytes(req.session!.mode, mediaId, mimeType, filename, req.file.buffer);
+      const saved = await saveMediaBytes(req.session!.mode, mediaId, mimeType, filename, req.file.buffer, ownerKey);
       if (!saved) {
         res.status(500).json({ error: 'Không thể lưu ảnh bài làm.' });
         return;
@@ -1777,11 +1873,12 @@ export async function createApiApp(): Promise<Express> {
     }
   });
 
-  // Authorized single media binary delivery (returns exact untouched bytes!)
+  // Authorized single media binary delivery (Strict multi-tenant ownership enforcement!)
   app.get('/api/media/:mediaId', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const session = req.session!;
-      const ws = getWorkspace(session.mode);
+      const ownerKey = resolveSessionOwnerKey(session);
+      const tws = getTenantWorkspace(session.mode, ownerKey);
       const mediaId = String(req.params.mediaId || '');
 
       if (session.role === 'teacher') {
@@ -1797,7 +1894,7 @@ export async function createApiApp(): Promise<Express> {
           return;
         }
       } else if (session.role === 'student') {
-        if (!isMediaAllowedForStudent(ws, session.studentId!, mediaId)) {
+        if (!isMediaAllowedForStudent(tws, session.studentId!, mediaId)) {
           res.status(403).json({ error: 'Bạn không có quyền truy cập hình ảnh này.' });
           return;
         }
@@ -1811,10 +1908,14 @@ export async function createApiApp(): Promise<Express> {
         res.status(404).json({ error: 'Không tìm thấy tệp hình ảnh.' });
         return;
       }
+      if (rec.ownerKey !== ownerKey) {
+        res.status(403).json({ error: 'Bạn không có quyền truy cập tệp hình ảnh của giáo viên khác.' });
+        return;
+      }
 
       res.setHeader('Content-Type', rec.mimeType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('Cache-Control', 'private, no-store');
       if (rec.mimeType === 'image/svg+xml') {
         res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
       }
@@ -1825,11 +1926,12 @@ export async function createApiApp(): Promise<Express> {
     }
   });
 
-  // Authorized batch media fetch (loads all formulas & images of an exam in 1 fast SQL query!)
+  // Authorized batch media fetch (Strictly filtered by owner_key in SQL and disk!)
   app.post('/api/media/batch', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const session = req.session!;
-      const ws = getWorkspace(session.mode);
+      const ownerKey = resolveSessionOwnerKey(session);
+      const tws = getTenantWorkspace(session.mode, ownerKey);
       const rawIds: string[] = Array.isArray(req.body?.ids)
         ? req.body.ids.map(String).slice(0, 220)
         : [];
@@ -1852,13 +1954,13 @@ export async function createApiApp(): Promise<Express> {
           return;
         }
       } else if (session.role === 'student') {
-        allowedIds = rawIds.filter((id) => isMediaAllowedForStudent(ws, session.studentId!, id));
+        allowedIds = rawIds.filter((id) => isMediaAllowedForStudent(tws, session.studentId!, id));
       } else {
         res.status(403).json({ error: 'Bạn không có quyền xem tệp hình ảnh này.' });
         return;
       }
 
-      const items = await loadMediaBatch(session.mode, allowedIds);
+      const items = await loadMediaBatch(session.mode, allowedIds, ownerKey);
       res.json({ items });
     } catch (err) {
       console.error('Batch media error:', err);
@@ -1900,7 +2002,7 @@ export async function createApiApp(): Promise<Express> {
           essayCount: Math.max(0, Math.min(6, Number(body.essayCount) || 0)),
           customInstructions: String(body.customInstructions || ''),
         },
-        { apiKey: headerKey, model: headerModel },
+        { apiKey: headerKey, model: headerModel, allowEnvFallback: isAdminSession(req.session!) },
       );
       res.json(result);
     } catch (err) {
@@ -1911,10 +2013,10 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
-  // TEACHER: ASSIGNMENTS & PROGRESS & MANUAL GRADING
+  // TEACHER: ASSIGNMENTS & PROGRESS & MANUAL GRADING (Strictly tenant-isolated)
   // =========================================================================
   app.get('/api/teacher/assignments', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const items = ws.assignments.map((asg) => {
       const exam = resolveAssignmentExam(ws, asg);
       const classNames = asg.classIds
@@ -1963,7 +2065,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/assignments', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const body = req.body || {};
     const exam = ws.exams.find((e) => e.id === body.examId);
     if (!exam) {
@@ -2039,7 +2141,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.get('/api/teacher/assignments/:id/progress', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const asg = ws.assignments.find((a) => a.id === req.params.id);
     if (!asg) {
       res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
@@ -2069,7 +2171,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/assignments/:id/close', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const asg = ws.assignments.find((a) => a.id === req.params.id);
     if (!asg) {
       res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
@@ -2100,7 +2202,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/submissions/:id/grade-essay', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const sub = ws.submissions.find((s) => s.id === req.params.id);
     if (!sub) {
       res.status(404).json({ error: 'Không tìm thấy bài nộp.' });
@@ -2148,10 +2250,10 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
-  // TEACHER: PARENT REPORTS
+  // TEACHER: PARENT REPORTS (Strictly tenant-isolated)
   // =========================================================================
   app.get('/api/teacher/reports', requirePerm('reports'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const classId = String(req.query.classId || '');
     const studentId = String(req.query.studentId || '');
     const fromDate = String(req.query.fromDate || '');
@@ -2227,7 +2329,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/teacher/reports/save', requirePerm('reports'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const studentId = String(req.body?.studentId || '').trim();
     const stu = ws.students.find((s) => s.id === studentId);
     if (!stu) {
@@ -2304,7 +2406,7 @@ export async function createApiApp(): Promise<Express> {
         displayName: staff.displayName,
         email: staff.email,
         ownerVerified: false,
-        demoEnabled: realWs.teacher.demoEnabled,
+        demoEnabled: false,
         isAdmin: false,
         permissions: sanitizePermissions(staff.permissions),
       },
@@ -2332,7 +2434,7 @@ export async function createApiApp(): Promise<Express> {
           displayName: staff.displayName,
           email: staff.email,
           ownerVerified: false,
-          demoEnabled: realWs.teacher.demoEnabled,
+          demoEnabled: false,
           isAdmin: false,
           permissions: sanitizePermissions(staff.permissions),
         },
@@ -2425,7 +2527,7 @@ export async function createApiApp(): Promise<Express> {
     res.json({ teachers });
   });
 
-  app.post('/api/admin/teachers', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/teachers', requireAdmin, async (req: AuthedRequest, res) => {
     const ws = getWorkspace(req.session!.mode);
     if (!ws.staffTeachers) ws.staffTeachers = [];
     if (!ws.staffCredentials) ws.staffCredentials = {};
@@ -2450,12 +2552,8 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
 
-    const takenByAdmin = ws.teacher.username.toLowerCase() === username;
-    const takenByStaff = ws.staffTeachers.some((t) => t.username.toLowerCase() === username);
-    const takenByStudentOrParent = ws.students.some(
-      (s) => s.studentUsername.toLowerCase() === username || s.parentUsername.toLowerCase() === username,
-    );
-    if (takenByAdmin || takenByStaff || takenByStudentOrParent) {
+    const takenUsernames = await getAllTakenLoginUsernames(req.session!.mode);
+    if (takenUsernames.has(username)) {
       res.status(409).json({ error: `Tên đăng nhập "${username}" đã được sử dụng.` });
       return;
     }
@@ -2473,6 +2571,8 @@ export async function createApiApp(): Promise<Express> {
     };
     ws.staffTeachers.push(created);
     ws.staffCredentials[created.id] = hashSecret(password);
+    // Provision a brand-new, completely empty isolated workspace ONCE for this teacher (NEVER copy admin data!).
+    ensureTeacherTenantSpace(ws, getStaffOwnerKey(created.id), false);
     persistIfReal(req.session!.mode);
     res.status(201).json({ teacher: created });
   });
@@ -2541,10 +2641,10 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
-  // STUDENT ROUTES (Strictly isolated to req.session.studentId)
+  // STUDENT ROUTES (Strictly isolated to req.session.ownerKey + req.session.studentId)
   // =========================================================================
   app.get('/api/student/assignments', requireRole('student'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
     const nowMs = Date.now();
 
@@ -2621,7 +2721,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/student/assignments/:id/start', requireRole('student'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
     const asg = ws.assignments.find((a) => a.id === req.params.id && a.recipientIds.includes(sid));
     if (!asg) {
@@ -2711,7 +2811,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/student/submissions/:id/save-answer', requireRole('student'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
     const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
     if (!sub) {
@@ -2754,7 +2854,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.post('/api/student/submissions/:id/submit', requireRole('student'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
     const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
     if (!sub) {
@@ -2822,7 +2922,7 @@ export async function createApiApp(): Promise<Express> {
   });
 
   app.get('/api/student/submissions/:id/review', requireRole('student'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
     const sub = ws.submissions.find((s) => s.id === req.params.id);
     if (!sub || sub.studentId !== sid) {
@@ -2853,10 +2953,10 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
-  // PARENT ROUTES (Strictly locked to own child's published data ONLY)
+  // PARENT ROUTES (Strictly locked to own tenant + own child's published data ONLY)
   // =========================================================================
   app.get('/api/parent/overview', requireRole('parent'), (req: AuthedRequest, res) => {
-    const ws = getWorkspace(req.session!.mode);
+    const { tws: ws } = getRequestTenant(req);
     const ownStudentId = req.session!.studentId!;
 
     // Block any URL query tampering attempting to inspect another student

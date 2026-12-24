@@ -2,6 +2,7 @@ import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useSt
 import { hasTeacherPermission, type AuthSession, type DashboardStats, type Exam, type TeacherPermission } from './types';
 import { isVeHinhEnabled } from './features/ve-hinh/featureFlag';
 import { apiFetch, clearAuthToken } from './lib/api';
+import { setGeminiSettingsScope } from './lib/geminiSettings';
 import { clearMediaCache } from './lib/mediaCache';
 import { testFirestoreConnection } from './lib/firebase';
 import { LoginPage } from './components/LoginPage';
@@ -81,6 +82,30 @@ function isTeacherTabAllowed(session: AuthSession | null, tab: TeacherTab): bool
   if (tab === 'account') return true;
   if (tab === 'teachers') return session.isAdmin !== false;
   return hasTeacherPermission(session, tab);
+}
+
+function computeSessionScope(session: AuthSession | null): string | null {
+  if (!session) return null;
+  if (session.role === 'teacher') {
+    const owner = session.isAdmin === false && session.teacherId ? `staff_${session.teacherId}` : 'owner_admin';
+    return `${session.mode}:${owner}`;
+  }
+  return `${session.mode}:${session.role}:${session.studentId || session.username}`;
+}
+
+function clearTransientSessionStorage(): void {
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const k = window.sessionStorage.key(i);
+      if (k && (k.startsWith('apptotoan_') || k.startsWith('ve_hinh_'))) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => window.sessionStorage.removeItem(k));
+  } catch {
+    // ignore sessionStorage restrictions
+  }
 }
 
 function getDefaultTeacherTab(session: AuthSession | null): TeacherTab {
@@ -165,13 +190,17 @@ export default function App() {
     }
     clearAuthToken();
     clearMediaCache();
+    clearTransientSessionStorage();
+    setGeminiSettingsScope(null);
     if (isVeHinhPathname()) {
       window.history.replaceState({}, '', '/');
     }
     setPendingVeHinhRoute(false);
     setSession(null);
     setStats(null);
+    setPreselectedExamId(null);
     setEditorState(null);
+    previousTabRef.current = 'overview';
     setActiveTab('overview');
   };
 
@@ -189,6 +218,11 @@ export default function App() {
       <AppErrorBoundary>
         <LoginPage
           onLoginSuccess={(newSession) => {
+            clearMediaCache();
+            clearTransientSessionStorage();
+            setGeminiSettingsScope(computeSessionScope(newSession));
+            setStats(null);
+            setPreselectedExamId(null);
             setSession(newSession);
             const wantsVeHinh = pendingVeHinhRoute || isVeHinhPathname();
             setPendingVeHinhRoute(false);
@@ -202,7 +236,9 @@ export default function App() {
               if (isVeHinhPathname()) {
                 window.history.replaceState({}, '', '/');
               }
-              setActiveTab(newSession.role === 'teacher' ? getDefaultTeacherTab(newSession) : 'overview');
+              const defaultTab = newSession.role === 'teacher' ? getDefaultTeacherTab(newSession) : 'overview';
+              previousTabRef.current = defaultTab;
+              setActiveTab(defaultTab);
             }
             setEditorState(null);
           }}
@@ -211,18 +247,20 @@ export default function App() {
     );
   }
 
+  const portalKey = `${session.mode}:${session.role}:${session.teacherId || session.studentId || 'admin'}:${session.username}`;
+
   if (session.role === 'student') {
     return (
-      <AppErrorBoundary>
-        <StudentPortal session={session} onLogout={handleLogout} />
+      <AppErrorBoundary key={portalKey}>
+        <StudentPortal key={portalKey} session={session} onLogout={handleLogout} />
       </AppErrorBoundary>
     );
   }
 
   if (session.role === 'parent') {
     return (
-      <AppErrorBoundary>
-        <ParentPortal session={session} onLogout={handleLogout} />
+      <AppErrorBoundary key={portalKey}>
+        <ParentPortal key={portalKey} session={session} onLogout={handleLogout} />
       </AppErrorBoundary>
     );
   }
@@ -284,7 +322,7 @@ export default function App() {
     : effectiveTab;
 
   return (
-    <AppErrorBoundary>
+    <AppErrorBoundary key={portalKey}>
       {isViewingVeHinh && (
         <Suspense
           fallback={
@@ -294,13 +332,14 @@ export default function App() {
           }
         >
           <LazyVeHinhPage
+            key={`vehinh:${portalKey}`}
             onBack={leaveVeHinhWorkspace}
             hasActiveExamEditor={Boolean(editorState)}
           />
         </Suspense>
       )}
       {/* Keep TeacherLayout + any active unsaved exam editor mounted (hidden) while on /ve-hinh so drafts never get lost! */}
-      <div className={isViewingVeHinh ? 'hidden' : undefined}>
+      <div key={`shell:${portalKey}`} className={isViewingVeHinh ? 'hidden' : undefined}>
       <TeacherLayout
         session={session}
         activeTab={shellTab}

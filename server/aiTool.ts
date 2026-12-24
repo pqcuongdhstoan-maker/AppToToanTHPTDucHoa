@@ -55,6 +55,8 @@ export interface GeminiCallOptions {
   apiKey?: string;
   /** Preferred model; remaining models are tried automatically on failure. */
   model?: string;
+  /** Only primary admin may fall back to server GEMINI_API_KEY env var. */
+  allowEnvFallback?: boolean;
 }
 
 function extractReadableApiError(err: unknown): string {
@@ -142,7 +144,7 @@ export async function generateExamWithGemini(
   req: AiExamGenerateRequest,
   options: GeminiCallOptions = {},
 ): Promise<AiExamGenerateResult> {
-  const envKey = process.env.GEMINI_API_KEY;
+  const envKey = options.allowEnvFallback === false ? '' : process.env.GEMINI_API_KEY;
   const apiKey =
     options.apiKey?.trim() || (envKey && envKey !== 'MY_GEMINI_API_KEY' ? envKey : '');
   if (!apiKey) {

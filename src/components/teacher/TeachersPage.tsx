@@ -22,7 +22,7 @@ import {
 } from '../../types';
 import { apiFetch, formatVnDateTime } from '../../lib/api';
 
-const DEFAULT_NEW_PERMISSIONS: TeacherPermission[] = ['overview', 'exams', 'assignments'];
+const DEFAULT_NEW_PERMISSIONS: TeacherPermission[] = [...TEACHER_PERMISSIONS];
 
 function generateRandomPassword(length = 10): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789@#';
@@ -252,7 +252,7 @@ export const TeachersPage: React.FC = () => {
       <div className="rounded-2xl bg-indigo-50/70 border border-indigo-200/80 px-4 py-3 text-xs sm:text-sm text-indigo-950 flex items-start gap-2.5">
         <ShieldCheck className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
         <div>
-          <strong>Chỉ quản trị viên mới thấy mục này.</strong> Giáo viên được cấp tài khoản chỉ nhìn thấy và sử dụng đúng những tính năng bạn tích chọn (luôn có mục <em>Tài khoản</em> để tự đổi mật khẩu). Khi bạn sửa quyền hoặc khóa tài khoản, thay đổi có hiệu lực ngay lập tức trên máy chủ.
+          <strong>Chỉ quản trị viên mới thấy mục này.</strong> Mỗi tài khoản giáo viên mới được khởi tạo một <strong>không gian dữ liệu hoàn toàn trống và độc lập riêng</strong> (0 lớp học, 0 học sinh, 0 đề thi, 0 bài tập, không dùng chung dữ liệu hay API Key với quản trị viên và giáo viên khác). Giáo viên chỉ dùng đúng các tính năng được tích chọn và luôn có mục <em>Tài khoản</em> để tự đổi mật khẩu.
         </div>
       </div>
 
@@ -656,7 +656,7 @@ export const TeachersPage: React.FC = () => {
           <div className="w-full max-w-md rounded-[24px] bg-white shadow-2xl p-6 space-y-4">
             <h3 className="text-lg font-extrabold text-slate-900">Xác nhận xóa tài khoản</h3>
             <p className="text-sm text-slate-600">
-              Bạn có chắc muốn xóa tài khoản giáo viên <strong className="text-slate-900">{deleteTarget.displayName}</strong> (<code className="font-mono">{deleteTarget.username}</code>)? Dữ liệu lớp, học sinh và đề bài trong hệ thống không bị ảnh hưởng.
+              Bạn có chắc muốn xóa tài khoản giáo viên <strong className="text-slate-900">{deleteTarget.displayName}</strong> (<code className="font-mono">{deleteTarget.username}</code>)? Tài khoản này sẽ không thể đăng nhập nữa; dữ liệu của quản trị viên và các giáo viên khác không bị ảnh hưởng.
             </p>
             <div className="flex justify-end gap-2">
               <button

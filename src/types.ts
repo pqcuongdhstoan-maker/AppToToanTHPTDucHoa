@@ -24,7 +24,7 @@ export const TEACHER_PERMISSION_META: TeacherPermissionMeta[] = [
   { id: 'overview', label: 'Tổng quan', description: 'Xem thống kê và biểu đồ tổng hợp lớp học.' },
   { id: 'years_classes', label: 'Năm học & Lớp', description: 'Quản lý năm học, lớp học và đồng bộ Google Sheet.' },
   { id: 'students', label: 'Học sinh', description: 'Xem, thêm/sửa/xóa, nhập Excel, cấp PIN và khóa HS/PH.' },
-  { id: 'exams', label: 'Đề bài', description: 'Xem, soạn đề thủ công, nạp đề Word/PDF và quản lý kho đề.' },
+  { id: 'exams', label: 'Tạo đề kiểm tra', description: 'Xem, soạn đề thủ công, nạp đề Word/PDF và quản lý kho đề.' },
   { id: 'ai_tool', label: 'Soạn đề bằng AI', description: 'Dùng công cụ Gemini AI soạn đề và nhập API key.' },
   { id: 'assignments', label: 'Giao bài & Chấm bài', description: 'Giao đề, theo dõi tiến độ, đóng đợt và chấm tự luận.' },
   { id: 'reports', label: 'Báo cáo phụ huynh', description: 'Xem, viết nhận xét và công bố phiếu báo cáo.' },

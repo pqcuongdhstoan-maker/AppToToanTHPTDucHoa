@@ -19,16 +19,19 @@ export interface StoredCredentials {
   parentHash: PasswordHash;
 }
 
-export interface WorkspaceData {
-  teacher: {
-    username: string;
-    displayName: string;
-    email: string;
-    passwordHash: PasswordHash | null;
-    ownerVerified: boolean;
-    demoEnabled: boolean;
-    cloudSyncedAt?: string;
-  };
+export const OWNER_ADMIN_KEY = 'owner_admin';
+
+export function getStaffOwnerKey(teacherId: string): string {
+  return `staff_${teacherId}`;
+}
+
+export interface SheetSyncConfig {
+  url: string;
+  lastSyncedAt?: string;
+  lastSyncSummary?: string;
+}
+
+export interface TenantDataSlice {
   schoolYears: SchoolYear[];
   classrooms: Classroom[];
   students: StudentRecord[];
@@ -38,13 +41,46 @@ export interface WorkspaceData {
   submissions: Submission[];
   parentReports: ParentReport[];
   drawings?: any[];
+  sheetConfig?: SheetSyncConfig;
+}
+
+export interface TeacherTenantSpace extends TenantDataSlice {
+  ownerKey: string;
+  initializedAt: string;
+  drawings: any[];
+}
+
+export function createEmptyTenantSpace(ownerKey: string, initializedAt = new Date().toISOString()): TeacherTenantSpace {
+  return {
+    ownerKey,
+    initializedAt,
+    schoolYears: [],
+    classrooms: [],
+    students: [],
+    credentials: {},
+    exams: [],
+    assignments: [],
+    submissions: [],
+    parentReports: [],
+    drawings: [],
+    sheetConfig: undefined,
+  };
+}
+
+export interface WorkspaceData extends TenantDataSlice {
+  teacher: {
+    username: string;
+    displayName: string;
+    email: string;
+    passwordHash: PasswordHash | null;
+    ownerVerified: boolean;
+    demoEnabled: boolean;
+    cloudSyncedAt?: string;
+  };
   staffTeachers?: StaffTeacherAccount[];
   staffCredentials?: Record<string, PasswordHash>; // keyed by staffTeacher.id
-  sheetConfig?: {
-    url: string;
-    lastSyncedAt?: string;
-    lastSyncSummary?: string;
-  };
+  /** Strictly isolated per-teacher workspaces keyed by ownerKey (e.g. 'staff_tch_...') */
+  teacherWorkspaces?: Record<string, TeacherTenantSpace>;
 }
 
 // Completely synthetic Vietnamese student & parent names (never copied from screenshots)
@@ -466,8 +502,10 @@ export function buildDemoWorkspace(): WorkspaceData {
     assignments,
     submissions: [],
     parentReports: [],
+    drawings: [],
     staffTeachers: [],
     staffCredentials: {},
+    teacherWorkspaces: {},
   };
 }
 
@@ -491,7 +529,9 @@ export function buildEmptyRealWorkspace(): WorkspaceData {
     assignments: [],
     submissions: [],
     parentReports: [],
+    drawings: [],
     staffTeachers: [],
     staffCredentials: {},
+    teacherWorkspaces: {},
   };
 }

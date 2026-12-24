@@ -3,6 +3,7 @@ import { CheckCircle2, FileText, Loader2, ShieldCheck, Undo2, X } from 'lucide-r
 import type { Exam, ExamMediaItem, Question } from '../../../types';
 import type { DrawingScene } from '../types';
 import { apiFetch, removeDiacritics } from '../../../lib/api';
+import { getActiveStorageScope } from '../../../lib/geminiSettings';
 import { uploadTeacherImageFile } from '../../../lib/mediaCache';
 import { makeNewOccurrenceId } from '../../../components/exams/ImageAttachmentTools';
 import { generateCleanSvgString, renderSceneToPngBlob, type ExportOptions } from '../engine/exportEngine';
@@ -37,7 +38,10 @@ interface InsertIntoExamModalProps {
   onInserted?: (summary: string) => void;
 }
 
-const LAST_TARGET_KEY = 'apptotoan_ve_hinh_last_insert_target';
+function getScopedLastTargetKey(): string | null {
+  const scope = getActiveStorageScope();
+  return scope ? `apptotoan_ve_hinh_last_insert_target::${scope}` : null;
+}
 
 function formatSectionLabel(q: Question): string {
   if (q.sectionKey) return `Phần ${q.sectionKey}`;
@@ -99,7 +103,8 @@ export const InsertIntoExamModal: React.FC<InsertIntoExamModalProps> = ({
 
         // Suggest previously used target (without auto-inserting!)
         try {
-          const saved = JSON.parse(window.sessionStorage.getItem(LAST_TARGET_KEY) || 'null');
+          const tKey = getScopedLastTargetKey();
+          const saved = tKey ? JSON.parse(window.sessionStorage.getItem(tKey) || 'null') : null;
           if (saved?.examId && editable.some((e) => e.id === saved.examId)) {
             setSuggestedNote(`Gợi ý vị trí gần nhất: ${saved.label}`);
           }
@@ -296,10 +301,13 @@ export const InsertIntoExamModal: React.FC<InsertIntoExamModalProps> = ({
           body: JSON.stringify(updatedExam),
         });
         try {
-          window.sessionStorage.setItem(
-            LAST_TARGET_KEY,
-            JSON.stringify({ examId: updatedExam.id, label: destinationSummary }),
-          );
+          const tKey = getScopedLastTargetKey();
+          if (tKey) {
+            window.sessionStorage.setItem(
+              tKey,
+              JSON.stringify({ examId: updatedExam.id, label: destinationSummary }),
+            );
+          }
         } catch {
           // ignore
         }

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Download, FolderOpen, Loader2, Save, Trash2, Upload, X } from 'lucide-react';
 import type { DrawingScene, SavedDrawingRecord } from '../types';
 import { apiFetch, formatVnDateTime } from '../../../lib/api';
+import { getActiveStorageScope } from '../../../lib/geminiSettings';
 import { triggerFileDownload } from '../engine/exportEngine';
 
 interface SaveLoadModalProps {
@@ -14,11 +15,17 @@ interface SaveLoadModalProps {
   onLoaded: (record: SavedDrawingRecord) => void;
 }
 
-const LOCAL_FALLBACK_KEY = 'apptotoan_ve_hinh_local_drawings_v1';
+function getScopedLocalFallbackKey(): string | null {
+  const scope = getActiveStorageScope();
+  if (!scope) return null;
+  return `apptotoan_ve_hinh_local_drawings_v2::${scope}`;
+}
 
 function loadLocalDrawings(): SavedDrawingRecord[] {
   try {
-    const raw = window.localStorage.getItem(LOCAL_FALLBACK_KEY);
+    const key = getScopedLocalFallbackKey();
+    if (!key) return [];
+    const raw = window.localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -29,7 +36,9 @@ function loadLocalDrawings(): SavedDrawingRecord[] {
 
 function saveLocalDrawings(list: SavedDrawingRecord[]): void {
   try {
-    window.localStorage.setItem(LOCAL_FALLBACK_KEY, JSON.stringify(list.slice(0, 40)));
+    const key = getScopedLocalFallbackKey();
+    if (!key) return;
+    window.localStorage.setItem(key, JSON.stringify(list.slice(0, 40)));
   } catch {
     // ignore quota errors
   }
