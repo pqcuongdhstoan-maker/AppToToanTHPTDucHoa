@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bot, FileText, FileUp, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
+import { Bot, Download, FileText, FileUp, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
+import { WordExportModal } from '../exams/ai-tool/WordExportModal';
 import {
   DIFFICULTY_LEVELS,
   MATH_TOPICS,
@@ -42,6 +43,7 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
   const [confirmDelete, setConfirmDelete] = useState<EnrichedExam | null>(null);
+  const [exportExam, setExportExam] = useState<EnrichedExam | null>(null);
 
   const loadExams = async () => {
     setLoading(true);
@@ -322,6 +324,17 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
                         >
                           Xem/Sửa
                         </button>
+                        {ex.questions.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setExportExam(ex)}
+                            title="Tải đề kiểm tra Word (.docx)"
+                            className="inline-flex items-center gap-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-3 py-2 text-xs font-bold text-emerald-800 transition cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            Word
+                          </button>
+                        )}
                         {canAssign && (
                           <button
                             type="button"
@@ -375,6 +388,13 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
           </div>
         </div>
       )}
+      {/* Word (.docx) Export Modal for saved exams */}
+      <WordExportModal
+        open={Boolean(exportExam)}
+        onClose={() => setExportExam(null)}
+        exam={exportExam}
+        savedExamId={exportExam?.id}
+      />
     </div>
   );
 };

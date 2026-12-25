@@ -6,7 +6,7 @@
   "functions": {
     "api/index.mjs": {
       "maxDuration": 60,
-      "includeFiles": "dist-server/vercel.mjs"
+      "includeFiles": "{dist-server/vercel.mjs,node_modules/@resvg/resvg-wasm/index_bg.wasm,node_modules/katex/dist/fonts/KaTeX_*.ttf}"
     }
   },
   "rewrites": [

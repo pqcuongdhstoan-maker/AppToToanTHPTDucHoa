@@ -366,6 +366,7 @@ interface ParsedParagraph {
   mediaIds: string[];       // occurrence IDs in this paragraph
   rightMediaIds: string[];  // occurrence IDs floated right via anchor/VML
   mathTypeCount: number;
+  equation3Count?: number;
   imageCount: number;
   ommlCount: number;
   align?: 'left' | 'center' | 'right';
@@ -379,6 +380,7 @@ interface ParsedTableCell {
   matching: string;
   mediaIds: string[];
   mathTypeCount: number;
+  equation3Count?: number;
   imageCount: number;
   ommlCount: number;
   colSpan: number;
@@ -394,6 +396,7 @@ interface ParsedTable {
   rows: ParsedTableCell[][];
   hasBorders: boolean;
   mathTypeCount: number;
+  equation3Count?: number;
   imageCount: number;
   ommlCount: number;
 }
@@ -1233,6 +1236,8 @@ export async function parseWordDocxBuffer(
       rotateDeg?: number;
       alt?: string;
       oleMediaId?: string;
+      oleProgId?: string;
+      formulaFormat?: 'omml' | 'mathtype_ole' | 'equation3_ole';
       positionHint?: 'inline' | 'block' | 'right';
     },
   ): Promise<{ occId: string; extractedText: string }> => {
@@ -1250,6 +1255,8 @@ export async function parseWordDocxBuffer(
         id: occId,
         mediaId: '',
         oleMediaId: opts.oleMediaId,
+        oleProgId: opts.oleProgId,
+        formulaFormat: opts.formulaFormat,
         mimeType: 'image/png',
         kind,
         positionHint: opts.positionHint,
@@ -1387,6 +1394,8 @@ export async function parseWordDocxBuffer(
         mediaId: '',
         originalMediaId: cached.originalMediaId,
         oleMediaId: opts.oleMediaId,
+        oleProgId: opts.oleProgId,
+        formulaFormat: opts.formulaFormat,
         mimeType: cached.mimeType,
         filename: cached.filename,
         kind,
@@ -1416,6 +1425,8 @@ export async function parseWordDocxBuffer(
       mediaId: cached.displayMediaId,
       originalMediaId: cached.originalMediaId,
       oleMediaId: opts.oleMediaId,
+      oleProgId: opts.oleProgId,
+      formulaFormat: opts.formulaFormat,
       mimeType: cached.mimeType,
       filename: cached.filename,
       kind,
@@ -1441,6 +1452,7 @@ export async function parseWordDocxBuffer(
     const mediaIds: string[] = [];
     const rightMediaIds: string[] = [];
     let mathTypeCount = 0;
+    let equation3Count = 0;
     let imageCount = 0;
     let ommlCount = 0;
 
@@ -1572,7 +1584,11 @@ export async function parseWordDocxBuffer(
           const heightPt = parseStylePt(style, 'height');
           const verticalOffsetPt = rPosHalfPt !== undefined ? rPosHalfPt / 2 : undefined;
 
-          if (/Equation/i.test(progId) || /MathType/i.test(progId)) {
+          const isEq3 = /^Equation\.3$/i.test(progId.trim());
+          const isMathType = /MathType|Equation\.DSMT/i.test(progId) || (!isEq3 && /Equation/i.test(progId));
+          if (isEq3) {
+            equation3Count++;
+          } else if (isMathType) {
             mathTypeCount++;
           }
           // Preserve raw OLE .bin independently from preview image r:id (never executed!)
@@ -1582,6 +1598,8 @@ export async function parseWordDocxBuffer(
             heightPt,
             verticalOffsetPt,
             oleMediaId,
+            oleProgId: progId || undefined,
+            formulaFormat: isEq3 ? 'equation3_ole' : isMathType ? 'mathtype_ole' : undefined,
             positionHint: 'inline',
             alt: extractedTextHint(progId),
           });
@@ -1702,6 +1720,7 @@ export async function parseWordDocxBuffer(
                     matching += ' ' + subP.matching;
                     mediaIds.push(...subP.mediaIds);
                     mathTypeCount += subP.mathTypeCount;
+                    equation3Count += subP.equation3Count || 0;
                     imageCount += subP.imageCount;
                     ommlCount += subP.ommlCount;
                   }
@@ -1745,6 +1764,7 @@ export async function parseWordDocxBuffer(
       mediaIds,
       rightMediaIds,
       mathTypeCount,
+      equation3Count,
       imageCount,
       ommlCount,
       align,
@@ -1755,6 +1775,7 @@ export async function parseWordDocxBuffer(
   const parseTable = async (tblNode: OrderedNode, assignBlockIdx = true): Promise<ParsedTable> => {
     const rows: ParsedTableCell[][] = [];
     let mathTypeCount = 0;
+    let equation3Count = 0;
     let imageCount = 0;
     let ommlCount = 0;
     let hasBorders = true;
@@ -1810,6 +1831,7 @@ export async function parseWordDocxBuffer(
         const paras: ParsedParagraph[] = [];
         const cellMedia: string[] = [];
         let cMt = 0;
+        let cEq3 = 0;
         let cImg = 0;
         let cOmml = 0;
         for (const tcChild of tcChildren) {
@@ -1819,6 +1841,7 @@ export async function parseWordDocxBuffer(
             paras.push(p);
             cellMedia.push(...p.mediaIds);
             cMt += p.mathTypeCount;
+            cEq3 += p.equation3Count || 0;
             cImg += p.imageCount;
             cOmml += p.ommlCount;
           } else if (l === 'tbl') {
@@ -1833,10 +1856,12 @@ export async function parseWordDocxBuffer(
               mediaIds: [],
               rightMediaIds: [],
               mathTypeCount: nested.mathTypeCount,
+              equation3Count: nested.equation3Count || 0,
               imageCount: nested.imageCount,
               ommlCount: nested.ommlCount,
             });
             cMt += nested.mathTypeCount;
+            cEq3 += nested.equation3Count || 0;
             cImg += nested.imageCount;
             cOmml += nested.ommlCount;
           }
@@ -1867,6 +1892,7 @@ export async function parseWordDocxBuffer(
           matching,
           mediaIds: cellMedia,
           mathTypeCount: cMt,
+          equation3Count: cEq3,
           imageCount: cImg,
           ommlCount: cOmml,
           colSpan,
@@ -1876,6 +1902,7 @@ export async function parseWordDocxBuffer(
           bgFill,
         });
         mathTypeCount += cMt;
+        equation3Count += cEq3;
         imageCount += cImg;
         ommlCount += cOmml;
       }
@@ -1900,7 +1927,7 @@ export async function parseWordDocxBuffer(
     }
 
     const blockIndex = assignBlockIdx ? nextBlockIdx++ : -1;
-    return { kind: 'tbl', blockIndex, rows, hasBorders, mathTypeCount, imageCount, ommlCount };
+    return { kind: 'tbl', blockIndex, rows, hasBorders, mathTypeCount, equation3Count, imageCount, ommlCount };
   };
 
   // Walk document body in exact order
@@ -2010,6 +2037,7 @@ export async function parseWordDocxBuffer(
   // Exact MathType occurrence counts (exam region vs answer region; NOT unique file count!)
   const countBlocks = (arr: DocBlock[]) => ({
     mt: arr.reduce((acc, b) => acc + b.mathTypeCount, 0),
+    eq3: arr.reduce((acc, b) => acc + (b.equation3Count || 0), 0),
     img: arr.reduce((acc, b) => acc + b.imageCount, 0),
     omml: arr.reduce((acc, b) => acc + b.ommlCount, 0),
   });
@@ -2019,6 +2047,7 @@ export async function parseWordDocxBuffer(
     mathTypeTotal: examCounts.mt + answerCounts.mt,
     mathTypeInExam: examCounts.mt,
     mathTypeInAnswer: answerCounts.mt,
+    equation3Count: examCounts.eq3 + answerCounts.eq3,
     imageCount: examCounts.img,
     ommlCount: examCounts.omml + answerCounts.omml,
     boundaryStatus,
@@ -2643,23 +2672,40 @@ export async function parseWordDocxBuffer(
 
   for (const blk of answerBlocks) {
     if (blk.kind === 'p') {
-      const secM = matchSectionHeader(blk.display);
+      let effectiveDisplay = blk.display;
+      let effectiveMask = blk.underlineMask;
+      const secM = matchSectionHeader(effectiveDisplay);
       if (secM) {
         ansSection = secM.key;
         curEndSol = null;
-        continue;
+        // Support inline section + question lines like "Phần I. Câu 1. Chọn B..." or "Phần IV. Bài 1. a)..."
+        const afterSec = effectiveDisplay.replace(
+          /^[\t\s]*(?:Ph[aầăảãạâầấẩẫậ]n|PH[AẦĂẢÃẠÂẦẤẨẪẬ]N|Phan|PHAN)\s+(?:IV|III|II|I)\s*[\.\:\-\–\—]?\s*/i,
+          '',
+        );
+        if (afterSec && matchQuestionStart(afterSec)) {
+          const offset = effectiveDisplay.length - afterSec.length;
+          effectiveDisplay = afterSec;
+          effectiveMask = effectiveMask.slice(offset);
+        } else {
+          continue;
+        }
       }
 
       const plainMatch = blk.matching.replace(/\s+/g, ' ').trim();
-      if (!plainMatch && !blk.display.trim()) continue;
+      if (!plainMatch && !effectiveDisplay.trim()) continue;
 
       if (ansSection === 'IV') {
-        essayRubricBlocks.push(blk);
+        essayRubricBlocks.push({
+          ...blk,
+          display: effectiveDisplay,
+          underlineMask: effectiveMask,
+        });
         continue;
       }
 
       // Check if this starts a per-question solution entry in the end-of-file region (e.g. "Câu 2. Với a > 0...")
-      const solQStart = matchQuestionStart(blk.display);
+      const solQStart = matchQuestionStart(effectiveDisplay);
       if (solQStart) {
         curEndSol = {
           sectionKey: ansSection || undefined,
@@ -2939,6 +2985,38 @@ export async function parseWordDocxBuffer(
           source: 'solution_key',
           value: keyChoice,
           detail: `Hướng dẫn giải cuối đề ghi Chọn ${keyChoice}`,
+        });
+      }
+    } else if (targetQ.type === 'true_false') {
+      // Parse inline T/F conclusions like "a) Đúng. b) Sai. c) Đúng. d) Sai."
+      const firstLine = solText.split('\n')[0] || solText;
+      const tfMatches = Array.from(
+        firstLine.matchAll(/(?:^|[\s.;,])([a-dA-D])\s*[\)\.\:\-]\s*(Đúng|Dung|Sai|Đ|S|True|False)(?=$|[\s.;,])/gi),
+      );
+      for (const tm of tfMatches) {
+        const subKey = tm[1].toLowerCase() as 'a' | 'b' | 'c' | 'd';
+        const parsedVal = parseTfAnswerToken(tm[2]);
+        if (parsedVal === true || parsedVal === false) {
+          addEvidence(`${targetQ.id}:${subKey}`, {
+            source: 'solution_key',
+            subItemKey: subKey,
+            value: String(parsedVal),
+            detail: `Lời giải cuối đề ghi ${subKey}) ${parsedVal ? 'Đúng' : 'Sai'}`,
+          });
+        }
+      }
+    } else if (targetQ.type === 'short_answer') {
+      // Extract explicit short answer value from end-of-file solution (e.g. "Đáp số: 10" or "... = 10 (m).")
+      const dsMatch = solText.match(/(?:Đáp\s*số|Đáp\s*án|Kết\s*quả|ĐS)\s*[:=]\s*\$?([+-−]?\d+(?:[.,]\d+)?)\$?/i);
+      const eqTailMatch = !dsMatch
+        ? solText.match(/=\s*([+-−]?\d+(?:[.,]\d+)?)\s*\$?\s*(?:\([^)]+\)|m|cm|km|đvdt|đvtt|giây|s|phút|giờ|%)?\s*\.?\s*$/m)
+        : null;
+      const rawAns = (dsMatch?.[1] ?? eqTailMatch?.[1] ?? '').replace(/\u2212/g, '-').trim();
+      if (rawAns) {
+        addEvidence(targetQ.id, {
+          source: 'solution_key',
+          value: rawAns,
+          detail: `Lời giải cuối đề cho kết quả ${rawAns}`,
         });
       }
     }

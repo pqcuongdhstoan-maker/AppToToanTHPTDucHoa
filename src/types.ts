@@ -99,6 +99,10 @@ export interface ExamMediaItem {
   mediaId: string;            // display binary/SVG id in app_media
   originalMediaId?: string;   // untouched original binary id (teacher-only when converted/cropped)
   oleMediaId?: string;        // untouched MathType/OLE .bin id (teacher-only, never executed)
+  oleProgId?: string;         // e.g. 'Equation.DSMT4' (MathType) or 'Equation.3' (Equation Editor 3.0)
+  formulaFormat?: 'omml' | 'mathtype_ole' | 'equation3_ole';
+  verifiedLatex?: string;     // teacher-approved LaTeX conversion for legacy Equation 3.0 / MathType
+  pngMediaId?: string;        // 300+ ppi PNG twin for SVG figures when exporting to Word .docx
   mimeType: string;
   filename?: string;
   kind: 'image' | 'formula';
@@ -200,6 +204,7 @@ export interface WordImportStats {
   mathTypeTotal: number;
   mathTypeInExam: number;
   mathTypeInAnswer: number;
+  equation3Count?: number;
   imageCount: number;
   ommlCount: number;
   boundaryStatus: 'exact' | 'answer_heading_only' | 'ambiguous' | 'no_answer_section';
@@ -257,6 +262,7 @@ export interface Question {
   uncertainScan?: boolean;
   needsReview?: boolean;
   reviewReason?: string;
+  aiMeta?: import('./lib/aiExamTypes').AiQuestionMetadata;
 }
 
 export interface PdfRedactionBox {
@@ -284,6 +290,7 @@ export interface Exam {
   examSubtitle?: string;
   subjectName?: string;
   schoolYearLabel?: string;
+  examCode?: string;
   sections?: ExamSection[];
   tfScoringMode?: TfScoringMode;
   tfScoringTiers?: TfScoringTiers;

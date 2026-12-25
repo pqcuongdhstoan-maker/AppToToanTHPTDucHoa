@@ -81,6 +81,7 @@ const KV_KEYS = [
   'assignments',
   'parentReports',
   'drawings',
+  'aiDrafts',
   'staffTeachers',
   'staffCredentials',
 ] as const;
@@ -98,6 +99,7 @@ const TENANT_KV_KEYS = [
   'assignments',
   'parentReports',
   'drawings',
+  'aiDrafts',
 ] as const;
 
 type TenantKvKey = (typeof TENANT_KV_KEYS)[number];
@@ -160,6 +162,8 @@ function applyTenantKvRow(space: TeacherTenantSpace, key: TenantKvKey, val: unkn
     space.parentReports = val;
   } else if (key === 'drawings' && Array.isArray(val)) {
     space.drawings = val;
+  } else if (key === 'aiDrafts' && Array.isArray(val)) {
+    space.aiDrafts = val;
   }
 }
 
@@ -316,6 +320,8 @@ export async function loadRealWorkspaceContext(
         ws.parentReports = val;
       } else if (key === 'drawings' && Array.isArray(val)) {
         ws.drawings = val;
+      } else if (key === 'aiDrafts' && Array.isArray(val)) {
+        ws.aiDrafts = val;
       } else if (key === 'staffTeachers' && Array.isArray(val)) {
         ws.staffTeachers = val;
       } else if (key === 'staffCredentials' && val && typeof val === 'object') {
@@ -1321,6 +1327,34 @@ export function validateExamPublishable(exam: Exam): string[] {
         }
       }
       // Note: Essay questions without rubric/solution do NOT block publishing; teacher grades manually.
+    }
+  }
+
+  if (exam.source === 'ai') {
+    const { occIds: usedOccIds } = collectStudentVisibleAssets(exam, false, false);
+    for (const occId of usedOccIds) {
+      const item = exam.mediaMap?.[occId];
+      if (!item || item.status === 'missing' || item.status === 'unrenderable' || !item.mediaId) {
+        blocking.push(
+          `Đề AI còn hình ảnh/công thức bị thiếu hoặc lỗi hiển thị (${item?.errorMessage || occId}). Vui lòng dựng lại hoặc gắn ảnh trước khi giao bài.`,
+        );
+      }
+    }
+    for (const q of exam.questions) {
+      const qLabel = `${q.sectionKey ? `Phần ${q.sectionKey} – ` : ''}${q.labelPrefix || 'Câu'} ${q.originalNumber ?? q.number}`;
+      if (q.aiMeta?.verification?.status === 'error') {
+        blocking.push(`${qLabel}: còn lỗi toán học hoặc hình vẽ (${q.aiMeta.verification.summary}). Vui lòng sửa trước khi giao bài.`);
+      }
+      if (q.aiMeta?.provenance?.sourceAnswerConflict && !q.aiMeta.provenance.sourceAnswerConflict.resolvedByTeacher) {
+        blocking.push(`${qLabel}: còn mâu thuẫn đáp án nguồn chưa được giáo viên xác nhận.`);
+      }
+      if (q.type === 'mcq' && (!q.options || q.options.length < 4 || !q.correctAnswer)) {
+        blocking.push(`${qLabel}: chưa đủ 4 phương án hoặc thiếu đáp án đúng.`);
+      } else if (q.type === 'true_false' && (!q.subItems || q.subItems.some((s) => typeof s.correct !== 'boolean'))) {
+        blocking.push(`${qLabel}: còn ý Đúng/Sai chưa có đáp án.`);
+      } else if (q.type === 'short_answer' && (!q.correctAnswer || q.correctAnswer.trim() === '')) {
+        blocking.push(`${qLabel}: thiếu đáp án trả lời ngắn.`);
+      }
     }
   }
 

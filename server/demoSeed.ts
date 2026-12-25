@@ -41,6 +41,7 @@ export interface TenantDataSlice {
   submissions: Submission[];
   parentReports: ParentReport[];
   drawings?: any[];
+  aiDrafts?: any[];
   sheetConfig?: SheetSyncConfig;
 }
 
@@ -48,6 +49,7 @@ export interface TeacherTenantSpace extends TenantDataSlice {
   ownerKey: string;
   initializedAt: string;
   drawings: any[];
+  aiDrafts: any[];
 }
 
 export function createEmptyTenantSpace(ownerKey: string, initializedAt = new Date().toISOString()): TeacherTenantSpace {
@@ -63,6 +65,7 @@ export function createEmptyTenantSpace(ownerKey: string, initializedAt = new Dat
     submissions: [],
     parentReports: [],
     drawings: [],
+    aiDrafts: [],
     sheetConfig: undefined,
   };
 }

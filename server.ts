@@ -21,7 +21,20 @@ import {
   type SubmitReason,
   type TeacherPermission,
 } from './src/types.ts';
-import { buildTeacherPromptText, generateExamWithGemini, type AiExamGenerateRequest } from './server/aiTool.ts';
+import {
+  buildTeacherPromptText,
+  generateExamWithGemini,
+  regenerateSingleQuestionWithGemini,
+  type AiExamGenerateRequest,
+} from './server/aiTool.ts';
+import { computeFormulaInventory, exportExamToDocx } from './server/docxExporter.ts';
+import { renderMathFigure } from './server/figureRenderer.ts';
+import { verifyQuestionIndependently } from './server/mathEngine.ts';
+import {
+  analyzeSourceStructureBlueprint,
+  ingestUploadedSourceFile,
+  recognizeQuestionsFromImagesWithGemini,
+} from './server/sourceReader.ts';
 import {
   checkLoginRateLimit,
   clearFailedLogin,
@@ -284,7 +297,7 @@ export async function createApiApp(): Promise<Express> {
         req.path === '/teacher/pdfs/save-student-version' ||
         req.path === '/teacher/word/parse' ||
         req.path === '/teacher/media/upload' ||
-        req.path.startsWith('/teacher-ai-tool/'))
+        (req.path.startsWith('/teacher-ai-tool/') && !req.path.startsWith('/teacher-ai-tool/drafts')))
     ) {
       next();
       return;
@@ -1324,6 +1337,7 @@ export async function createApiApp(): Promise<Express> {
       examSubtitle: typeof body.examSubtitle === 'string' ? body.examSubtitle : undefined,
       subjectName: typeof body.subjectName === 'string' ? body.subjectName : undefined,
       schoolYearLabel: typeof body.schoolYearLabel === 'string' ? body.schoolYearLabel : undefined,
+      examCode: typeof body.examCode === 'string' ? body.examCode : undefined,
       sections: Array.isArray(body.sections) ? body.sections : undefined,
       tfScoringMode: body.tfScoringMode === 'bgd_2025' ? 'bgd_2025' : body.tfScoringMode === 'linear' ? 'linear' : undefined,
       tfScoringTiers: body.tfScoringTiers && typeof body.tfScoringTiers === 'object' ? body.tfScoringTiers : undefined,
@@ -1353,7 +1367,7 @@ export async function createApiApp(): Promise<Express> {
 
     if (exam.status === 'published') {
       const blocking = validateExamPublishable(exam);
-      if (blocking.length > 0 && exam.source === 'word') {
+      if (blocking.length > 0 && (exam.source === 'word' || exam.source === 'ai')) {
         res.status(400).json({ error: blocking[0], blockingErrors: blocking });
         return;
       }
@@ -1398,6 +1412,7 @@ export async function createApiApp(): Promise<Express> {
       examSubtitle: body.examSubtitle !== undefined ? body.examSubtitle : existing.examSubtitle,
       subjectName: body.subjectName !== undefined ? body.subjectName : existing.subjectName,
       schoolYearLabel: body.schoolYearLabel !== undefined ? body.schoolYearLabel : existing.schoolYearLabel,
+      examCode: body.examCode !== undefined ? body.examCode : existing.examCode,
       sections: Array.isArray(body.sections) ? body.sections : existing.sections,
       tfScoringMode:
         body.tfScoringMode === 'bgd_2025' || body.tfScoringMode === 'linear'
@@ -1443,7 +1458,7 @@ export async function createApiApp(): Promise<Express> {
       updatedAt: new Date().toISOString(),
     };
 
-    if (updated.status === 'published' && updated.source === 'word') {
+    if (updated.status === 'published' && (updated.source === 'word' || updated.source === 'ai')) {
       const blocking = validateExamPublishable(updated);
       if (blocking.length > 0) {
         res.status(400).json({ error: blocking[0], blockingErrors: blocking });
@@ -1887,6 +1902,7 @@ export async function createApiApp(): Promise<Express> {
         if (
           !resolved.isAdmin &&
           !resolved.staff!.permissions.includes('exams') &&
+          !resolved.staff!.permissions.includes('ai_tool') &&
           !resolved.staff!.permissions.includes('assignments') &&
           !resolved.staff!.permissions.includes('reports')
         ) {
@@ -1947,6 +1963,7 @@ export async function createApiApp(): Promise<Express> {
         if (
           !resolved.isAdmin &&
           !resolved.staff!.permissions.includes('exams') &&
+          !resolved.staff!.permissions.includes('ai_tool') &&
           !resolved.staff!.permissions.includes('assignments') &&
           !resolved.staff!.permissions.includes('reports')
         ) {
@@ -1969,46 +1986,437 @@ export async function createApiApp(): Promise<Express> {
   });
 
   // =========================================================================
-  // STANDALONE TEACHER-ONLY AI EXAM TOOL (Strictly Teacher Only)
+  // STANDALONE TEACHER-ONLY AI EXAM TOOL & WORD (.DOCX) EXPORTER (Strictly Tenant-Isolated)
   // =========================================================================
+  const makeTenantMediaLoader = (mode: 'demo' | 'real', ownerKey: string) => async (mediaId: string) => {
+    const rec = await loadMediaItem(mode, mediaId);
+    if (!rec || rec.ownerKey !== ownerKey) return null;
+    return { mimeType: rec.mimeType, filename: rec.filename, buffer: rec.buffer };
+  };
+
   app.post('/api/teacher-ai-tool/prompt-preview', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
     const body = req.body as AiExamGenerateRequest;
     const prompt = buildTeacherPromptText({
       grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
+      subject: String(body.subject || 'Toán'),
       topic: String(body.topic || 'Hàm số & Đạo hàm'),
+      scopeDetails: String(body.scopeDetails || ''),
       difficulty: body.difficulty || 'Thông hiểu',
+      durationMinutes: Number(body.durationMinutes) || 45,
+      maxScore: Number(body.maxScore) || 10,
       mcqCount: Math.max(0, Math.min(40, Number(body.mcqCount) || 0)),
       trueFalseCount: Math.max(0, Math.min(10, Number(body.trueFalseCount) || 0)),
       shortAnswerCount: Math.max(0, Math.min(15, Number(body.shortAnswerCount) || 0)),
       essayCount: Math.max(0, Math.min(10, Number(body.essayCount) || 0)),
+      partPoints: body.partPoints,
+      autoFigures: body.autoFigures !== false,
+      figureInstructions: String(body.figureInstructions || ''),
       customInstructions: String(body.customInstructions || ''),
     });
     res.json({ prompt });
   });
 
+  // Multi-format source ingestion (.docx, .pdf, .jpg, .jpeg, .png, .webp) strictly owned by logged-in teacher
+  app.post('/api/teacher-ai-tool/source/ingest', requirePerm('ai_tool'), upload.single('file'), async (req: AuthedRequest, res) => {
+    try {
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({ error: 'Vui lòng chọn tệp nguồn (.docx, .pdf, .jpg, .jpeg, .png, .webp).' });
+        return;
+      }
+      const ownerKey = resolveSessionOwnerKey(req.session!);
+      const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
+      const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      let pageTexts: any[] | undefined;
+      let renderedPageImages: any[] | undefined;
+      try {
+        if (req.body?.pageTexts) pageTexts = JSON.parse(String(req.body.pageTexts));
+        if (req.body?.renderedPageImages) renderedPageImages = JSON.parse(String(req.body.renderedPageImages));
+      } catch {
+        // ignore malformed optional client hints
+      }
+      const runOcr = String(req.body?.runOcr || '').toLowerCase() === 'true';
+
+      const { sourceFile, mediaBlobs } = await ingestUploadedSourceFile({
+        buffer: req.file.buffer,
+        filename: req.file.originalname || 'tai-lieu-nguon',
+        pageTexts,
+        renderedPageImages,
+        runOcr,
+        geminiOptions: {
+          apiKey: headerKey,
+          model: headerModel,
+          allowEnvFallback: isAdminSession(req.session!),
+        },
+      });
+      if (mediaBlobs.length > 0) {
+        await saveMediaBatch(req.session!.mode, mediaBlobs, ownerKey);
+      }
+      res.status(200).json({ sourceFile });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể đọc tệp nguồn.';
+      console.error('Source ingest error:', msg);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // OCR recognition on selected/cropped/rotated images or scanned PDF pages
+  app.post('/api/teacher-ai-tool/source/recognize', requirePerm('ai_tool'), async (req: AuthedRequest, res) => {
+    try {
+      const ownerKey = resolveSessionOwnerKey(req.session!);
+      const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
+      const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const body = req.body || {};
+      const images: Array<{ base64: string; mimeType: string; pageNumber: number; previewMediaId?: string }> =
+        Array.isArray(body.images) ? body.images.slice(0, 12) : [];
+      if (images.length === 0) {
+        res.status(400).json({ error: 'Vui lòng cung cấp ít nhất một trang ảnh hoặc vùng chọn để nhận diện.' });
+        return;
+      }
+
+      // Persist crop preview images strictly under teacher ownerKey for "Đối chiếu nguồn"
+      const mediaBlobs: Array<{ mediaId: string; mimeType: string; filename: string; buffer: Buffer }> = [];
+      for (const img of images) {
+        if (!img.previewMediaId && img.base64) {
+          const mid = generateId('scrop');
+          mediaBlobs.push({
+            mediaId: mid,
+            mimeType: img.mimeType || 'image/jpeg',
+            filename: `crop_p${img.pageNumber || 1}.jpg`,
+            buffer: Buffer.from(img.base64, 'base64'),
+          });
+          img.previewMediaId = mid;
+        }
+      }
+      if (mediaBlobs.length > 0) {
+        await saveMediaBatch(req.session!.mode, mediaBlobs, ownerKey);
+      }
+
+      const result = await recognizeQuestionsFromImagesWithGemini(
+        images,
+        String(body.sourceFileId || generateId('src')),
+        String(body.sourceFileName || 'anh-nguon'),
+        body.sourceKind === 'pdf' ? 'pdf' : 'image',
+        { apiKey: headerKey, model: headerModel, allowEnvFallback: isAdminSession(req.session!) },
+      );
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi nhận diện nội dung nguồn.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // Analyze uploaded sources -> editable structure blueprint
+  app.post('/api/teacher-ai-tool/source/analyze', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    const sources = Array.isArray(req.body?.sources) ? req.body.sources : [];
+    const blueprint = analyzeSourceStructureBlueprint(sources);
+    res.json({ blueprint });
+  });
+
+  // Generate exam (Prompt / Keep Original / Similar / Structure New + Deterministic Figures + Independent Math Verification)
   app.post('/api/teacher-ai-tool/generate', requirePerm('ai_tool'), async (req: AuthedRequest, res) => {
     try {
       const body = req.body as AiExamGenerateRequest;
+      const ownerKey = resolveSessionOwnerKey(req.session!);
       const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
       const headerModel = String(req.headers['x-gemini-model'] || '').trim();
       const result = await generateExamWithGemini(
         {
           grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
+          subject: String(body.subject || 'Toán'),
           topic: String(body.topic || 'Hàm số & Đạo hàm'),
+          scopeDetails: String(body.scopeDetails || ''),
           difficulty: body.difficulty || 'Thông hiểu',
-          mcqCount: Math.max(0, Math.min(30, Number(body.mcqCount) || 0)),
-          trueFalseCount: Math.max(0, Math.min(8, Number(body.trueFalseCount) || 0)),
-          shortAnswerCount: Math.max(0, Math.min(10, Number(body.shortAnswerCount) || 0)),
-          essayCount: Math.max(0, Math.min(6, Number(body.essayCount) || 0)),
+          durationMinutes: Math.max(5, Math.min(240, Number(body.durationMinutes) || 45)),
+          maxScore: Math.max(1, Math.min(100, Number(body.maxScore) || 10)),
+          mcqCount: Math.max(0, Math.min(40, Number(body.mcqCount) || 0)),
+          trueFalseCount: Math.max(0, Math.min(10, Number(body.trueFalseCount) || 0)),
+          shortAnswerCount: Math.max(0, Math.min(15, Number(body.shortAnswerCount) || 0)),
+          essayCount: Math.max(0, Math.min(10, Number(body.essayCount) || 0)),
+          partPoints: body.partPoints,
+          autoFigures: body.autoFigures !== false,
+          figureInstructions: String(body.figureInstructions || ''),
           customInstructions: String(body.customInstructions || ''),
+          mode: body.mode || 'prompt',
+          sourceQuestions: Array.isArray(body.sourceQuestions) ? body.sourceQuestions : undefined,
+          sourceMediaMap: body.sourceMediaMap,
+          sourceTableMap: body.sourceTableMap,
+          blueprint: body.blueprint,
+          restrictToSourceKnowledge: Boolean(body.restrictToSourceKnowledge),
+          sourceTitle: body.sourceTitle,
         },
         { apiKey: headerKey, model: headerModel, allowEnvFallback: isAdminSession(req.session!) },
       );
-      res.json(result);
+
+      if (result.mediaBlobs.length > 0) {
+        await saveMediaBatch(req.session!.mode, result.mediaBlobs, ownerKey);
+      }
+      // Never send raw binary buffers over JSON response
+      const { mediaBlobs: _omit, ...publicPayload } = result;
+      res.json(publicPayload);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Lỗi khi gọi công cụ AI soạn đề.';
       console.error('AI exam generate error:', msg);
       res.status(502).json({ error: msg });
+    }
+  });
+
+  // Replace ONE unlocked question without losing approved/locked questions
+  app.post('/api/teacher-ai-tool/regenerate-question', requirePerm('ai_tool'), async (req: AuthedRequest, res) => {
+    try {
+      const body = req.body || {};
+      const ownerKey = resolveSessionOwnerKey(req.session!);
+      const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
+      const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const out = await regenerateSingleQuestionWithGemini({
+        question: body.question,
+        grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
+        topic: String(body.topic || 'Hàm số & Đạo hàm'),
+        difficulty: body.difficulty || 'Thông hiểu',
+        autoFigures: body.autoFigures !== false,
+        extraInstruction: String(body.extraInstruction || ''),
+        options: { apiKey: headerKey, model: headerModel, allowEnvFallback: isAdminSession(req.session!) },
+      });
+      if (out.mediaBlobs.length > 0) {
+        await saveMediaBatch(req.session!.mode, out.mediaBlobs, ownerKey);
+      }
+      res.json({ question: out.question, mediaMap: out.mediaMap, warnings: out.warnings });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể thay câu hỏi.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Independent mathematical re-verification of 1 or all questions
+  app.post('/api/teacher-ai-tool/verify', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    const questions: Question[] = Array.isArray(req.body?.questions) ? req.body.questions : [];
+    const mediaMap = req.body?.mediaMap && typeof req.body.mediaMap === 'object' ? req.body.mediaMap : {};
+    const results: Record<string, ReturnType<typeof verifyQuestionIndependently>> = {};
+    for (const q of questions) {
+      if (q && q.id) {
+        results[q.id] = verifyQuestionIndependently(q, mediaMap);
+      }
+    }
+    res.json({ results });
+  });
+
+  // Re-render a single mathematical figure from edited MathFigureSpec / label offsets / viewport override
+  app.post('/api/teacher-ai-tool/render-figure', requirePerm('ai_tool'), async (req: AuthedRequest, res) => {
+    try {
+      const ownerKey = resolveSessionOwnerKey(req.session!);
+      const body = req.body || {};
+      if (!body.spec || typeof body.spec !== 'object') {
+        res.status(400).json({ error: 'Thiếu dữ liệu hình toán học (spec).' });
+        return;
+      }
+      const rendered = await renderMathFigure(body.spec, {
+        forSolution: Boolean(body.forSolution),
+        targetWidthPt: typeof body.targetWidthPt === 'number' ? body.targetWidthPt : undefined,
+        customLabelOffsets: body.customLabelOffsets,
+        viewOverride: body.viewOverride,
+        renderPng: true,
+      });
+
+      const svgId = generateId('afig_svg');
+      const blobs: Array<{ mediaId: string; mimeType: string; filename: string; buffer: Buffer }> = [
+        {
+          mediaId: svgId,
+          mimeType: 'image/svg+xml',
+          filename: `fig_${body.spec.kind}.svg`,
+          buffer: Buffer.from(rendered.svg, 'utf8'),
+        },
+      ];
+      let pngId: string | undefined;
+      if (rendered.pngBuffer) {
+        pngId = generateId('afig_png');
+        blobs.push({
+          mediaId: pngId,
+          mimeType: 'image/png',
+          filename: `fig_${body.spec.kind}.png`,
+          buffer: rendered.pngBuffer,
+        });
+      }
+      await saveMediaBatch(req.session!.mode, blobs, ownerKey);
+      res.json({
+        svgMediaId: svgId,
+        pngMediaId: pngId,
+        widthPt: rendered.widthPt,
+        heightPt: rendered.heightPt,
+        ppi: rendered.ppi,
+        warnings: rendered.warnings,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể dựng lại hình toán học.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Strictly tenant-isolated AI Drafts (Teacher B can NEVER read/edit/delete Teacher A's drafts!)
+  app.get('/api/teacher-ai-tool/drafts', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    const { ownerKey, tws } = getRequestTenant(req);
+    const list = Array.isArray(tws.aiDrafts) ? tws.aiDrafts : [];
+    res.json({
+      drafts: list.filter((d: any) =>
+        ownerKey === OWNER_ADMIN_KEY ? !d?.ownerKey || d.ownerKey === OWNER_ADMIN_KEY : d?.ownerKey === ownerKey,
+      ),
+    });
+  });
+
+  app.post('/api/teacher-ai-tool/drafts', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    const { ownerKey, tws } = getRequestTenant(req);
+    const body = req.body || {};
+    const now = new Date().toISOString();
+    const draft = {
+      id: body.id && typeof body.id === 'string' && /^aidraft_[a-zA-Z0-9_-]+$/.test(body.id) ? body.id : generateId('aidraft'),
+      ownerKey,
+      title: String(body.title || 'Bản nháp đề AI').trim().slice(0, 180),
+      mode: body.mode === 'source' ? 'source' : 'prompt',
+      sourceUsageMode: body.sourceUsageMode,
+      grade: [10, 11, 12].includes(Number(body.grade)) ? Number(body.grade) : 12,
+      topic: String(body.topic || 'Tổng hợp ôn thi'),
+      difficulty: body.difficulty || 'Thông hiểu',
+      durationMinutes: Number(body.durationMinutes) || 45,
+      maxScore: Number(body.maxScore) || 10,
+      autoFigures: body.autoFigures !== false,
+      exam: body.exam || {},
+      createdAt: body.createdAt || now,
+      updatedAt: now,
+    };
+    if (!Array.isArray(tws.aiDrafts)) tws.aiDrafts = [];
+    const existingIdx = tws.aiDrafts.findIndex((d: any) => d?.id === draft.id);
+    if (existingIdx >= 0) {
+      const ex = tws.aiDrafts[existingIdx];
+      const isOwner = ownerKey === OWNER_ADMIN_KEY ? !ex.ownerKey || ex.ownerKey === OWNER_ADMIN_KEY : ex.ownerKey === ownerKey;
+      if (!isOwner) {
+        res.status(403).json({ error: 'Bạn không có quyền ghi đè bản nháp của giáo viên khác.' });
+        return;
+      }
+      tws.aiDrafts[existingIdx] = { ...ex, ...draft, createdAt: ex.createdAt || now, updatedAt: now };
+    } else {
+      tws.aiDrafts.unshift(draft);
+      if (tws.aiDrafts.length > 30) tws.aiDrafts = tws.aiDrafts.slice(0, 30);
+    }
+    persistIfReal(req.session!.mode);
+    res.status(201).json(draft);
+  });
+
+  app.delete('/api/teacher-ai-tool/drafts/:id', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    const { ownerKey, tws } = getRequestTenant(req);
+    const list = Array.isArray(tws.aiDrafts) ? tws.aiDrafts : [];
+    const existing = list.find((d: any) => d?.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Không tìm thấy bản nháp.' });
+      return;
+    }
+    const isOwner = ownerKey === OWNER_ADMIN_KEY ? !existing.ownerKey || existing.ownerKey === OWNER_ADMIN_KEY : existing.ownerKey === ownerKey;
+    if (!isOwner) {
+      res.status(403).json({ error: 'Bạn không có quyền xóa bản nháp của giáo viên khác.' });
+      return;
+    }
+    tws.aiDrafts = list.filter((d: any) => d?.id !== req.params.id);
+    persistIfReal(req.session!.mode);
+    res.json({ ok: true });
+  });
+
+  // Pre-export formula inventory (OMML / MathType OLE / Equation 3.0 / Converted / Unprocessed)
+  app.post('/api/teacher/exams/formula-inventory', requireAnyPerm(['exams', 'ai_tool']), (req: AuthedRequest, res) => {
+    const exam = req.body?.exam || {};
+    const convertLegacy = Boolean(req.body?.convertVerifiedLegacyToOmml);
+    const inventory = computeFormulaInventory(exam, convertLegacy);
+    res.json({ inventory });
+  });
+
+  // Direct Word (.docx) export from current reviewed AI/Manual exam payload (NEVER calls AI!)
+  app.post('/api/teacher/exams/export-docx', requireAnyPerm(['exams', 'ai_tool']), async (req: AuthedRequest, res) => {
+    try {
+      const ownerKey = resolveSessionOwnerKey(req.session!);
+      const exam = req.body?.exam;
+      const options = req.body?.options || {};
+      if (!exam || !Array.isArray(exam.questions) || exam.questions.length === 0) {
+        res.status(400).json({ error: 'Đề kiểm tra chưa có câu hỏi nào để xuất tệp Word.' });
+        return;
+      }
+
+      // Block official student export if deterministic errors exist (unless explicitly exporting draft)
+      if (options.variant === 'student' && !options.allowDraftWithWarnings) {
+        const errQ = exam.questions.find((q: any) => q?.aiMeta?.verification?.status === 'error');
+        if (errQ) {
+          res.status(400).json({
+            error: `Không thể xuất đề học sinh chính thức khi còn lỗi: ${errQ.aiMeta.verification.summary}`,
+          });
+          return;
+        }
+      }
+
+      const exported = await exportExamToDocx(
+        exam,
+        {
+          variant: ['student', 'teacher', 'answer_key'].includes(options.variant) ? options.variant : 'student',
+          formulaMode: options.formulaMode === 'preserve_mathtype_ole' ? 'preserve_mathtype_ole' : 'omml',
+          convertVerifiedLegacyToOmml: Boolean(options.convertVerifiedLegacyToOmml),
+          schoolName: options.schoolName,
+          examTitle: options.examTitle,
+          subjectName: options.subjectName,
+          gradeLabel: options.gradeLabel,
+          durationMinutes: Number(options.durationMinutes) || exam.durationMinutes || 45,
+          examCode: options.examCode,
+          allowDraftWithWarnings: Boolean(options.allowDraftWithWarnings),
+        },
+        makeTenantMediaLoader(req.session!.mode, ownerKey),
+      );
+
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+      res.setHeader('X-Export-Filename', exported.filename);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(exported.buffer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể xuất tệp Word (.docx).';
+      console.error('Export DOCX error:', msg);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Export saved exam from teacher's OWN tenant workspace (strict cross-teacher isolation!)
+  app.post('/api/teacher/exams/:id/export-docx', requireAnyPerm(['exams', 'ai_tool']), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws } = getRequestTenant(req);
+      const exam = tws.exams.find((e) => e.id === req.params.id);
+      if (!exam) {
+        res.status(404).json({ error: 'Không tìm thấy đề bài trong kho đề của bạn.' });
+        return;
+      }
+      const options = req.body?.options || {};
+      const exported = await exportExamToDocx(
+        exam,
+        {
+          variant: ['student', 'teacher', 'answer_key'].includes(options.variant) ? options.variant : 'student',
+          formulaMode: options.formulaMode === 'preserve_mathtype_ole' ? 'preserve_mathtype_ole' : 'omml',
+          convertVerifiedLegacyToOmml: Boolean(options.convertVerifiedLegacyToOmml),
+          schoolName: options.schoolName || exam.schoolName,
+          examTitle: options.examTitle || exam.title,
+          subjectName: options.subjectName || exam.subjectName,
+          gradeLabel: options.gradeLabel || `Khối ${exam.grade}`,
+          durationMinutes: Number(options.durationMinutes) || exam.durationMinutes,
+          examCode: options.examCode || exam.examCode,
+          allowDraftWithWarnings: Boolean(options.allowDraftWithWarnings),
+        },
+        makeTenantMediaLoader(req.session!.mode, ownerKey),
+      );
+
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+      res.setHeader('X-Export-Filename', exported.filename);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(exported.buffer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không thể xuất tệp Word (.docx).';
+      res.status(400).json({ error: msg });
     }
   });
 

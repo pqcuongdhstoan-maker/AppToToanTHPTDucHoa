@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Copy,
+  Download,
   Eye,
   Keyboard,
   Plus,
@@ -11,6 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { WordExportModal } from './ai-tool/WordExportModal';
 import {
   DIFFICULTY_LEVELS,
   EXAM_CATEGORIES,
@@ -164,6 +166,7 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [showStudentPreview, setShowStudentPreview] = useState(false);
+  const [showWordExport, setShowWordExport] = useState(false);
 
   // Track currently focused textarea/input to insert math symbols OR images at exact cursor position
   const activeFieldRef = useRef<{
@@ -349,7 +352,9 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
         maxAttempts,
         maxScore,
         tfScoringMode,
+        sections: initialExam?.sections,
         mediaMap,
+        tableMap: initialExam?.tableMap,
         status,
         questions: questions.map((q, idx) => ({ ...q, number: idx + 1 })),
       };
@@ -397,6 +402,14 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowWordExport(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-3.5 py-2.5 text-xs font-bold text-emerald-800 cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            Tải đề Word (.docx)
+          </button>
           <button
             type="button"
             onClick={() => setShowStudentPreview(true)}
@@ -1147,6 +1160,24 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
           </div>
         </div>
       )}
+      {/* Word (.docx) Export Modal */}
+      <WordExportModal
+        open={showWordExport}
+        onClose={() => setShowWordExport(false)}
+        exam={{
+          ...initialExam,
+          title: title || 'Đề kiểm tra môn Toán',
+          grade,
+          category,
+          difficulty,
+          topic,
+          durationMinutes,
+          maxScore,
+          tfScoringMode,
+          mediaMap,
+          questions,
+        }}
+      />
     </div>
   );
 };
