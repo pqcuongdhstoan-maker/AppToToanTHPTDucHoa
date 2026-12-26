@@ -35,6 +35,7 @@ import {
 } from '../../lib/mediaCache';
 import { RichMathContent } from '../RichMathContent';
 import { QuestionCardView } from '../QuestionCardView';
+import { FounderFooter } from '../common/FounderFooter';
 import { PdfViewerCanvas } from '../exams/PdfViewerCanvas';
 
 const STUDENT_MATH_SNIPPETS: { label: string; tex: string }[] = [
@@ -905,6 +906,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           </div>
         )}
       </main>
+      <FounderFooter />
 
       {/* Pre-Start Rules Warning Modal */}
       {confirmStartAsg && (

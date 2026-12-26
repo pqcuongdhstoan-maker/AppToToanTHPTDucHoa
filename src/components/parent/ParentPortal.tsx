@@ -11,6 +11,7 @@ import {
 import { ShieldCheck } from 'lucide-react';
 import type { AuthSession, ParentReport } from '../../types';
 import { apiFetch, formatVnDate, formatVnDateTime } from '../../lib/api';
+import { FounderFooter } from '../common/FounderFooter';
 
 interface ParentOverviewResponse {
   student: {
@@ -252,6 +253,7 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({ session, onLogout })
           </>
         )}
       </main>
+      <FounderFooter />
     </div>
   );
 };

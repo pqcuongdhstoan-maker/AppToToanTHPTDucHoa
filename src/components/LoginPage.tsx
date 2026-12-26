@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Eye, EyeOff, ShieldCheck, FlaskConical, UserCheck, Users, GraduationCap, X } from 'lucide-react';
 import type { AuthSession, Role } from '../types';
 import { apiFetch, setAuthToken } from '../lib/api';
+import { FounderFooter } from './common/FounderFooter';
 
 interface LoginPageProps {
   onLoginSuccess: (session: AuthSession) => void;
@@ -106,7 +107,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   };
 
   return (
-    <div className="login-bg-gradient relative min-h-screen w-full overflow-hidden flex flex-col items-center justify-center px-4 py-8">
+    <div className="login-bg-gradient relative min-h-screen w-full overflow-x-hidden flex flex-col">
+      <div className="flex-1 flex flex-col items-center justify-center px-4 pt-8 pb-6 w-full">
       {/* Subtle decorative math formulas in 4 corners matching reference screenshot */}
       <div
         aria-hidden="true"
@@ -277,6 +279,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
           </div>
         </div>
       )}
+
+      </div>
+
+      <div className="relative z-10 w-full mt-auto">
+        <FounderFooter className="!mt-0" />
+      </div>
 
       {/* Demo 3-Role Switcher Modal */}
       {showDemoModal && (

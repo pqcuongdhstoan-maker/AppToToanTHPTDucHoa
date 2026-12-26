@@ -1,11 +1,177 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Copy, Download, FileSpreadsheet, Plus, Search, Upload, X, Check } from 'lucide-react';
+import { Copy, Download, FileSpreadsheet, KeyRound, Plus, Search, Upload, X, Check } from 'lucide-react';
 import type { Classroom, StudentRecord } from '../../types';
 import { apiFetch, removeDiacritics } from '../../lib/api';
 
 interface StudentWithClass extends StudentRecord {
   className: string;
+  hasStoredStudentPin?: boolean;
+  hasStoredParentPin?: boolean;
+}
+
+interface ExportAccountRow {
+  stt: number;
+  id: string;
+  code: string;
+  fullName: string;
+  classId: string;
+  className: string;
+  parentName: string;
+  parentPhone: string;
+  studentUsername: string;
+  studentPin: string | null;
+  parentUsername: string;
+  parentPin: string | null;
+  studentLocked: boolean;
+  parentLocked: boolean;
+  studentPinReset?: boolean;
+  parentPinReset?: boolean;
+}
+
+interface ExportAccountsResponse {
+  scopeLabel: string;
+  exportedAt: string;
+  includeStudent: boolean;
+  includeParent: boolean;
+  pinMode: 'keep_existing' | 'reset_missing' | 'reset_all';
+  totalCount: number;
+  resetStudentCount: number;
+  resetParentCount: number;
+  missingStudentPinCount: number;
+  missingParentPinCount: number;
+  rows: ExportAccountRow[];
+}
+
+function sanitizeExcelText(value: string): string {
+  const s = String(value ?? '');
+  if (!s) return '';
+  // Prevent accidental spreadsheet formula evaluation while keeping normal names/text clean
+  if (/^[=+\-@\t\r]/.test(s)) {
+    return `'${s}`;
+  }
+  return s;
+}
+
+function sanitizeFileSegment(raw: string): string {
+  const ascii = removeDiacritics(raw)
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return ascii || 'TatCaLop';
+}
+
+function buildAccountsWorkbookAndDownload(options: {
+  rows: ExportAccountRow[];
+  scopeLabel: string;
+  includeStudent: boolean;
+  includeParent: boolean;
+  titleOverride?: string;
+  filePrefix?: string;
+}): string {
+  const { rows, scopeLabel, includeStudent, includeParent, titleOverride, filePrefix } = options;
+  const now = new Date();
+  const dateIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const dateVi = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
+
+  type ColDef = {
+    header: string;
+    width: number;
+    forceText?: boolean;
+    getValue: (r: ExportAccountRow, idx: number) => string | number;
+  };
+
+  const cols: ColDef[] = [
+    { header: 'STT', width: 6, getValue: (_r, idx) => idx + 1 },
+    { header: 'Mã HS', width: 16, forceText: true, getValue: (r) => r.code },
+    { header: 'Họ và tên', width: 26, getValue: (r) => sanitizeExcelText(r.fullName) },
+    { header: 'Lớp', width: 11, forceText: true, getValue: (r) => sanitizeExcelText(r.className) },
+  ];
+
+  if (includeStudent) {
+    cols.push(
+      { header: 'Tài khoản HS', width: 18, forceText: true, getValue: (r) => r.studentUsername },
+      {
+        header: 'Mật khẩu HS (PIN)',
+        width: 20,
+        forceText: true,
+        getValue: (r) => r.studentPin || '(Chưa lưu - cần cấp mới)',
+      },
+    );
+  }
+
+  if (includeParent) {
+    cols.push(
+      { header: 'Phụ huynh', width: 24, getValue: (r) => sanitizeExcelText(r.parentName || '') },
+      { header: 'SĐT phụ huynh', width: 15, forceText: true, getValue: (r) => r.parentPhone || '' },
+      { header: 'Tài khoản PH', width: 21, forceText: true, getValue: (r) => r.parentUsername },
+      {
+        header: 'Mật khẩu PH (PIN)',
+        width: 20,
+        forceText: true,
+        getValue: (r) => r.parentPin || '(Chưa lưu - cần cấp mới)',
+      },
+    );
+  }
+
+  cols.push({
+    header: 'Trạng thái',
+    width: 20,
+    getValue: (r) => {
+      const notes: string[] = [];
+      if (includeStudent && r.studentLocked) notes.push('HS đang khóa');
+      if (includeParent && r.parentLocked) notes.push('PH đang khóa');
+      return notes.length > 0 ? notes.join('; ') : 'Đang hoạt động';
+    },
+  });
+
+  const titleText = titleOverride || 'DANH SÁCH TÀI KHOẢN & MẬT KHẨU HỌC SINH';
+  const infoText = `Phạm vi: ${scopeLabel}  |  Tổng số: ${rows.length} học sinh  |  Ngày xuất: ${dateVi}`;
+
+  const aoa: (string | number)[][] = [
+    [titleText],
+    [infoText],
+    [],
+    cols.map((c) => c.header),
+    ...rows.map((r, idx) => cols.map((c) => c.getValue(r, idx))),
+  ];
+
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  const lastColIdx = cols.length - 1;
+  ws['!cols'] = cols.map((c) => ({ wch: c.width }));
+  ws['!merges'] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: lastColIdx } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: lastColIdx } },
+  ];
+
+  const headerRowIndex = 3; // 0-based (Row 4 in Excel)
+  const lastRowIndex = headerRowIndex + rows.length;
+  ws['!autofilter'] = {
+    ref: XLSX.utils.encode_range({
+      s: { r: headerRowIndex, c: 0 },
+      e: { r: Math.max(headerRowIndex, lastRowIndex), c: lastColIdx },
+    }),
+  };
+
+  // Force text format (@) on PIN, phone, code, username columns to preserve leading zeros (e.g. 012345, 090...)
+  for (let r = headerRowIndex + 1; r <= lastRowIndex; r++) {
+    for (let c = 0; c < cols.length; c++) {
+      if (!cols[c].forceText) continue;
+      const addr = XLSX.utils.encode_cell({ r, c });
+      const cell = ws[addr];
+      if (cell) {
+        cell.t = 's';
+        cell.v = String(cell.v ?? '');
+        cell.z = '@';
+      }
+    }
+  }
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'TaiKhoanHocSinh');
+  const scopeSlug = sanitizeFileSegment(scopeLabel === 'Tất cả lớp' ? 'TatCaLop' : `Lop_${scopeLabel}`);
+  const filename = `${filePrefix || 'TaiKhoan_HocSinh'}_${scopeSlug}_${dateIso}.xlsx`;
+  XLSX.writeFile(wb, filename);
+  return filename;
 }
 
 interface ImportPreviewRow {
@@ -48,8 +214,24 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
   const [pinReveal, setPinReveal] = useState<{
     title: string;
     items: { label: string; username: string; pin: string }[];
+    exportPayload?: {
+      rows: ExportAccountRow[];
+      scopeLabel: string;
+      includeStudent: boolean;
+      includeParent: boolean;
+    };
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState('');
+  const [exportNotice, setExportNotice] = useState('');
+
+  // Export accounts Excel modal
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [exportScope, setExportScope] = useState<string>('all'); // 'all' | 'filtered' | classroomId
+  const [exportIncludeStudent, setExportIncludeStudent] = useState(true);
+  const [exportIncludeParent, setExportIncludeParent] = useState(true);
+  const [exportPinMode, setExportPinMode] = useState<'keep_existing' | 'reset_missing' | 'reset_all'>('keep_existing');
+  const [exporting, setExporting] = useState(false);
+  const [exportModalError, setExportModalError] = useState('');
 
   // Bulk import modal
   const [showImport, setShowImport] = useState(false);
@@ -143,6 +325,7 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
             parentPhone: formParentPhone.trim(),
           }),
         });
+        const clsName = classrooms.find((c) => c.id === res.student.classId)?.name || 'Chưa xếp lớp';
         setEditModal({ open: false, editing: null });
         setPinReveal({
           title: `Cấp tài khoản mới cho em ${res.student.fullName}`,
@@ -150,6 +333,29 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
             { label: 'Học sinh', username: res.oneTimePins.studentUsername, pin: res.oneTimePins.studentPin },
             { label: 'Phụ huynh', username: res.oneTimePins.parentUsername, pin: res.oneTimePins.parentPin },
           ],
+          exportPayload: {
+            scopeLabel: clsName,
+            includeStudent: true,
+            includeParent: true,
+            rows: [
+              {
+                stt: 1,
+                id: res.student.id,
+                code: res.student.code,
+                fullName: res.student.fullName,
+                classId: res.student.classId,
+                className: clsName,
+                parentName: res.student.parentName || '',
+                parentPhone: res.student.parentPhone || '',
+                studentUsername: res.oneTimePins.studentUsername,
+                studentPin: res.oneTimePins.studentPin,
+                parentUsername: res.oneTimePins.parentUsername,
+                parentPin: res.oneTimePins.parentPin,
+                studentLocked: Boolean(res.student.studentLocked),
+                parentLocked: Boolean(res.student.parentLocked),
+              },
+            ],
+          },
         });
       }
       await loadAll();
@@ -180,7 +386,31 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
             pin: res.newPin,
           },
         ],
+        exportPayload: {
+          scopeLabel: s.className || 'HocSinh',
+          includeStudent: target === 'student',
+          includeParent: target === 'parent',
+          rows: [
+            {
+              stt: 1,
+              id: s.id,
+              code: s.code,
+              fullName: s.fullName,
+              classId: s.classId,
+              className: s.className,
+              parentName: s.parentName || '',
+              parentPhone: s.parentPhone || '',
+              studentUsername: s.studentUsername,
+              studentPin: target === 'student' ? res.newPin : null,
+              parentUsername: s.parentUsername,
+              parentPin: target === 'parent' ? res.newPin : null,
+              studentLocked: false,
+              parentLocked: false,
+            },
+          ],
+        },
       });
+      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể cấp lại mã PIN.');
     }
@@ -304,18 +534,146 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
       onDataChanged();
 
       if (res.created.length > 0) {
+        const classLookup = new Map(classrooms.map((c) => [c.id, c.name]));
+        const uniqueClasses = Array.from(new Set(res.created.map((c) => classLookup.get(c.student.classId) || 'Chưa xếp lớp')));
+        const scopeLabel = uniqueClasses.length === 1 ? uniqueClasses[0] : 'NhieuLop';
         setPinReveal({
-          title: `Đã nhập thành công ${res.createdCount} học sinh (Lưu lại bảng PIN một lần duy nhất)`,
+          title: `Đã nhập thành công ${res.createdCount} học sinh (Có thể tải ngay file Excel tài khoản & PIN)`,
           items: res.created.flatMap((c) => [
             { label: `HS · ${c.student.fullName}`, username: c.student.studentUsername, pin: c.studentPin },
             { label: `PH · ${c.student.fullName}`, username: c.student.parentUsername, pin: c.parentPin },
           ]),
+          exportPayload: {
+            scopeLabel,
+            includeStudent: true,
+            includeParent: true,
+            rows: res.created.map((c, idx) => ({
+              stt: idx + 1,
+              id: c.student.id,
+              code: c.student.code,
+              fullName: c.student.fullName,
+              classId: c.student.classId,
+              className: classLookup.get(c.student.classId) || 'Chưa xếp lớp',
+              parentName: c.student.parentName || '',
+              parentPhone: c.student.parentPhone || '',
+              studentUsername: c.student.studentUsername,
+              studentPin: c.studentPin,
+              parentUsername: c.student.parentUsername,
+              parentPin: c.parentPin,
+              studentLocked: Boolean(c.student.studentLocked),
+              parentLocked: Boolean(c.student.parentLocked),
+            })),
+          },
         });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Nhập danh sách thất bại.');
     } finally {
       setImporting(false);
+    }
+  };
+
+  const exportTargetStudents = useMemo(() => {
+    if (exportScope === 'filtered') return filteredStudents;
+    if (exportScope === 'all') return students;
+    return students.filter((s) => s.classId === exportScope);
+  }, [exportScope, filteredStudents, students]);
+
+  const exportPinStats = useMemo(() => {
+    let missingStudent = 0;
+    let missingParent = 0;
+    for (const s of exportTargetStudents) {
+      if (exportIncludeStudent && !s.hasStoredStudentPin) missingStudent += 1;
+      if (exportIncludeParent && !s.hasStoredParentPin) missingParent += 1;
+    }
+    const missingAnyStudents = exportTargetStudents.filter(
+      (s) => (exportIncludeStudent && !s.hasStoredStudentPin) || (exportIncludeParent && !s.hasStoredParentPin),
+    ).length;
+    return {
+      total: exportTargetStudents.length,
+      missingStudent,
+      missingParent,
+      missingAnyStudents,
+    };
+  }, [exportTargetStudents, exportIncludeStudent, exportIncludeParent]);
+
+  useEffect(() => {
+    if (exportPinMode === 'reset_missing' && exportPinStats.missingAnyStudents === 0) {
+      setExportPinMode('keep_existing');
+    }
+  }, [exportPinMode, exportPinStats.missingAnyStudents]);
+
+  const openExportModal = () => {
+    setExportModalError('');
+    setExportNotice('');
+    const initialScope = searchQuery.trim() ? 'filtered' : selectedClass;
+    setExportScope(initialScope);
+    setExportIncludeStudent(true);
+    setExportIncludeParent(true);
+    setExportPinMode('keep_existing');
+    setShowExportModal(true);
+  };
+
+  const handleExportAccountsExcel = async () => {
+    if (!exportIncludeStudent && !exportIncludeParent) {
+      setExportModalError('Vui lòng chọn ít nhất một loại tài khoản (Học sinh hoặc Phụ huynh).');
+      return;
+    }
+    if (exportTargetStudents.length === 0) {
+      setExportModalError('Không có học sinh nào trong phạm vi đã chọn để xuất.');
+      return;
+    }
+    setExporting(true);
+    setExportModalError('');
+    setError('');
+    try {
+      const payload: {
+        classId: string;
+        studentIds?: string[];
+        includeStudent: boolean;
+        includeParent: boolean;
+        pinMode: 'keep_existing' | 'reset_missing' | 'reset_all';
+      } = {
+        classId: exportScope === 'filtered' ? selectedClass : exportScope,
+        includeStudent: exportIncludeStudent,
+        includeParent: exportIncludeParent,
+        pinMode: exportPinMode,
+      };
+      if (exportScope === 'filtered') {
+        payload.studentIds = filteredStudents.map((s) => s.id);
+      }
+
+      const res = await apiFetch<ExportAccountsResponse>('/api/teacher/students/export-accounts', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+
+      const scopeLabel =
+        exportScope === 'filtered'
+          ? `${res.scopeLabel} (đang lọc)`
+          : res.scopeLabel;
+
+      const filename = buildAccountsWorkbookAndDownload({
+        rows: res.rows,
+        scopeLabel,
+        includeStudent: res.includeStudent,
+        includeParent: res.includeParent,
+      });
+
+      setShowExportModal(false);
+      const resetNotes: string[] = [];
+      if (res.resetStudentCount > 0) resetNotes.push(`đã cấp mới ${res.resetStudentCount} PIN HS`);
+      if (res.resetParentCount > 0) resetNotes.push(`đã cấp mới ${res.resetParentCount} PIN PH`);
+      const extra = resetNotes.length > 0 ? ` (${resetNotes.join(', ')})` : '';
+      setExportNotice(`Đã xuất thành công file ${filename} gồm ${res.totalCount} học sinh${extra}.`);
+
+      if (res.resetStudentCount > 0 || res.resetParentCount > 0) {
+        await loadAll();
+      }
+    } catch (err) {
+      setExportModalError(err instanceof Error ? err.message : 'Không thể xuất file Excel tài khoản học sinh.');
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -328,11 +686,20 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
           <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4]" />
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
+          <button
+            type="button"
+            disabled={students.length === 0}
+            onClick={openExportModal}
+            className="inline-flex items-center gap-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 px-4 sm:px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-emerald-600/20 transition cursor-pointer whitespace-nowrap"
+          >
+            <Download className="w-4 h-4" />
+            Xuất tài khoản Excel
+          </button>
           <button
             type="button"
             onClick={() => setShowImport(true)}
-            className="inline-flex items-center gap-2 rounded-2xl bg-[#00a8cc] hover:bg-[#0090b0] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-cyan-500/20 transition cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-2 rounded-2xl bg-[#00a8cc] hover:bg-[#0090b0] px-4 sm:px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-cyan-500/20 transition cursor-pointer whitespace-nowrap"
           >
             <FileSpreadsheet className="w-4 h-4" />
             Nhập danh sách
@@ -340,13 +707,27 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
           <button
             type="button"
             onClick={openAddModal}
-            className="btn-primary-gradient inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-indigo-500/20 transition cursor-pointer whitespace-nowrap"
+            className="btn-primary-gradient inline-flex items-center gap-2 rounded-2xl px-4 sm:px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-indigo-500/20 transition cursor-pointer whitespace-nowrap"
           >
             <Plus className="w-5 h-5" />
             Thêm học sinh
           </button>
         </div>
       </div>
+
+      {exportNotice && (
+        <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm font-semibold text-emerald-800 flex items-center justify-between gap-3">
+          <span>{exportNotice}</span>
+          <button
+            type="button"
+            onClick={() => setExportNotice('')}
+            className="p-1 rounded-lg text-emerald-700 hover:bg-emerald-100 cursor-pointer shrink-0"
+            aria-label="Đóng thông báo"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-sm font-medium text-rose-700">
@@ -625,7 +1006,7 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
               </div>
             </div>
             <p className="text-xs text-slate-400">
-              Mã PIN được băm an toàn trên máy chủ và không thể xem lại. Dùng nút “PIN HS” hoặc “PIN PH” để cấp mã mới.
+              Mã PIN được bảo mật an toàn trên máy chủ. Dùng nút “PIN HS” / “PIN PH” để cấp mã mới, hoặc dùng “Xuất tài khoản Excel” để tải danh sách tài khoản và mật khẩu.
             </p>
           </div>
         </div>
@@ -672,7 +1053,20 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
                   </div>
                 ))}
               </div>
-              <div className="flex justify-end">
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {pinReveal.exportPayload && pinReveal.exportPayload.rows.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const filename = buildAccountsWorkbookAndDownload(pinReveal.exportPayload!);
+                      setExportNotice(`Đã tải file ${filename} (${pinReveal.exportPayload!.rows.length} học sinh).`);
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2.5 text-xs font-bold text-white transition cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    Xuất file Excel (.xlsx)
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setPinReveal(null)}
@@ -814,6 +1208,212 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
                   ? 'Đang nhập...'
                   : `Lưu ${previewRows.filter((r) => !r.error).length} học sinh hợp lệ`}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Export Student Accounts Excel Modal */}
+      {showExportModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-xl rounded-[26px] bg-white shadow-2xl overflow-hidden">
+            <div className="rainbow-top-bar h-1 w-full" />
+            <div className="p-6 border-b border-slate-100 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-extrabold text-slate-900">Xuất tài khoản &amp; mật khẩu học sinh (Excel)</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Tải file .xlsx đầy đủ tên đăng nhập, mã PIN (giữ nguyên số 0 ở đầu) để gửi cho lớp.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowExportModal(false)}
+                className="p-2 rounded-xl text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
+              {exportModalError && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700">
+                  {exportModalError}
+                </div>
+              )}
+
+              {/* Scope */}
+              <div>
+                <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 mb-2">
+                  1. Chọn phạm vi học sinh
+                </label>
+                <select
+                  value={exportScope}
+                  onChange={(e) => setExportScope(e.target.value)}
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-slate-800 focus:outline-none focus:border-emerald-500"
+                >
+                  <option value="all">Tất cả lớp ({students.length} học sinh)</option>
+                  {searchQuery.trim() && (
+                    <option value="filtered">
+                      Theo kết quả tìm kiếm hiện tại ({filteredStudents.length} học sinh)
+                    </option>
+                  )}
+                  {classrooms.map((c) => {
+                    const count = students.filter((s) => s.classId === c.id).length;
+                    return (
+                      <option key={c.id} value={c.id}>
+                        Lớp {c.name} ({count} học sinh)
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {/* Account Types */}
+              <div>
+                <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 mb-2">
+                  2. Nội dung xuất trong file Excel
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="flex items-center gap-2.5 rounded-xl border border-slate-200 px-3.5 py-3 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeStudent}
+                      onChange={(e) => setExportIncludeStudent(e.target.checked)}
+                      className="w-4 h-4 rounded accent-emerald-600"
+                    />
+                    <span className="text-sm font-bold text-slate-800">Tài khoản &amp; PIN Học sinh</span>
+                  </label>
+                  <label className="flex items-center gap-2.5 rounded-xl border border-slate-200 px-3.5 py-3 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeParent}
+                      onChange={(e) => setExportIncludeParent(e.target.checked)}
+                      className="w-4 h-4 rounded accent-emerald-600"
+                    />
+                    <span className="text-sm font-bold text-slate-800">Kèm tài khoản &amp; PIN Phụ huynh</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Password Mode */}
+              <div>
+                <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-500 mb-2">
+                  3. Xử lý mật khẩu (mã PIN 6 số)
+                </label>
+                <div className="space-y-2.5">
+                  <label
+                    className={`flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition ${
+                      exportPinMode === 'keep_existing'
+                        ? 'border-emerald-500 bg-emerald-50/60'
+                        : 'border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="exportPinMode"
+                      checked={exportPinMode === 'keep_existing'}
+                      onChange={() => setExportPinMode('keep_existing')}
+                      className="mt-0.5 accent-emerald-600"
+                    />
+                    <div className="text-xs">
+                      <div className="font-extrabold text-slate-900 text-sm">
+                        Giữ nguyên mật khẩu hiện tại (không đổi PIN đang dùng)
+                      </div>
+                      <div className="text-slate-600 mt-0.5">
+                        {exportPinStats.missingAnyStudents === 0 ? (
+                          <span className="text-emerald-700 font-semibold">
+                            Đã có sẵn mật khẩu cho đủ {exportPinStats.total}/{exportPinStats.total} học sinh.
+                          </span>
+                        ) : (
+                          <span>
+                            Có <strong className="text-amber-700">{exportPinStats.missingAnyStudents}/{exportPinStats.total} học sinh</strong> được tạo trước bản cập nhật này nên chưa có mã PIN lưu sẵn (file sẽ ghi chú cần cấp mới).
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </label>
+
+                  {exportPinStats.missingAnyStudents > 0 && (
+                    <label
+                      className={`flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition ${
+                        exportPinMode === 'reset_missing'
+                          ? 'border-indigo-500 bg-indigo-50/60'
+                          : 'border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="exportPinMode"
+                        checked={exportPinMode === 'reset_missing'}
+                        onChange={() => setExportPinMode('reset_missing')}
+                        className="mt-0.5 accent-indigo-600"
+                      />
+                      <div className="text-xs">
+                        <div className="font-extrabold text-slate-900 text-sm">
+                          Chỉ cấp PIN mới cho {exportPinStats.missingAnyStudents} học sinh chưa lưu mật khẩu
+                        </div>
+                        <div className="text-slate-600 mt-0.5">
+                          Giữ nguyên PIN của các em đã có sẵn; chỉ tạo mã PIN 6 số mới cho tài khoản cũ để file Excel đủ 100% mật khẩu.
+                        </div>
+                      </div>
+                    </label>
+                  )}
+
+                  <label
+                    className={`flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition ${
+                      exportPinMode === 'reset_all'
+                        ? 'border-amber-500 bg-amber-50/70'
+                        : 'border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="exportPinMode"
+                      checked={exportPinMode === 'reset_all'}
+                      onChange={() => setExportPinMode('reset_all')}
+                      className="mt-0.5 accent-amber-600"
+                    />
+                    <div className="text-xs">
+                      <div className="font-extrabold text-slate-900 text-sm flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                        Cấp lại mật khẩu (PIN) mới cho toàn bộ {exportPinStats.total} học sinh
+                      </div>
+                      <div className="text-amber-800 mt-0.5">
+                        Lưu ý: Mã PIN cũ sẽ hết hiệu lực ngay lập tức sau khi xuất; hãy gửi file Excel mới cho học sinh / phụ huynh.
+                      </div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-5 border-t border-slate-100 bg-slate-50 flex items-center justify-between gap-3">
+              <span className="text-xs font-bold text-slate-500 tabular-nums">
+                Sẽ xuất: {exportPinStats.total} học sinh
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowExportModal(false)}
+                  className="rounded-xl bg-white border border-slate-200 hover:bg-slate-100 px-4 py-2.5 text-xs font-bold text-slate-700 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  disabled={exporting || exportPinStats.total === 0 || (!exportIncludeStudent && !exportIncludeParent)}
+                  onClick={handleExportAccountsExcel}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 px-5 py-2.5 text-xs font-bold text-white shadow-sm cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  {exporting ? 'Đang tạo file Excel...' : 'Tải file Excel (.xlsx)'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -3,12 +3,19 @@ import { Bot, Download, FileText, FileUp, Plus, Search, SlidersHorizontal, X } f
 import { WordExportModal } from '../exams/ai-tool/WordExportModal';
 import {
   DIFFICULTY_LEVELS,
-  MATH_TOPICS,
+  EXAM_CATEGORIES,
   type DifficultyLevel,
   type Exam,
   type GradeLevel,
 } from '../../types';
 import { apiFetch, removeDiacritics } from '../../lib/api';
+import {
+  canonicalizeCategoryLabel,
+  filterValidLessonIdsForGrade,
+  formatKnttLessonsDisplay,
+  normalizeCategoryKey,
+} from '../../lib/knttCatalog';
+import { KnttLessonPicker } from '../common/KnttLessonPicker';
 
 interface EnrichedExam extends Exam {
   completionStatus: 'not_assigned' | 'no_submission' | 'in_progress' | 'completed';
@@ -38,8 +45,9 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
   // Advanced Filters
   const [searchQuery, setSearchQuery] = useState('');
   const [gradeFilter, setGradeFilter] = useState<'all' | GradeLevel>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [difficultyFilter, setDifficultyFilter] = useState<'all' | DifficultyLevel>('all');
-  const [topicFilter, setTopicFilter] = useState<string>('all');
+  const [lessonFilterIds, setLessonFilterIds] = useState<string[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
   const [confirmDelete, setConfirmDelete] = useState<EnrichedExam | null>(null);
@@ -66,30 +74,47 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
     const q = removeDiacritics(searchQuery.trim());
     return exams.filter((ex) => {
       if (gradeFilter !== 'all' && ex.grade !== gradeFilter) return false;
+      if (categoryFilter !== 'all') {
+        if (normalizeCategoryKey(canonicalizeCategoryLabel(ex.category)) !== normalizeCategoryKey(categoryFilter)) {
+          return false;
+        }
+      }
       if (difficultyFilter !== 'all' && ex.difficulty !== difficultyFilter) return false;
-      if (topicFilter !== 'all' && ex.topic !== topicFilter) return false;
+      if (lessonFilterIds.length > 0) {
+        const exLessons = ex.lessonIds || ex.knowledgeScope?.lessonIds || [];
+        if (gradeFilter === 'all' || exLessons.length === 0) return false;
+        if (!lessonFilterIds.some((id) => exLessons.includes(id))) return false;
+      }
       if (statusFilter !== 'all' && ex.completionStatus !== statusFilter) return false;
       if (q) {
-        const hay = removeDiacritics(`${ex.title} ${ex.topic} ${ex.difficulty} ${ex.category}`);
+        const lessonDisplay = formatKnttLessonsDisplay(ex.grade, ex.lessonIds, ex.topic);
+        const hay = removeDiacritics(`${ex.title} ${ex.topic} ${lessonDisplay} ${ex.difficulty} ${ex.category}`);
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [exams, gradeFilter, difficultyFilter, topicFilter, statusFilter, searchQuery]);
+  }, [exams, gradeFilter, categoryFilter, difficultyFilter, lessonFilterIds, statusFilter, searchQuery]);
 
   const activeFilterCount =
     (gradeFilter !== 'all' ? 1 : 0) +
+    (categoryFilter !== 'all' ? 1 : 0) +
     (difficultyFilter !== 'all' ? 1 : 0) +
-    (topicFilter !== 'all' ? 1 : 0) +
+    (lessonFilterIds.length > 0 ? 1 : 0) +
     (statusFilter !== 'all' ? 1 : 0) +
     (searchQuery.trim() ? 1 : 0);
 
   const resetFilters = () => {
     setSearchQuery('');
     setGradeFilter('all');
+    setCategoryFilter('all');
     setDifficultyFilter('all');
-    setTopicFilter('all');
+    setLessonFilterIds([]);
     setStatusFilter('all');
+  };
+
+  const handleGradeFilterChange = (next: 'all' | GradeLevel) => {
+    setGradeFilter(next);
+    setLessonFilterIds((prev) => (next === 'all' ? [] : filterValidLessonIdsForGrade(next, prev)));
   };
 
   const handleDelete = async () => {
@@ -200,13 +225,26 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
 
           <select
             value={gradeFilter}
-            onChange={(e) => setGradeFilter(e.target.value === 'all' ? 'all' : (Number(e.target.value) as GradeLevel))}
+            onChange={(e) => handleGradeFilterChange(e.target.value === 'all' ? 'all' : (Number(e.target.value) as GradeLevel))}
             className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
           >
             <option value="all">Tất cả khối</option>
             <option value={10}>Khối 10</option>
             <option value={11}>Khối 11</option>
             <option value={12}>Khối 12</option>
+          </select>
+
+          <select
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="all">Tất cả loại bài</option>
+            {EXAM_CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
           </select>
 
           <select
@@ -223,19 +261,6 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
           </select>
 
           <select
-            value={topicFilter}
-            onChange={(e) => setTopicFilter(e.target.value)}
-            className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
-          >
-            <option value="all">Tất cả chủ đề Toán</option>
-            {MATH_TOPICS.map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
-
-          <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
@@ -247,6 +272,15 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
             <option value="completed">Đã hoàn thành 100%</option>
           </select>
         </div>
+
+        <KnttLessonPicker
+          idPrefix="exams-filter-scope"
+          grade={gradeFilter === 'all' ? null : gradeFilter}
+          onGradeSelectInsideMenu={(g) => handleGradeFilterChange(g)}
+          selectedLessonIds={lessonFilterIds}
+          onSelectedLessonIdsChange={setLessonFilterIds}
+          filterMode={true}
+        />
       </div>
 
       {/* Exams Table */}
@@ -298,7 +332,7 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
                         )}
                       </div>
                       <div className="mt-1 text-xs text-slate-500">
-                        {ex.topic} · {ex.difficulty} · {statusLabel(ex.completionStatus)}
+                        {formatKnttLessonsDisplay(ex.grade, ex.lessonIds, ex.topic)} · {ex.difficulty} · {statusLabel(ex.completionStatus)}
                         {ex.totalAssigned > 0 && ` (${ex.totalSubmitted}/${ex.totalAssigned})`}
                       </div>
                     </td>

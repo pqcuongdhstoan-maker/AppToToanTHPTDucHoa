@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfjsWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
@@ -7,7 +7,6 @@ import {
   ArrowUp,
   CheckCircle2,
   Crop,
-  Eye,
   FileImage,
   FileText,
   FileUp,
@@ -23,6 +22,7 @@ import type { GradeLevel } from '../../../types';
 import type {
   IngestedSourceFile,
   SourceCropRegion,
+  SourceScopePrecheckResult,
   SourceStructureBlueprint,
   SourceUsageMode,
 } from '../../../lib/aiExamTypes';
@@ -34,17 +34,72 @@ import { RichMathContent } from '../../RichMathContent';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorkerUrl;
 
-interface SourceUploaderPanelProps {
-  sources: IngestedSourceFile[];
-  onSourcesChange: (next: IngestedSourceFile[]) => void;
-  usageMode: SourceUsageMode;
-  onUsageModeChange: (mode: SourceUsageMode) => void;
-  blueprint: SourceStructureBlueprint | null;
-  onBlueprintChange: (bp: SourceStructureBlueprint | null) => void;
-  onBusyChange?: (busy: boolean, stage?: 'reading_files' | 'recognizing') => void;
+const MAX_SIZE_MB_BY_EXT: Record<string, number> = {
+  docx: 20,
+  pdf: 20,
+  jpg: 10,
+  jpeg: 10,
+  png: 10,
+  webp: 10,
+};
+
+export const MAX_SOURCE_DESCRIPTION_CHARS = 3000;
+
+export function formatFileSizeVi(bytes: number): string {
+  if (bytes >= 1048576) {
+    return `${(bytes / 1048576).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toLocaleString('vi-VN', { maximumFractionDigits: 1 })} KB`;
+  }
+  return `${bytes} B`;
 }
 
-async function extractPdfPagesClient(file: File): Promise<{
+function getFileExtension(filename: string): string {
+  return filename.includes('.') ? filename.split('.').pop()!.toLowerCase() : '';
+}
+
+function validateClientFile(file: File): string {
+  const ext = getFileExtension(file.name);
+  if (!Object.prototype.hasOwnProperty.call(MAX_SIZE_MB_BY_EXT, ext)) {
+    return 'Định dạng chưa hỗ trợ. Chọn DOCX, PDF, JPG, JPEG, PNG hoặc WEBP.';
+  }
+  if (!(file.size > 0)) {
+    return 'Tệp trống. Vui lòng chọn lại.';
+  }
+  const limitMb = MAX_SIZE_MB_BY_EXT[ext];
+  if (file.size > limitMb * 1048576) {
+    return `Vượt giới hạn ${limitMb} MB cho mỗi tệp.`;
+  }
+  return '';
+}
+
+async function computeFileHashHex(file: File): Promise<string> {
+  try {
+    const buf = await file.arrayBuffer();
+    if (globalThis.crypto?.subtle) {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+    // Deterministic lightweight fallback if crypto.subtle unavailable in non-secure HTTP context
+    const bytes = new Uint8Array(buf);
+    let h1 = 2166136261;
+    let h2 = 0;
+    const step = Math.max(1, Math.floor(bytes.length / 4096));
+    for (let i = 0; i < bytes.length; i += step) {
+      h1 ^= bytes[i];
+      h1 = Math.imul(h1, 16777619);
+      h2 = (h2 + bytes[i] * ((i % 31) + 1)) >>> 0;
+    }
+    return `fnv_${bytes.length}_${(h1 >>> 0).toString(16)}_${h2.toString(16)}`;
+  } catch {
+    return `meta_${file.size}_${file.lastModified}`;
+  }
+}
+
+export async function extractPdfPagesClient(file: File): Promise<{
   pageTexts: Array<{ page: number; text: string; isScanned: boolean }>;
   renderedPageImages: Array<{ page: number; base64: string; mimeType: string }>;
 }> {
@@ -96,7 +151,7 @@ async function extractPdfPagesClient(file: File): Promise<{
   return { pageTexts, renderedPageImages };
 }
 
-async function renderTransformedImageBase64(
+export async function renderTransformedImageBase64(
   imgSrc: string,
   rotateDeg = 0,
   crop?: { x: number; y: number; w: number; h: number },
@@ -143,6 +198,23 @@ async function renderTransformedImageBase64(
   });
 }
 
+interface SourceUploaderPanelProps {
+  sources: IngestedSourceFile[];
+  onSourcesChange: (next: IngestedSourceFile[]) => void;
+  usageMode: SourceUsageMode;
+  onUsageModeChange: (mode: SourceUsageMode) => void;
+  blueprint: SourceStructureBlueprint | null;
+  onBlueprintChange: (bp: SourceStructureBlueprint | null) => void;
+  onBusyChange?: (busy: boolean, stage?: 'reading_files' | 'recognizing') => void;
+  // Dedicated multi-line teacher description box for Mode B
+  sourceDescription: string;
+  onSourceDescriptionChange: (val: string) => void;
+  // Pre-generation conflict/shortage warnings
+  precheck?: SourceScopePrecheckResult | null;
+  restoredMissingFiles?: string[];
+  onDismissMissingFiles?: () => void;
+}
+
 export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
   sources,
   onSourcesChange,
@@ -151,14 +223,26 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
   blueprint,
   onBlueprintChange,
   onBusyChange,
+  sourceDescription,
+  onSourceDescriptionChange,
+  precheck,
+  restoredMissingFiles = [],
+  onDismissMissingFiles,
 }) => {
   const [, setTick] = useState(0);
   const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
   const [ocrLoadingId, setOcrLoadingId] = useState<string | null>(null);
   const [analyzingBp, setAnalyzingBp] = useState(false);
+  const [validationMessages, setValidationMessages] = useState<string[]>([]);
   const [error, setError] = useState('');
+
+  // Keep latest sources ref so sequential batches never overwrite concurrent state
+  const sourcesRef = useRef(sources);
+  sourcesRef.current = sources;
 
   // Preview + Crop modal for Image / PDF page
   const [previewTarget, setPreviewTarget] = useState<{
@@ -178,35 +262,70 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
   useEffect(() => {
     const ids = sources.flatMap((s) => [
       ...s.previewMediaIds,
-      ...Object.values(s.mediaMap || {}).map((m: any) => m?.mediaId).filter(Boolean),
+      ...Object.values(s.mediaMap || {})
+        .map((m: any) => m?.mediaId)
+        .filter(Boolean),
     ]);
     if (ids.length > 0) preloadMediaIds(ids);
   }, [sources]);
 
-  // Auto-analyze structure blueprint whenever switching to structure_new or sources change
+  // Auto-analyze structure blueprint whenever switching to structure_new or valid sources change
+  const validSourceKey = sources
+    .filter((s) => s.status !== 'error')
+    .map((s) => `${s.id}:${s.extractedQuestions.length}:${s.selectedQuestionIds.length}`)
+    .join('|');
+
   useEffect(() => {
-    if (usageMode !== 'structure_new' || sources.length === 0) return;
+    const valid = sources.filter((s) => s.status !== 'error');
+    if (usageMode !== 'structure_new' || valid.length === 0) return;
     setAnalyzingBp(true);
     apiFetch<{ blueprint: SourceStructureBlueprint }>('/api/teacher-ai-tool/source/analyze', {
       method: 'POST',
-      body: JSON.stringify({ sources }),
+      body: JSON.stringify({ sources: valid }),
     })
       .then((res) => onBlueprintChange(res.blueprint))
       .catch(() => {})
       .finally(() => setAnalyzingBp(false));
-  }, [usageMode, sources.map((s) => `${s.id}:${s.extractedQuestions.length}:${s.selectedQuestionIds.length}`).join('|')]);
+  }, [usageMode, validSourceKey]);
 
   const handleFilesSelected = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
     setError('');
+    setValidationMessages([]);
     setUploading(true);
     onBusyChange?.(true, 'reading_files');
 
+    const batchErrors: string[] = [];
+    const currentSources = [...sourcesRef.current];
     const added: IngestedSourceFile[] = [];
+
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
-      setUploadProgress(`Đang đọc tệp ${i + 1}/${files.length}: ${f.name}...`);
+      setUploadProgress(`Đang kiểm tra & đọc tệp ${i + 1}/${files.length}: ${f.name}...`);
+
+      // 1. Client-side format, empty-file & size check
+      const clientProblem = validateClientFile(f);
+      if (clientProblem) {
+        batchErrors.push(`${f.name} — ${clientProblem}`);
+        continue;
+      }
+
+      // 2. Duplicate check against existing sources and earlier files in this batch (by name + size + content hash)
+      const contentHash = await computeFileHashHex(f);
+      const isDuplicate = [...currentSources, ...added].some(
+        (existing) =>
+          existing.status !== 'error' &&
+          existing.filename === f.name &&
+          existing.sizeBytes === f.size &&
+          (!existing.contentHash || existing.contentHash === contentHash),
+      );
+      if (isDuplicate) {
+        batchErrors.push(`${f.name} — Tệp đã có trong danh sách.`);
+        continue;
+      }
+
+      // 3. Upload & parse via real server endpoint (validates real magic bytes, size, and extracts content)
       try {
         const fd = new FormData();
         fd.append('file', f);
@@ -226,16 +345,29 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
           method: 'POST',
           body: fd,
         });
-        added.push(res.sourceFile);
+        const sf: IngestedSourceFile = {
+          ...res.sourceFile,
+          contentHash: res.sourceFile.contentHash || contentHash,
+        };
+        if (sf.status === 'error') {
+          batchErrors.push(`${f.name} — ${sf.errorMessage || 'Không thể đọc tệp.'}`);
+        }
+        added.push(sf);
       } catch (err) {
+        const msg = err instanceof Error ? err.message : `Không thể đọc tệp "${f.name}".`;
+        batchErrors.push(`${f.name} — ${msg}`);
         added.push({
           id: `src_err_${Date.now()}_${i}`,
           filename: f.name,
-          kind: f.name.toLowerCase().endsWith('.pdf') ? 'pdf' : f.name.toLowerCase().endsWith('.docx') ? 'docx' : 'image',
+          kind: f.name.toLowerCase().endsWith('.pdf')
+            ? 'pdf'
+            : f.name.toLowerCase().endsWith('.docx')
+              ? 'docx'
+              : 'image',
           mimeType: f.type || 'application/octet-stream',
           sizeBytes: f.size,
           status: 'error',
-          errorMessage: err instanceof Error ? err.message : `Không thể đọc tệp "${f.name}".`,
+          errorMessage: msg,
           warnings: [],
           pageCount: 0,
           selectedPages: [],
@@ -243,11 +375,17 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
           extractedQuestions: [],
           selectedQuestionIds: [],
           mediaMap: {},
+          contentHash,
         });
       }
     }
 
-    onSourcesChange([...sources, ...added]);
+    if (added.length > 0) {
+      onSourcesChange([...currentSources, ...added]);
+    }
+    if (batchErrors.length > 0) {
+      setValidationMessages(batchErrors);
+    }
     setUploading(false);
     setUploadProgress('');
     onBusyChange?.(false);
@@ -262,6 +400,7 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
   };
 
   const removeSource = (id: string) => {
+    setValidationMessages([]);
     onSourcesChange(sources.filter((s) => s.id !== id));
   };
 
@@ -272,7 +411,9 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
   const handleRunOcrOnSource = async (src: IngestedSourceFile) => {
     setError('');
     if (!getGeminiApiKey()) {
-      setError('Cần nhập API key Gemini (Settings → API Key) để nhận diện chữ tiếng Việt và công thức từ ảnh/PDF quét.');
+      setError(
+        'Cần nhập API key Gemini (Settings → API Key) để nhận diện chữ tiếng Việt và công thức từ ảnh/PDF quét.',
+      );
       window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
       return;
     }
@@ -344,12 +485,40 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
   const activePreviewSource = previewTarget ? sources.find((s) => s.id === previewTarget.sourceId) : null;
   const activePreviewUrl = previewTarget ? getCachedMediaUrl(previewTarget.mediaId) : undefined;
 
+  const validSources = useMemo(() => sources.filter((s) => s.status !== 'error'), [sources]);
+  const errorSourcesCount = sources.length - validSources.length;
+  const totalValidBytes = useMemo(
+    () => validSources.reduce((acc, s) => acc + (s.sizeBytes || 0), 0),
+    [validSources],
+  );
   const totalExtracted = sources.reduce((acc, s) => acc + s.extractedQuestions.length, 0);
   const totalSelected = sources.reduce((acc, s) => acc + s.selectedQuestionIds.length, 0);
 
+  const getFileStatusBadge = (src: IngestedSourceFile) => {
+    if (src.status === 'error') {
+      return { text: 'Lỗi tệp', cls: 'bg-rose-100 text-rose-800 border-rose-200' };
+    }
+    if (ocrLoadingId === src.id) {
+      return { text: 'Đang nhận diện AI...', cls: 'bg-cyan-100 text-cyan-800 border-cyan-200' };
+    }
+    if (src.extractedQuestions.length > 0) {
+      return {
+        text: `Sẵn sàng · ${src.extractedQuestions.length} câu`,
+        cls: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+      };
+    }
+    if (src.rawTextSummary && src.rawTextSummary.trim().length > 20) {
+      return { text: 'Đã đọc nội dung', cls: 'bg-sky-100 text-sky-800 border-sky-200' };
+    }
+    if (src.kind === 'image' || src.hasScannedPages) {
+      return { text: 'Sẵn sàng (nhận diện khi tạo)', cls: 'bg-amber-100 text-amber-800 border-amber-200' };
+    }
+    return { text: 'Đã tải lên', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+  };
+
   return (
-    <div className="space-y-4">
-      {/* Privacy scope notice */}
+    <div className="space-y-5">
+      {/* 1. Privacy scope notice */}
       <div className="rounded-2xl bg-indigo-50/70 border border-indigo-200 px-4 py-3 text-xs text-indigo-950 flex items-start gap-2.5">
         <ShieldAlert className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
         <div>
@@ -357,280 +526,443 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
         </div>
       </div>
 
-      {/* Dropzone */}
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragOver(false);
-          if (e.dataTransfer.files?.length) handleFilesSelected(e.dataTransfer.files);
-        }}
-        className={`rounded-2xl border-2 border-dashed p-6 text-center transition ${
-          dragOver
-            ? 'border-cyan-500 bg-cyan-50/60'
-            : 'border-slate-300 bg-slate-50/60 hover:border-indigo-400'
-        }`}
-      >
-        <FileUp className="w-8 h-8 text-indigo-500 mx-auto mb-2" />
-        <div className="text-sm font-extrabold text-slate-800">
-          Kéo thả nhiều tệp đề vào đây hoặc bấm “Chọn tệp”
+      {/* 2. File Attachment Zone ("Đính kèm tệp nguồn *") + Multi-line Description Box */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3.5" aria-labelledby="sourceHeading">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="sourceHeading" className="text-sm sm:text-base font-extrabold text-slate-900">
+            Đính kèm tệp nguồn <span className="text-rose-600" aria-hidden="true">*</span>
+          </h2>
+          <span
+            role="status"
+            aria-live="polite"
+            className={`text-xs font-bold px-2.5 py-1 rounded-full ${
+              validSources.length > 0
+                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                : 'bg-slate-100 text-slate-600'
+            }`}
+          >
+            {validSources.length > 0
+              ? `${validSources.length} tệp hợp lệ · ${formatFileSizeVi(totalValidBytes)}${errorSourcesCount > 0 ? ` (${errorSourcesCount} lỗi)` : ''}`
+              : 'Chưa chọn tệp'}
+          </span>
         </div>
-        <p className="text-xs text-slate-500 mt-1">
-          Hỗ trợ <strong>.docx</strong> (tối đa 20MB), <strong>.pdf</strong> kể cả PDF quét (tối đa 20MB), và ảnh chụp <strong>.jpg, .jpeg, .png, .webp</strong> (tối đa 10MB/ảnh).
-        </p>
-        <div className="mt-3 flex items-center justify-center gap-2">
-          <label className="btn-primary-gradient inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold text-white cursor-pointer">
-            {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileUp className="w-4 h-4" />}
-            {uploading ? uploadProgress || 'Đang đọc tệp...' : 'Chọn tệp từ máy tính'}
-            <input
-              type="file"
-              multiple
-              accept=".docx,.pdf,.jpg,.jpeg,.png,.webp"
-              disabled={uploading}
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files?.length) handleFilesSelected(e.target.files);
-                e.target.value = '';
-              }}
-            />
-          </label>
-        </div>
-      </div>
 
-      {error && (
-        <div className="rounded-xl bg-rose-50 border border-rose-200 px-4 py-2.5 text-xs font-bold text-rose-700">
-          {error}
-        </div>
-      )}
-
-      {/* Uploaded Source Files List */}
-      {sources.length > 0 && (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between text-xs font-extrabold text-slate-700">
-            <span>Danh sách tệp nguồn ({sources.length} tệp · Đã chọn {totalSelected}/{totalExtracted} câu)</span>
-          </div>
-
-          {sources.map((src, idx) => (
-            <div
-              key={src.id}
-              className={`rounded-2xl border p-4 space-y-3 ${
-                src.status === 'error'
-                  ? 'border-rose-300 bg-rose-50/40'
-                  : 'border-slate-200 bg-white'
-              }`}
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <div className="rounded-xl bg-indigo-50 p-2 text-indigo-600 shrink-0">
-                    {src.kind === 'image' ? <FileImage className="w-4 h-4" /> : <FileText className="w-4 h-4" />}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-sm font-extrabold text-slate-900 truncate">{src.filename}</div>
-                    <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2 mt-0.5">
-                      <span>{(src.sizeBytes / 1024).toFixed(0)} KB</span>
-                      <span>· {src.kind.toUpperCase()}</span>
-                      {src.pageCount > 0 && <span>· {src.pageCount} trang</span>}
-                      {src.wordStats && (
-                        <span>
-                          · OMML: <strong>{src.wordStats.ommlCount}</strong>, MathType: <strong>{src.wordStats.mathTypeTotal}</strong>, Eq 3.0: <strong>{src.wordStats.equation3Count}</strong>, Hình: <strong>{src.wordStats.imageCount}</strong>
-                        </span>
-                      )}
-                      {src.piiScrubbedCount ? (
-                        <span className="text-emerald-700 font-semibold">· Đã lọc {src.piiScrubbedCount} dòng PII</span>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  {src.kind === 'image' && (
-                    <button
-                      type="button"
-                      onClick={() => updateSource(src.id, { rotateDeg: ((src.rotateDeg || 0) + 90) % 360 })}
-                      className="inline-flex items-center gap-1 rounded-lg bg-slate-100 hover:bg-slate-200 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 cursor-pointer"
-                      title="Xoay ảnh 90°"
-                    >
-                      <RotateCw className="w-3.5 h-3.5" />
-                      Xoay ({src.rotateDeg || 0}°)
-                    </button>
-                  )}
-                  {src.previewMediaIds.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCropDraft(null);
-                        setPreviewTarget({
-                          sourceId: src.id,
-                          pageNumber: src.selectedPages[0] || 1,
-                          mediaId: src.previewMediaIds[(src.selectedPages[0] || 1) - 1] || src.previewMediaIds[0],
-                        });
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1.5 text-[11px] font-bold text-indigo-700 cursor-pointer"
-                    >
-                      <Crop className="w-3.5 h-3.5" />
-                      Xem &amp; Chọn vùng ({src.cropRegions?.length || 0})
-                    </button>
-                  )}
-                  {(src.kind === 'image' || src.hasScannedPages) && src.status !== 'error' && (
-                    <button
-                      type="button"
-                      disabled={ocrLoadingId === src.id}
-                      onClick={() => handleRunOcrOnSource(src)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-cyan-600 hover:bg-cyan-700 disabled:opacity-50 px-2.5 py-1.5 text-[11px] font-bold text-white cursor-pointer"
-                    >
-                      {ocrLoadingId === src.id ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <ScanSearch className="w-3.5 h-3.5" />
-                      )}
-                      {ocrLoadingId === src.id ? 'Đang nhận diện...' : 'Nhận diện AI'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={idx === 0}
-                    onClick={() => moveSource(idx, -1)}
-                    className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-30 cursor-pointer"
-                    title="Đưa lên"
-                  >
-                    <ArrowUp className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={idx === sources.length - 1}
-                    onClick={() => moveSource(idx, 1)}
-                    className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-30 cursor-pointer"
-                    title="Đưa xuống"
-                  >
-                    <ArrowDown className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => removeSource(src.id)}
-                    className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 cursor-pointer"
-                    title="Bỏ tệp"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+        {/* Restored Draft Missing Files Notice */}
+        {restoredMissingFiles.length > 0 && (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900 flex items-start justify-between gap-2">
+            <div className="space-y-1">
+              <div className="font-extrabold">Một số tệp nguồn của bản nháp trước cần được đính kèm lại:</div>
+              <div>{restoredMissingFiles.join(', ')}</div>
+              <div className="text-[11px] text-amber-800">
+                Nội dung mô tả và phạm vi kiến thức của bản nháp vẫn được giữ nguyên. Thầy vui lòng chọn lại tệp để tạo đề mới.
               </div>
+            </div>
+            {onDismissMissingFiles && (
+              <button
+                type="button"
+                onClick={onDismissMissingFiles}
+                className="p-1 rounded-lg hover:bg-amber-100 text-amber-700 cursor-pointer shrink-0"
+                title="Đóng thông báo"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
 
-              {src.errorMessage && (
-                <div className="rounded-xl bg-rose-100/80 px-3 py-2 text-xs font-bold text-rose-800 flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{src.errorMessage}</span>
-                </div>
-              )}
+        {/* Hidden multi-file input */}
+        <input
+          ref={fileInputRef}
+          id="sourcePicker"
+          type="file"
+          multiple
+          accept=".docx,.pdf,.jpg,.jpeg,.png,.webp"
+          disabled={uploading}
+          className="hidden"
+          aria-label="Chọn tệp nguồn"
+          onChange={(e) => {
+            if (e.target.files?.length) handleFilesSelected(e.target.files);
+            e.target.value = '';
+          }}
+        />
 
-              {src.warnings.length > 0 && (
-                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-900 space-y-0.5">
-                  {src.warnings.slice(0, 4).map((w, wi) => (
-                    <div key={wi}>• {w}</div>
-                  ))}
-                </div>
-              )}
+        {/* Dropzone + Primary Button */}
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => {
+            if (!uploading) fileInputRef.current?.click();
+          }}
+          onKeyDown={(e) => {
+            if ((e.key === 'Enter' || e.key === ' ') && !uploading) {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+          onDragEnter={(e) => {
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setDragOver(true);
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setDragOver(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            dragDepthRef.current = 0;
+            setDragOver(false);
+            if (!uploading && e.dataTransfer.files?.length) {
+              handleFilesSelected(e.dataTransfer.files);
+            }
+          }}
+          className={`rounded-2xl border-2 border-dashed p-5 sm:p-6 text-center transition cursor-pointer ${
+            dragOver
+              ? 'border-indigo-500 bg-indigo-50/70 ring-2 ring-indigo-200'
+              : 'border-indigo-200 bg-[#f8faff] hover:border-indigo-400 hover:bg-indigo-50/40'
+          }`}
+        >
+          <FileUp className="w-8 h-8 text-indigo-500 mx-auto mb-2 pointer-events-none" />
+          <div className="text-sm sm:text-[15px] font-extrabold text-slate-800 pointer-events-none">
+            Kéo thả một hoặc nhiều tệp vào đây
+          </div>
+          <p className="text-xs text-slate-500 mt-1 pointer-events-none">
+            Hỗ trợ <strong>Word (.docx)</strong>, <strong>PDF</strong> kể cả PDF quét (tối đa 20 MB/tệp) · <strong>Ảnh JPG, JPEG, PNG, WEBP</strong> (tối đa 10 MB/ảnh).
+          </p>
+          <div className="mt-3.5 flex items-center justify-center">
+            <span className="btn-primary-gradient inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm pointer-events-none">
+              {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileUp className="w-4 h-4" />}
+              {uploading
+                ? uploadProgress || 'Đang đọc tệp...'
+                : sources.length > 0
+                  ? 'Chọn thêm tệp'
+                  : 'Chọn tệp từ máy tính'}
+            </span>
+          </div>
+        </div>
 
-              {/* PDF Page Selection checkboxes */}
-              {src.kind === 'pdf' && src.pageCount > 1 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <span className="font-bold text-slate-600">Chọn trang sử dụng:</span>
-                  {Array.from({ length: src.pageCount }, (_, pIdx) => pIdx + 1).map((p) => {
-                    const checked = src.selectedPages.includes(p);
-                    return (
+        {/* Client & Server File Validation Errors */}
+        {validationMessages.length > 0 && (
+          <div
+            role="alert"
+            className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs font-semibold text-rose-800 space-y-1"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-extrabold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                Thông báo kiểm tra tệp:
+              </span>
+              <button
+                type="button"
+                onClick={() => setValidationMessages([])}
+                className="text-rose-600 hover:underline text-[11px] font-bold cursor-pointer"
+              >
+                Ẩn
+              </button>
+            </div>
+            {validationMessages.map((msg, idx) => (
+              <div key={idx}>• {msg}</div>
+            ))}
+          </div>
+        )}
+
+        {error && (
+          <div role="alert" className="rounded-xl bg-rose-50 border border-rose-200 px-4 py-2.5 text-xs font-bold text-rose-700">
+            {error}
+          </div>
+        )}
+
+        {/* Uploaded Source Files List */}
+        {sources.length > 0 && (
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold text-slate-700">
+              <span>
+                Danh sách tệp đã đính kèm ({sources.length} tệp · Đã chọn {totalSelected}/{totalExtracted} câu trích xuất)
+              </span>
+            </div>
+
+            {sources.map((src, idx) => {
+              const badge = getFileStatusBadge(src);
+              const fileExt = getFileExtension(src.filename).toUpperCase() || src.kind.toUpperCase();
+              return (
+                <div
+                  key={src.id}
+                  className={`rounded-2xl border p-3.5 sm:p-4 space-y-3 ${
+                    src.status === 'error'
+                      ? 'border-rose-300 bg-rose-50/40'
+                      : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2.5">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <div className="rounded-xl bg-cyan-50 border border-cyan-100 px-2 py-2 text-cyan-800 font-extrabold text-[10px] min-w-[46px] text-center shrink-0 flex flex-col items-center gap-0.5">
+                        {src.kind === 'image' ? <FileImage className="w-3.5 h-3.5" /> : <FileText className="w-3.5 h-3.5" />}
+                        <span>{fileExt}</span>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-extrabold text-slate-900 break-all">{src.filename}</span>
+                          <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-extrabold ${badge.cls}`}>
+                            {badge.text}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1">
+                          <span className="font-semibold text-slate-700">{formatFileSizeVi(src.sizeBytes)}</span>
+                          {src.pageCount > 0 && <span>· {src.pageCount} trang</span>}
+                          {src.wordStats && (
+                            <span>
+                              · OMML: <strong>{src.wordStats.ommlCount}</strong>, MathType:{' '}
+                              <strong>{src.wordStats.mathTypeTotal}</strong>, Eq 3.0:{' '}
+                              <strong>{src.wordStats.equation3Count}</strong>, Hình:{' '}
+                              <strong>{src.wordStats.imageCount}</strong>
+                            </span>
+                          )}
+                          {src.piiScrubbedCount ? (
+                            <span className="text-emerald-700 font-semibold">
+                              · Đã lọc {src.piiScrubbedCount} dòng PII
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {src.kind === 'image' && src.status !== 'error' && (
+                        <button
+                          type="button"
+                          onClick={() => updateSource(src.id, { rotateDeg: ((src.rotateDeg || 0) + 90) % 360 })}
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-100 hover:bg-slate-200 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 cursor-pointer"
+                          title="Xoay ảnh 90°"
+                        >
+                          <RotateCw className="w-3.5 h-3.5" />
+                          Xoay ({src.rotateDeg || 0}°)
+                        </button>
+                      )}
+                      {src.previewMediaIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCropDraft(null);
+                            setPreviewTarget({
+                              sourceId: src.id,
+                              pageNumber: src.selectedPages[0] || 1,
+                              mediaId: src.previewMediaIds[(src.selectedPages[0] || 1) - 1] || src.previewMediaIds[0],
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1.5 text-[11px] font-bold text-indigo-700 cursor-pointer"
+                        >
+                          <Crop className="w-3.5 h-3.5" />
+                          Xem &amp; Chọn vùng ({src.cropRegions?.length || 0})
+                        </button>
+                      )}
+                      {(src.kind === 'image' || src.hasScannedPages) && src.status !== 'error' && (
+                        <button
+                          type="button"
+                          disabled={ocrLoadingId === src.id}
+                          onClick={() => handleRunOcrOnSource(src)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-cyan-600 hover:bg-cyan-700 disabled:opacity-50 px-2.5 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                        >
+                          {ocrLoadingId === src.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ScanSearch className="w-3.5 h-3.5" />
+                          )}
+                          {ocrLoadingId === src.id ? 'Đang nhận diện...' : 'Nhận diện AI'}
+                        </button>
+                      )}
                       <button
-                        key={p}
                         type="button"
-                        onClick={() => {
-                          const next = checked
-                            ? src.selectedPages.filter((x) => x !== p)
-                            : [...src.selectedPages, p].sort((a, b) => a - b);
-                          updateSource(src.id, { selectedPages: next.length > 0 ? next : [p] });
-                        }}
-                        className={`rounded-lg px-2 py-0.5 font-bold cursor-pointer border ${
-                          checked
-                            ? 'bg-indigo-600 text-white border-indigo-600'
-                            : 'bg-white text-slate-600 border-slate-200'
-                        }`}
+                        disabled={idx === 0}
+                        onClick={() => moveSource(idx, -1)}
+                        className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-30 cursor-pointer"
+                        title="Đưa lên"
                       >
-                        Trang {p}
+                        <ArrowUp className="w-3.5 h-3.5" />
                       </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Extracted Questions selector checklist */}
-              {src.extractedQuestions.length > 0 && (
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-extrabold text-slate-700">
-                      Câu hỏi trích được ({src.selectedQuestionIds.length}/{src.extractedQuestions.length} câu được chọn):
-                    </span>
-                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => updateSource(src.id, { selectedQuestionIds: src.extractedQuestions.map((q) => q.id) })}
-                        className="font-bold text-indigo-600 hover:underline cursor-pointer"
+                        disabled={idx === sources.length - 1}
+                        onClick={() => moveSource(idx, 1)}
+                        className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-30 cursor-pointer"
+                        title="Đưa xuống"
                       >
-                        Chọn tất cả
+                        <ArrowDown className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
-                        onClick={() => updateSource(src.id, { selectedQuestionIds: [] })}
-                        className="font-bold text-slate-500 hover:underline cursor-pointer"
+                        onClick={() => removeSource(src.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold cursor-pointer"
+                        aria-label={`Gỡ tệp ${src.filename}`}
+                        title="Gỡ tệp khỏi đề"
                       >
-                        Bỏ chọn
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Gỡ
                       </button>
                     </div>
                   </div>
-                  <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
-                    {src.extractedQuestions.map((q) => {
-                      const checked = src.selectedQuestionIds.includes(q.id);
-                      return (
-                        <label
-                          key={q.id}
-                          className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer ${
-                            checked ? 'bg-white border-indigo-200' : 'bg-slate-100/60 border-slate-200 opacity-65'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              const next = e.target.checked
-                                ? [...src.selectedQuestionIds, q.id]
-                                : src.selectedQuestionIds.filter((id) => id !== q.id);
-                              updateSource(src.id, { selectedQuestionIds: next });
-                            }}
-                            className="mt-0.5"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <span className="font-extrabold text-indigo-700 mr-1.5">
-                              [Phần {q.sectionKey || '?'} · {q.labelPrefix || 'Câu'} {q.originalNumber ?? q.number}]
-                            </span>
-                            <span className="text-slate-700 line-clamp-2">
-                              <RichMathContent
-                                text={q.prompt.replace(/\[\[media:[^\]]+\]\]/g, ' [Hình] ').slice(0, 180)}
-                                enableLightbox={false}
-                              />
-                            </span>
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
 
-      {/* 3 Source Usage Modes Selector */}
+                  {src.errorMessage && (
+                    <div className="rounded-xl bg-rose-100/80 px-3 py-2 text-xs font-bold text-rose-800 flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{src.errorMessage}</span>
+                    </div>
+                  )}
+
+                  {src.warnings.length > 0 && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-900 space-y-0.5">
+                      {src.warnings.slice(0, 4).map((w, wi) => (
+                        <div key={wi}>• {w}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* PDF Page Selection checkboxes */}
+                  {src.kind === 'pdf' && src.pageCount > 1 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="font-bold text-slate-600">Chọn trang sử dụng:</span>
+                      {Array.from({ length: src.pageCount }, (_, pIdx) => pIdx + 1).map((p) => {
+                        const checked = src.selectedPages.includes(p);
+                        return (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => {
+                              const next = checked
+                                ? src.selectedPages.filter((x) => x !== p)
+                                : [...src.selectedPages, p].sort((a, b) => a - b);
+                              updateSource(src.id, { selectedPages: next.length > 0 ? next : [p] });
+                            }}
+                            className={`rounded-lg px-2 py-0.5 font-bold cursor-pointer border ${
+                              checked
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-white text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            Trang {p}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Extracted Questions selector checklist */}
+                  {src.extractedQuestions.length > 0 && (
+                    <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-extrabold text-slate-700">
+                          Câu hỏi trích được ({src.selectedQuestionIds.length}/{src.extractedQuestions.length} câu được chọn):
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateSource(src.id, { selectedQuestionIds: src.extractedQuestions.map((q) => q.id) })
+                            }
+                            className="font-bold text-indigo-600 hover:underline cursor-pointer"
+                          >
+                            Chọn tất cả
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateSource(src.id, { selectedQuestionIds: [] })}
+                            className="font-bold text-slate-500 hover:underline cursor-pointer"
+                          >
+                            Bỏ chọn
+                          </button>
+                        </div>
+                      </div>
+                      <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                        {src.extractedQuestions.map((q) => {
+                          const checked = src.selectedQuestionIds.includes(q.id);
+                          return (
+                            <label
+                              key={q.id}
+                              className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer ${
+                                checked ? 'bg-white border-indigo-200' : 'bg-slate-100/60 border-slate-200 opacity-65'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const next = e.target.checked
+                                    ? [...src.selectedQuestionIds, q.id]
+                                    : src.selectedQuestionIds.filter((id) => id !== q.id);
+                                  updateSource(src.id, { selectedQuestionIds: next });
+                                }}
+                                className="mt-0.5"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <span className="font-extrabold text-indigo-700 mr-1.5">
+                                  [Phần {q.sectionKey || '?'} · {q.labelPrefix || 'Câu'} {q.originalNumber ?? q.number}]
+                                </span>
+                                <span className="text-slate-700 line-clamp-2">
+                                  <RichMathContent
+                                    text={q.prompt.replace(/\[\[media:[^\]]+\]\]/g, ' [Hình] ').slice(0, 180)}
+                                    enableLightbox={false}
+                                  />
+                                </span>
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <p className="text-xs text-slate-500">
+          Cần ít nhất một tệp nguồn hợp lệ để tạo đề ở mục B. Mọi tệp đính kèm được xử lý riêng tư theo tài khoản giáo viên hiện tại.
+        </p>
+
+        {/* 4. Multi-line Description Box IMMEDIATELY BELOW File Attachment Section */}
+        <div className="pt-3 border-t border-slate-100 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              htmlFor="teacherDescription"
+              className="text-sm font-extrabold text-slate-900"
+            >
+              Mô tả yêu cầu tạo đề{' '}
+              <span className="text-xs font-normal text-slate-500">(không bắt buộc)</span>
+            </label>
+            <span
+              className={`text-xs font-semibold tabular-nums ${
+                sourceDescription.length >= MAX_SOURCE_DESCRIPTION_CHARS
+                  ? 'text-rose-600'
+                  : 'text-slate-500'
+              }`}
+              aria-live="polite"
+            >
+              {sourceDescription.length.toLocaleString('vi-VN')} / {MAX_SOURCE_DESCRIPTION_CHARS.toLocaleString('vi-VN')} ký tự
+            </span>
+          </div>
+          <textarea
+            id="teacherDescription"
+            name="sourceDescription"
+            rows={4}
+            maxLength={MAX_SOURCE_DESCRIPTION_CHARS}
+            value={sourceDescription}
+            onChange={(e) => onSourceDescriptionChange(e.target.value)}
+            aria-describedby="sourceDescriptionHelp"
+            placeholder="Ví dụ: Dựa vào tài liệu đã tải lên, hãy tạo đề kiểm tra 45 phút, gồm 12 câu trắc nghiệm, 2 câu đúng sai, 4 câu trả lời ngắn. Chỉ sử dụng kiến thức thuộc Bài 1 và Bài 3. Giữ nguyên hình vẽ, bảng biến thiên và công thức toán học trong tài liệu."
+            className="w-full min-h-[116px] resize-y rounded-xl border border-slate-300 bg-white px-3.5 py-3 text-sm sm:text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-3 focus:ring-indigo-100"
+          />
+          <p id="sourceDescriptionHelp" className="text-xs text-slate-500">
+            Thầy cô có thể nhập tự do bằng tiếng Việt về cấu trúc, số câu từng phần, mức độ nhận thức, thời lượng, yêu cầu hình vẽ, bảng biến thiên, đáp án hoặc lời giải chi tiết. Có thể bỏ trống nếu không cần bổ sung.
+          </p>
+        </div>
+      </section>
+
+      {/* 5. 3 Source Usage Modes Selector (All 3 existing modes strictly preserved!) */}
       <div className="space-y-2 pt-1">
         <div className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
           Cách sử dụng tài liệu nguồn trước khi tạo đề
@@ -640,18 +972,18 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
             [
               {
                 id: 'keep_original',
-                title: 'Giữ nguyên câu gốc',
-                desc: 'Trích đúng nội dung, ký hiệu, số liệu, phương án, thứ tự và hình gốc. Không tự vẽ lại hay thay dữ kiện; đối chiếu đáp án song song nếu mâu thuẫn.',
+                title: '1. Giữ nguyên câu hỏi gốc',
+                desc: 'Trích đúng nội dung, ký hiệu, số liệu, phương án, công thức, bảng biểu, hình gốc và thứ tự. Không tự vẽ lại hay thay dữ kiện; đối chiếu đáp án song song nếu mâu thuẫn.',
               },
               {
                 id: 'similar',
-                title: 'Tạo câu tương tự',
-                desc: 'Giữ kỹ năng, dạng bài và mức độ. Sinh số liệu mới hợp lệ, tính lại đáp án, lời giải và tự dựng hình mới khớp dữ kiện. Gắn nhãn câu mới.',
+                title: '2. Tạo câu hỏi tương tự',
+                desc: 'Giữ kỹ năng, dạng bài và mức độ theo tệp nguồn + mô tả. Sinh số liệu mới hợp lệ, tính lại đáp án, lời giải và tự dựng hình mới khớp dữ kiện. Gắn nhãn câu mới.',
               },
               {
                 id: 'structure_new',
-                title: 'Tạo đề theo cấu trúc tài liệu',
-                desc: 'Phân tích chủ đề, số câu từng phần, mức độ, điểm và tỉ lệ hình. Cho chỉnh bản phân tích trước khi tạo đề mới.',
+                title: '3. Tạo đề mới theo cấu trúc tài liệu nguồn',
+                desc: 'Phân tích chủ đề, số câu từng phần, mức độ, điểm và tỉ lệ hình từ các tệp nguồn. Kết hợp mô tả yêu cầu để tạo đề mới hoàn toàn.',
               },
             ] as const
           ).map((m) => {
@@ -678,7 +1010,7 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
         </div>
       </div>
 
-      {/* Editable Structure Blueprint Panel (for 'structure_new') */}
+      {/* 6. Editable Structure Blueprint Panel (for 'structure_new') */}
       {usageMode === 'structure_new' && (
         <div className="rounded-2xl border border-cyan-200 bg-cyan-50/30 p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -832,7 +1164,31 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
               )}
             </div>
           ) : (
-            <div className="text-xs text-slate-500">Hãy tải lên ít nhất 1 tệp nguồn để phân tích cấu trúc.</div>
+            <div className="text-xs text-slate-500">Hãy tải lên ít nhất 1 tệp nguồn hợp lệ để phân tích cấu trúc.</div>
+          )}
+        </div>
+      )}
+
+      {/* Pre-generation conflict & shortage warnings (shown only when relevant) */}
+      {validSources.length > 0 && precheck && (precheck.conflictWarnings.length > 0 || precheck.shortageWarnings.length > 0) && (
+        <div className="space-y-2 text-xs">
+          {precheck.conflictWarnings.length > 0 && (
+            <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-rose-800 space-y-1">
+              {precheck.conflictWarnings.map((w, i) => (
+                <div key={i} className="flex items-start gap-1.5 font-semibold">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {precheck.shortageWarnings.length > 0 && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-amber-900 space-y-1">
+              {precheck.shortageWarnings.map((w, i) => (
+                <div key={i}>⚠ {w}</div>
+              ))}
+            </div>
           )}
         </div>
       )}
@@ -957,7 +1313,10 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-bold text-slate-600">Vùng đã chọn:</span>
                   {(activePreviewSource.cropRegions || []).map((c, idx) => (
-                    <span key={c.id} className="inline-flex items-center gap-1 rounded-lg bg-cyan-50 border border-cyan-200 px-2 py-1 font-bold text-cyan-800">
+                    <span
+                      key={c.id}
+                      className="inline-flex items-center gap-1 rounded-lg bg-cyan-50 border border-cyan-200 px-2 py-1 font-bold text-cyan-800"
+                    >
                       Trang {c.pageNumber} · Vùng {idx + 1}
                       <button
                         type="button"

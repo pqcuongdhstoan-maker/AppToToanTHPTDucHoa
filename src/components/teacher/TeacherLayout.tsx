@@ -6,6 +6,7 @@ import { ApiKeyHeaderButton, ApiKeyModal, OPEN_GEMINI_SETTINGS_EVENT } from '../
 import { getGeminiApiKey } from '../../lib/geminiSettings';
 import { isVeHinhEnabled } from '../../features/ve-hinh/featureFlag';
 import { VeHinhNavIcon } from '../../features/ve-hinh/icons/ToolIcons';
+import { FounderFooter } from '../common/FounderFooter';
 
 export type TeacherTab =
   | 'overview'
@@ -200,22 +201,22 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
         <div className="rainbow-top-bar h-1 w-full sticky top-0 z-30 no-print" />
 
         {/* White Top Bar */}
-        <header className="sticky top-1 z-20 h-[72px] bg-white border-b border-slate-100 px-4 sm:px-8 flex items-center justify-between gap-4 no-print">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="sticky top-1 z-20 h-[72px] bg-white border-b border-slate-100 px-2.5 sm:px-8 flex items-center justify-between gap-2 sm:gap-4 no-print">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0 sm:shrink">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Mở menu điều hướng"
-              className="lg:hidden p-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 cursor-pointer"
+              className="lg:hidden p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 cursor-pointer shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <span className="text-lg sm:text-xl font-extrabold text-[#111827] truncate">
+            <span className="hidden sm:inline text-lg sm:text-xl font-extrabold text-[#111827] truncate">
               {currentNav.label}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 shrink-0">
             {canUseAi && <ApiKeyHeaderButton onClick={() => openKeyModal(false)} />}
             <span className="hidden xl:inline text-sm font-semibold text-slate-600">
               {session.displayName}
@@ -223,7 +224,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
             <button
               type="button"
               onClick={onLogout}
-              className="rounded-2xl bg-[#f3f5f9] hover:bg-[#e7ebf3] border border-slate-200/80 px-4 sm:px-5 py-2.5 text-sm font-extrabold text-slate-800 transition cursor-pointer whitespace-nowrap"
+              className="rounded-2xl bg-[#f3f5f9] hover:bg-[#e7ebf3] border border-slate-200/80 px-3 sm:px-5 py-2 sm:py-2.5 text-xs sm:text-sm font-extrabold text-slate-800 transition cursor-pointer whitespace-nowrap shrink-0"
             >
               Đăng xuất
             </button>
@@ -260,6 +261,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
           )}
           {children}
         </main>
+        <FounderFooter />
       </div>
 
       {canUseAi && (

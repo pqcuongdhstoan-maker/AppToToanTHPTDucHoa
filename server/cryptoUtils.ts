@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 const RAW_SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
@@ -20,6 +22,86 @@ export function hasConfiguredSessionSecret(): boolean {
 export interface PasswordHash {
   salt: string;
   hash: string;
+}
+
+export interface EncryptedPin {
+  v: 1;
+  iv: string;
+  tag: string;
+  data: string;
+}
+
+let cachedPinVaultKey: Buffer | null = null;
+
+function resolvePinVaultKey(): Buffer {
+  if (cachedPinVaultKey) return cachedPinVaultKey;
+  const envSeed =
+    process.env.PIN_VAULT_SECRET?.trim() ||
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.TEACHER_ADMIN_PASSCODE?.trim() ||
+    process.env.DATABASE_URL?.trim() ||
+    process.env.POSTGRES_URL?.trim() ||
+    '';
+  if (envSeed) {
+    cachedPinVaultKey = crypto.createHash('sha256').update(`apptotoan-pin-vault:v1:${envSeed}`).digest();
+    return cachedPinVaultKey;
+  }
+
+  // Local disk key fallback (stored outside real-store.json inside gitignored data directory)
+  const useTmpRoot = Boolean(process.env.VERCEL && !process.env.DATA_DIR?.trim());
+  const dataRoot = process.env.DATA_DIR?.trim()
+    ? path.resolve(process.env.DATA_DIR.trim())
+    : useTmpRoot
+      ? path.join(os.tmpdir(), 'apptotoan-data')
+      : path.resolve(process.cwd(), 'data');
+  const keyFile = path.join(dataRoot, '.pin-vault.key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const hex = fs.readFileSync(keyFile, 'utf8').trim();
+      if (/^[a-f0-9]{64}$/i.test(hex)) {
+        cachedPinVaultKey = Buffer.from(hex, 'hex');
+        return cachedPinVaultKey;
+      }
+    }
+    fs.mkdirSync(dataRoot, { recursive: true });
+    const freshKey = crypto.randomBytes(32);
+    fs.writeFileSync(keyFile, freshKey.toString('hex'), { mode: 0o600 });
+    cachedPinVaultKey = freshKey;
+    return cachedPinVaultKey;
+  } catch {
+    cachedPinVaultKey = crypto.createHash('sha256').update(`apptotoan-pin-vault:ephemeral:${SESSION_SECRET}`).digest();
+    return cachedPinVaultKey;
+  }
+}
+
+export function encryptPinForTeacher(pin: string): EncryptedPin {
+  const key = resolvePinVaultKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(String(pin), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    v: 1,
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: enc.toString('base64'),
+  };
+}
+
+export function decryptPinForTeacher(stored?: EncryptedPin | null): string | null {
+  if (!stored || stored.v !== 1 || !stored.iv || !stored.tag || !stored.data) return null;
+  try {
+    const key = resolvePinVaultKey();
+    const iv = Buffer.from(stored.iv, 'base64');
+    const tag = Buffer.from(stored.tag, 'base64');
+    const data = Buffer.from(stored.data, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const dec = Buffer.concat([decipher.update(data), decipher.final()]);
+    return dec.toString('utf8');
+  } catch {
+    return null;
+  }
 }
 
 export function hashSecret(secret: string): PasswordHash {

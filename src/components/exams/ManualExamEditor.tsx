@@ -16,7 +16,6 @@ import { WordExportModal } from './ai-tool/WordExportModal';
 import {
   DIFFICULTY_LEVELS,
   EXAM_CATEGORIES,
-  MATH_TOPICS,
   type DifficultyLevel,
   type Exam,
   type ExamCategory,
@@ -27,7 +26,13 @@ import {
   type TfScoringMode,
 } from '../../types';
 import { apiFetch } from '../../lib/api';
+import {
+  canonicalizeCategoryLabel,
+  filterValidLessonIdsForGrade,
+  formatKnttLessonsDisplay,
+} from '../../lib/knttCatalog';
 import { preloadMediaIds, uploadTeacherImageFile } from '../../lib/mediaCache';
+import { KnttLessonPicker } from '../common/KnttLessonPicker';
 import { RichMathContent } from '../RichMathContent';
 import {
   ImageAttachButton,
@@ -132,9 +137,17 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
 }) => {
   const [title, setTitle] = useState(initialExam?.title || '');
   const [grade, setGrade] = useState<GradeLevel>(initialExam?.grade || 12);
-  const [category, setCategory] = useState<ExamCategory>(initialExam?.category || 'Bài tập về nhà');
+  const [category, setCategory] = useState<ExamCategory>(
+    initialExam?.category ? canonicalizeCategoryLabel(initialExam.category) : 'Bài tập về nhà',
+  );
   const [difficulty, setDifficulty] = useState<DifficultyLevel>(initialExam?.difficulty || 'Thông hiểu');
-  const [topic, setTopic] = useState<string>(initialExam?.topic || MATH_TOPICS[0]);
+  const [lessonIds, setLessonIds] = useState<string[]>(() =>
+    filterValidLessonIdsForGrade(
+      initialExam?.grade || 12,
+      initialExam?.lessonIds || initialExam?.knowledgeScope?.lessonIds || [],
+    ),
+  );
+  const [legacyTopic] = useState<string>(initialExam?.topic || '');
   const [durationMinutes, setDurationMinutes] = useState(initialExam?.durationMinutes || 90);
   const [maxAttempts, setMaxAttempts] = useState(initialExam?.maxAttempts || 1);
   const [maxScore, setMaxScore] = useState(initialExam?.maxScore || 10);
@@ -145,6 +158,34 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
       ? initialExam.questions
       : [createEmptyQuestion(1, 'mcq')],
   );
+
+  const topic = useMemo(
+    () =>
+      lessonIds.length > 0
+        ? formatKnttLessonsDisplay(grade, lessonIds, legacyTopic || `Toán ${grade} · Kết nối tri thức`)
+        : legacyTopic || `Toán ${grade} · Kết nối tri thức`,
+    [grade, lessonIds, legacyTopic],
+  );
+
+  const handleGradeChange = (nextGrade: GradeLevel) => {
+    if (nextGrade === grade) return;
+    if (lessonIds.length > 0) {
+      const ok = window.confirm(
+        'Đổi khối sẽ bỏ các bài học đã chọn không tương thích của khối cũ (câu hỏi và dữ liệu đề vẫn được giữ nguyên). Tiếp tục?',
+      );
+      if (!ok) return;
+    }
+    setGrade(nextGrade);
+    setLessonIds([]);
+  };
+
+  const handleCategoryChange = (nextCategory: ExamCategory) => {
+    setCategory(nextCategory);
+    // For NEW exams only, suggest 15 minutes when selecting "Kiểm tra 15 phút" (never overwrite saved exams or other categories!)
+    if (!initialExam?.id && nextCategory === 'Kiểm tra 15 phút') {
+      setDurationMinutes(15);
+    }
+  };
 
   useEffect(() => {
     const ids = Object.values(mediaMap).map((m) => m.mediaId).filter(Boolean);
@@ -348,6 +389,16 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
         source: sourceOverride || initialExam?.source || 'manual',
         difficulty,
         topic,
+        lessonIds,
+        knowledgeScope:
+          lessonIds.length > 0 || initialExam?.knowledgeScope?.detail
+            ? {
+                series: 'KNTT' as const,
+                grade,
+                lessonIds,
+                detail: initialExam?.knowledgeScope?.detail || '',
+              }
+            : undefined,
         durationMinutes,
         maxAttempts,
         maxScore,
@@ -461,7 +512,7 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
           <label className="block text-xs font-bold text-slate-700 mb-1">Khối</label>
           <select
             value={grade}
-            onChange={(e) => setGrade(Number(e.target.value) as GradeLevel)}
+            onChange={(e) => handleGradeChange(Number(e.target.value) as GradeLevel)}
             className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
           >
             <option value={10}>Khối 10</option>
@@ -474,7 +525,7 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
           <label className="block text-xs font-bold text-slate-700 mb-1">Loại bài</label>
           <select
             value={category}
-            onChange={(e) => setCategory(e.target.value as ExamCategory)}
+            onChange={(e) => handleCategoryChange(e.target.value as ExamCategory)}
             className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
           >
             {EXAM_CATEGORIES.map((c) => (
@@ -485,19 +536,19 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
           </select>
         </div>
 
-        <div>
-          <label className="block text-xs font-bold text-slate-700 mb-1">Chủ đề Toán học</label>
-          <select
-            value={topic}
-            onChange={(e) => setTopic(e.target.value)}
-            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
-          >
-            {MATH_TOPICS.map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
+        <div className="sm:col-span-2 lg:col-span-2">
+          <KnttLessonPicker
+            idPrefix="manual-exam-scope"
+            grade={grade}
+            selectedLessonIds={lessonIds}
+            onSelectedLessonIdsChange={setLessonIds}
+            label="Chương và bài học"
+          />
+          {lessonIds.length === 0 && legacyTopic && initialExam?.id && (
+            <p className="mt-1 text-[11px] text-slate-500">
+              Chủ đề cũ đã lưu: <span className="font-semibold text-slate-700">{legacyTopic}</span> (có thể chọn bài KNTT cụ thể ở trên khi cần)
+            </p>
+          )}
         </div>
 
         <div>

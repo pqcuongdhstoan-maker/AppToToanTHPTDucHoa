@@ -33,11 +33,19 @@ import { verifyQuestionIndependently } from './server/mathEngine.ts';
 import {
   analyzeSourceStructureBlueprint,
   ingestUploadedSourceFile,
+  precheckSourcesAgainstScope,
   recognizeQuestionsFromImagesWithGemini,
 } from './server/sourceReader.ts';
 import {
+  canonicalizeCategoryLabel,
+  canonicalizeKnttScope,
+  filterValidLessonIdsForGrade,
+  formatKnttLessonsDisplay,
+} from './src/lib/knttCatalog.ts';
+import {
   checkLoginRateLimit,
   clearFailedLogin,
+  decryptPinForTeacher,
   generateId,
   generatePin,
   hasConfiguredSessionSecret,
@@ -58,6 +66,7 @@ import {
   canStudentSeeSolutions,
   collectStudentAllowedMediaIds,
   computeDashboardStats,
+  createStoredCredentials,
   ensureTeacherTenantSpace,
   enterRealWorkspaceContext,
   findStudentOrParentForLogin,
@@ -85,6 +94,7 @@ import {
   saveMediaBytes,
   savePdfBytes,
   STORAGE_BACKEND,
+  updateStoredCredentialPin,
   validateExamPublishable,
   type TenantDataSlice,
 } from './server/store.ts';
@@ -1010,10 +1020,15 @@ export async function createApiApp(): Promise<Express> {
     const classId = String(req.query.classId || '');
     const search = removeDiacritics(String(req.query.q || '').trim());
 
-    let list = ws.students.map((s) => ({
-      ...s,
-      className: ws.classrooms.find((c) => c.id === s.classId)?.name || 'Chưa xếp lớp',
-    }));
+    let list = ws.students.map((s) => {
+      const cred = ws.credentials[s.id];
+      return {
+        ...s,
+        className: ws.classrooms.find((c) => c.id === s.classId)?.name || 'Chưa xếp lớp',
+        hasStoredStudentPin: Boolean(decryptPinForTeacher(cred?.studentPinEnc)),
+        hasStoredParentPin: Boolean(decryptPinForTeacher(cred?.parentPinEnc)),
+      };
+    });
 
     if (classId && classId !== 'all') {
       list = list.filter((s) => s.classId === classId);
@@ -1085,10 +1100,7 @@ export async function createApiApp(): Promise<Express> {
     };
 
     ws.students.push(record);
-    ws.credentials[record.id] = {
-      studentHash: hashSecret(studentPin),
-      parentHash: hashSecret(parentPin),
-    };
+    ws.credentials[record.id] = createStoredCredentials(studentPin, parentPin);
     persistIfReal(req.session!.mode);
 
     res.status(201).json({
@@ -1177,10 +1189,7 @@ export async function createApiApp(): Promise<Express> {
       };
 
       ws.students.push(record);
-      ws.credentials[record.id] = {
-        studentHash: hashSecret(studentPin),
-        parentHash: hashSecret(parentPin),
-      };
+      ws.credentials[record.id] = createStoredCredentials(studentPin, parentPin);
       created.push({ student: record, studentPin, parentPin });
     });
 
@@ -1227,17 +1236,10 @@ export async function createApiApp(): Promise<Express> {
     }
     const roleTarget = req.body?.target === 'parent' ? 'parent' : 'student';
     const newPin = generatePin(6);
-    if (!ws.credentials[target.id]) {
-      ws.credentials[target.id] = {
-        studentHash: hashSecret(generatePin(6)),
-        parentHash: hashSecret(generatePin(6)),
-      };
-    }
+    ws.credentials[target.id] = updateStoredCredentialPin(ws.credentials[target.id], roleTarget, newPin);
     if (roleTarget === 'parent') {
-      ws.credentials[target.id].parentHash = hashSecret(newPin);
       target.parentLocked = false;
     } else {
-      ws.credentials[target.id].studentHash = hashSecret(newPin);
       target.studentLocked = false;
     }
     persistIfReal(req.session!.mode);
@@ -1264,6 +1266,134 @@ export async function createApiApp(): Promise<Express> {
     }
     persistIfReal(req.session!.mode);
     res.json(target);
+  });
+
+  app.post('/api/teacher/students/export-accounts', requirePerm('students'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const classId = String(req.body?.classId || 'all').trim();
+    const rawStudentIds = Array.isArray(req.body?.studentIds) ? req.body.studentIds : [];
+    const allowedIds = rawStudentIds.length > 0 ? new Set(rawStudentIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)) : null;
+    const includeStudent = req.body?.includeStudent !== false;
+    const includeParent = req.body?.includeParent !== false;
+    const rawPinMode = String(req.body?.pinMode || 'keep_existing').trim();
+    const pinMode: 'keep_existing' | 'reset_missing' | 'reset_all' =
+      rawPinMode === 'reset_all' || rawPinMode === 'reset_missing' ? rawPinMode : 'keep_existing';
+
+    if (!includeStudent && !includeParent) {
+      res.status(400).json({ error: 'Vui lòng chọn ít nhất một loại tài khoản (Học sinh hoặc Phụ huynh) để xuất.' });
+      return;
+    }
+
+    let scopeLabel = 'Tất cả lớp';
+    if (classId && classId !== 'all') {
+      const cls = ws.classrooms.find((c) => c.id === classId);
+      if (!cls) {
+        res.status(404).json({ error: 'Không tìm thấy lớp học trong phạm vi tài khoản của bạn.' });
+        return;
+      }
+      scopeLabel = cls.name;
+    }
+
+    const classMap = new Map(ws.classrooms.map((c) => [c.id, c.name]));
+    const selectedStudents = ws.students
+      .filter((s) => {
+        if (classId && classId !== 'all' && s.classId !== classId) return false;
+        if (allowedIds && !allowedIds.has(s.id)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const clsA = classMap.get(a.classId) || '';
+        const clsB = classMap.get(b.classId) || '';
+        const cmpCls = clsA.localeCompare(clsB, 'vi');
+        if (cmpCls !== 0) return cmpCls;
+        return a.code.localeCompare(b.code, 'vi');
+      });
+
+    if (selectedStudents.length === 0) {
+      res.status(400).json({ error: 'Không có học sinh nào trong phạm vi đã chọn để xuất.' });
+      return;
+    }
+
+    let mutated = false;
+    let resetStudentCount = 0;
+    let resetParentCount = 0;
+    let missingStudentPinCount = 0;
+    let missingParentPinCount = 0;
+
+    const rows = selectedStudents.map((s, idx) => {
+      let studentPin: string | null = null;
+      let parentPin: string | null = null;
+      let studentPinReset = false;
+      let parentPinReset = false;
+
+      if (includeStudent) {
+        const currentPin = decryptPinForTeacher(ws.credentials[s.id]?.studentPinEnc);
+        if (pinMode === 'reset_all' || (pinMode === 'reset_missing' && !currentPin)) {
+          const freshPin = generatePin(6);
+          ws.credentials[s.id] = updateStoredCredentialPin(ws.credentials[s.id], 'student', freshPin);
+          studentPin = freshPin;
+          studentPinReset = true;
+          resetStudentCount += 1;
+          mutated = true;
+        } else {
+          studentPin = currentPin;
+          if (!studentPin) missingStudentPinCount += 1;
+        }
+      }
+
+      if (includeParent) {
+        const currentPin = decryptPinForTeacher(ws.credentials[s.id]?.parentPinEnc);
+        if (pinMode === 'reset_all' || (pinMode === 'reset_missing' && !currentPin)) {
+          const freshPin = generatePin(6);
+          ws.credentials[s.id] = updateStoredCredentialPin(ws.credentials[s.id], 'parent', freshPin);
+          parentPin = freshPin;
+          parentPinReset = true;
+          resetParentCount += 1;
+          mutated = true;
+        } else {
+          parentPin = currentPin;
+          if (!parentPin) missingParentPinCount += 1;
+        }
+      }
+
+      return {
+        stt: idx + 1,
+        id: s.id,
+        code: s.code,
+        fullName: s.fullName,
+        classId: s.classId,
+        className: classMap.get(s.classId) || 'Chưa xếp lớp',
+        parentName: s.parentName || '',
+        parentPhone: s.parentPhone || '',
+        studentUsername: s.studentUsername,
+        studentPin,
+        parentUsername: s.parentUsername,
+        parentPin,
+        studentLocked: Boolean(s.studentLocked),
+        parentLocked: Boolean(s.parentLocked),
+        studentPinReset,
+        parentPinReset,
+      };
+    });
+
+    if (mutated) {
+      persistIfReal(req.session!.mode);
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      scopeLabel,
+      exportedAt: new Date().toISOString(),
+      includeStudent,
+      includeParent,
+      pinMode,
+      totalCount: rows.length,
+      resetStudentCount,
+      resetParentCount,
+      missingStudentPinCount,
+      missingParentPinCount,
+      rows,
+    });
   });
 
   // =========================================================================
@@ -1318,17 +1448,55 @@ export async function createApiApp(): Promise<Express> {
         }))
       : [];
 
+    const examGrade: GradeLevel = [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12;
+    let validatedLessonIds: string[] | undefined;
+    let validatedScope: Exam['knowledgeScope'];
+    if (Array.isArray(body.lessonIds) || body.knowledgeScope) {
+      try {
+        const rawIds = Array.isArray(body.lessonIds)
+          ? body.lessonIds
+          : Array.isArray(body.knowledgeScope?.lessonIds)
+            ? body.knowledgeScope.lessonIds
+            : [];
+        const rawDetail =
+          typeof body.knowledgeScope?.detail === 'string' ? body.knowledgeScope.detail : '';
+        const canon = canonicalizeKnttScope({
+          series: 'KNTT',
+          grade: examGrade,
+          lessonIds: rawIds,
+          detail: rawDetail,
+        });
+        if (canon.lessonIds.length > 0) validatedLessonIds = canon.lessonIds;
+        if (canon.limited) {
+          validatedScope = {
+            series: 'KNTT',
+            grade: canon.grade,
+            lessonIds: canon.lessonIds,
+            detail: canon.detail || undefined,
+          };
+        }
+      } catch (scopeErr) {
+        res.status(400).json({ error: scopeErr instanceof Error ? scopeErr.message : 'Phạm vi bài học KNTT không hợp lệ.' });
+        return;
+      }
+    }
+
     const exam: Exam = {
       id: generateId('exam'),
       title,
-      grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
-      category: body.category || 'Bài tập về nhà',
+      grade: examGrade,
+      category: canonicalizeCategoryLabel(body.category),
       source:
         body.source === 'ai' || body.source === 'pdf' || body.source === 'word'
           ? body.source
           : 'manual',
       difficulty: body.difficulty || 'Thông hiểu',
-      topic: body.topic || 'Tổng hợp ôn thi',
+      topic:
+        validatedLessonIds && validatedLessonIds.length > 0
+          ? formatKnttLessonsDisplay(examGrade, validatedLessonIds, body.topic || 'Tổng hợp ôn thi')
+          : body.topic || 'Tổng hợp ôn thi',
+      lessonIds: validatedLessonIds,
+      knowledgeScope: validatedScope,
       durationMinutes: Math.max(1, Number(body.durationMinutes) || 90),
       maxAttempts: Math.max(1, Number(body.maxAttempts) || 1),
       maxScore: Math.max(1, Number(body.maxScore) || 10),
@@ -1397,13 +1565,58 @@ export async function createApiApp(): Promise<Express> {
         }))
       : existing.questions;
 
+    const nextGrade: GradeLevel = [10, 11, 12].includes(Number(body.grade))
+      ? (Number(body.grade) as GradeLevel)
+      : existing.grade;
+    let nextLessonIds: string[] | undefined = existing.lessonIds;
+    let nextScope: Exam['knowledgeScope'] = existing.knowledgeScope;
+    if (body.lessonIds !== undefined || body.knowledgeScope !== undefined) {
+      try {
+        const rawIds = Array.isArray(body.lessonIds)
+          ? body.lessonIds
+          : Array.isArray(body.knowledgeScope?.lessonIds)
+            ? body.knowledgeScope.lessonIds
+            : [];
+        const rawDetail =
+          typeof body.knowledgeScope?.detail === 'string'
+            ? body.knowledgeScope.detail
+            : existing.knowledgeScope?.detail || '';
+        const canon = canonicalizeKnttScope({
+          series: 'KNTT',
+          grade: nextGrade,
+          lessonIds: rawIds,
+          detail: rawDetail,
+        });
+        nextLessonIds = canon.lessonIds.length > 0 ? canon.lessonIds : undefined;
+        nextScope = canon.limited
+          ? {
+              series: 'KNTT',
+              grade: canon.grade,
+              lessonIds: canon.lessonIds,
+              detail: canon.detail || undefined,
+            }
+          : undefined;
+      } catch (scopeErr) {
+        res.status(400).json({ error: scopeErr instanceof Error ? scopeErr.message : 'Phạm vi bài học KNTT không hợp lệ.' });
+        return;
+      }
+    } else if (nextGrade !== existing.grade && nextLessonIds?.length) {
+      nextLessonIds = filterValidLessonIdsForGrade(nextGrade, nextLessonIds);
+      if (nextLessonIds.length === 0) nextLessonIds = undefined;
+    }
+
     const updated: Exam = {
       ...existing,
       title: body.title !== undefined ? String(body.title).trim() : existing.title,
-      grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : existing.grade,
-      category: body.category || existing.category,
+      grade: nextGrade,
+      category: body.category ? canonicalizeCategoryLabel(body.category) : existing.category,
       difficulty: body.difficulty || existing.difficulty,
-      topic: body.topic || existing.topic,
+      topic:
+        nextLessonIds && nextLessonIds.length > 0
+          ? formatKnttLessonsDisplay(nextGrade, nextLessonIds, body.topic || existing.topic)
+          : body.topic || existing.topic,
+      lessonIds: nextLessonIds,
+      knowledgeScope: nextScope,
       durationMinutes: body.durationMinutes ? Math.max(1, Number(body.durationMinutes)) : existing.durationMinutes,
       maxAttempts: body.maxAttempts ? Math.max(1, Number(body.maxAttempts)) : existing.maxAttempts,
       maxScore: body.maxScore ? Math.max(1, Number(body.maxScore)) : existing.maxScore,
@@ -1996,10 +2209,26 @@ export async function createApiApp(): Promise<Express> {
 
   app.post('/api/teacher-ai-tool/prompt-preview', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
     const body = req.body as AiExamGenerateRequest;
+    const grade: GradeLevel = [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12;
+    let knowledgeScope = body.knowledgeScope;
+    if (knowledgeScope) {
+      try {
+        const canon = canonicalizeKnttScope({
+          series: 'KNTT',
+          grade,
+          lessonIds: Array.isArray(knowledgeScope.lessonIds) ? knowledgeScope.lessonIds : [],
+          detail: typeof knowledgeScope.detail === 'string' ? knowledgeScope.detail : String(body.scopeDetails || ''),
+        });
+        knowledgeScope = { series: 'KNTT', grade: canon.grade, lessonIds: canon.lessonIds, detail: canon.detail };
+      } catch {
+        knowledgeScope = undefined;
+      }
+    }
     const prompt = buildTeacherPromptText({
-      grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
+      grade,
       subject: String(body.subject || 'Toán'),
-      topic: String(body.topic || 'Hàm số & Đạo hàm'),
+      topic: String(body.topic || `Toán ${grade} · Kết nối tri thức`),
+      knowledgeScope,
       scopeDetails: String(body.scopeDetails || ''),
       difficulty: body.difficulty || 'Thông hiểu',
       durationMinutes: Number(body.durationMinutes) || 45,
@@ -2108,8 +2337,49 @@ export async function createApiApp(): Promise<Express> {
   // Analyze uploaded sources -> editable structure blueprint
   app.post('/api/teacher-ai-tool/source/analyze', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
     const sources = Array.isArray(req.body?.sources) ? req.body.sources : [];
-    const blueprint = analyzeSourceStructureBlueprint(sources);
+    const grade = [10, 11, 12].includes(Number(req.body?.grade)) ? (Number(req.body.grade) as GradeLevel) : undefined;
+    const lessonIds = grade && Array.isArray(req.body?.lessonIds)
+      ? filterValidLessonIdsForGrade(grade, req.body.lessonIds)
+      : undefined;
+    const blueprint = analyzeSourceStructureBlueprint(sources, {
+      grade,
+      lessonIds,
+      scopeDetails: typeof req.body?.scopeDetails === 'string' ? req.body.scopeDetails : undefined,
+    });
     res.json({ blueprint });
+  });
+
+  // Pre-generation KNTT scope & conflict check for Mode B
+  app.post('/api/teacher-ai-tool/source/precheck', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    try {
+      const body = req.body || {};
+      const sources = Array.isArray(body.sources) ? body.sources : [];
+      const usageMode = ['keep_original', 'similar', 'structure_new'].includes(body.usageMode)
+        ? body.usageMode
+        : 'keep_original';
+      let knowledgeScope = body.knowledgeScope;
+      if (knowledgeScope && [10, 11, 12].includes(Number(knowledgeScope.grade))) {
+        const canon = canonicalizeKnttScope({
+          series: 'KNTT',
+          grade: Number(knowledgeScope.grade) as GradeLevel,
+          lessonIds: Array.isArray(knowledgeScope.lessonIds) ? knowledgeScope.lessonIds : [],
+          detail: typeof knowledgeScope.detail === 'string' ? knowledgeScope.detail : '',
+        });
+        knowledgeScope = { series: 'KNTT', grade: canon.grade, lessonIds: canon.lessonIds, detail: canon.detail };
+      } else {
+        knowledgeScope = undefined;
+      }
+      const precheck = precheckSourcesAgainstScope({
+        sources,
+        usageMode,
+        knowledgeScope,
+        sourceDescription: typeof body.sourceDescription === 'string' ? body.sourceDescription : '',
+        blueprint: body.blueprint,
+      });
+      res.json({ precheck });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Không thể kiểm tra phạm vi tệp nguồn.' });
+    }
   });
 
   // Generate exam (Prompt / Keep Original / Similar / Structure New + Deterministic Figures + Independent Math Verification)
@@ -2119,12 +2389,56 @@ export async function createApiApp(): Promise<Express> {
       const ownerKey = resolveSessionOwnerKey(req.session!);
       const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
       const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const grade: GradeLevel = [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12;
+
+      // Server-side canonical validation of KNTT knowledgeScope (never trust browser labels!)
+      let validatedScope: AiExamGenerateRequest['knowledgeScope'];
+      if (body.knowledgeScope) {
+        try {
+          const canon = canonicalizeKnttScope({
+            series: 'KNTT',
+            grade: [10, 11, 12].includes(Number(body.knowledgeScope.grade))
+              ? (Number(body.knowledgeScope.grade) as GradeLevel)
+              : grade,
+            lessonIds: Array.isArray(body.knowledgeScope.lessonIds) ? body.knowledgeScope.lessonIds : [],
+            detail:
+              typeof body.knowledgeScope.detail === 'string'
+                ? body.knowledgeScope.detail
+                : String(body.scopeDetails || ''),
+          });
+          validatedScope = {
+            series: 'KNTT',
+            grade: canon.grade,
+            lessonIds: canon.lessonIds,
+            detail: canon.detail,
+          };
+        } catch (scopeErr) {
+          res.status(400).json({
+            error: scopeErr instanceof Error ? scopeErr.message : 'Phạm vi bài học KNTT không hợp lệ.',
+          });
+          return;
+        }
+      }
+
+      const mode = body.mode || 'prompt';
+      if (mode !== 'prompt') {
+        const hasSourceDocs = Array.isArray(body.sourceDocuments) && body.sourceDocuments.length > 0;
+        const hasSourceQs = Array.isArray(body.sourceQuestions) && body.sourceQuestions.length > 0;
+        if (!hasSourceDocs && !hasSourceQs) {
+          res.status(400).json({
+            error: 'Vui lòng đính kèm ít nhất 1 tệp nguồn hợp lệ (.docx, .pdf hoặc ảnh) ở mục B trước khi tạo đề.',
+          });
+          return;
+        }
+      }
+
       const result = await generateExamWithGemini(
         {
-          grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
+          grade,
           subject: String(body.subject || 'Toán'),
-          topic: String(body.topic || 'Hàm số & Đạo hàm'),
-          scopeDetails: String(body.scopeDetails || ''),
+          topic: String(body.topic || `Toán ${grade} · Kết nối tri thức`),
+          knowledgeScope: validatedScope,
+          scopeDetails: String(body.scopeDetails || validatedScope?.detail || ''),
           difficulty: body.difficulty || 'Thông hiểu',
           durationMinutes: Math.max(5, Math.min(240, Number(body.durationMinutes) || 45)),
           maxScore: Math.max(1, Math.min(100, Number(body.maxScore) || 10)),
@@ -2136,7 +2450,9 @@ export async function createApiApp(): Promise<Express> {
           autoFigures: body.autoFigures !== false,
           figureInstructions: String(body.figureInstructions || ''),
           customInstructions: String(body.customInstructions || ''),
-          mode: body.mode || 'prompt',
+          mode,
+          sourceDescription: typeof body.sourceDescription === 'string' ? body.sourceDescription.slice(0, 3000) : '',
+          sourceDocuments: Array.isArray(body.sourceDocuments) ? body.sourceDocuments.slice(0, 20) : undefined,
           sourceQuestions: Array.isArray(body.sourceQuestions) ? body.sourceQuestions : undefined,
           sourceMediaMap: body.sourceMediaMap,
           sourceTableMap: body.sourceTableMap,
@@ -2167,10 +2483,22 @@ export async function createApiApp(): Promise<Express> {
       const ownerKey = resolveSessionOwnerKey(req.session!);
       const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
       const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const grade: GradeLevel = [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12;
+      let knowledgeScope = body.knowledgeScope;
+      if (knowledgeScope) {
+        const canon = canonicalizeKnttScope({
+          series: 'KNTT',
+          grade,
+          lessonIds: Array.isArray(knowledgeScope.lessonIds) ? knowledgeScope.lessonIds : [],
+          detail: typeof knowledgeScope.detail === 'string' ? knowledgeScope.detail : '',
+        });
+        knowledgeScope = { series: 'KNTT', grade: canon.grade, lessonIds: canon.lessonIds, detail: canon.detail };
+      }
       const out = await regenerateSingleQuestionWithGemini({
         question: body.question,
-        grade: [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12,
-        topic: String(body.topic || 'Hàm số & Đạo hàm'),
+        grade,
+        topic: String(body.topic || `Toán ${grade} · Kết nối tri thức`),
+        knowledgeScope,
         difficulty: body.difficulty || 'Thông hiểu',
         autoFigures: body.autoFigures !== false,
         extraInstruction: String(body.extraInstruction || ''),
@@ -2265,14 +2593,20 @@ export async function createApiApp(): Promise<Express> {
     const { ownerKey, tws } = getRequestTenant(req);
     const body = req.body || {};
     const now = new Date().toISOString();
+    const draftGrade: GradeLevel = [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12;
+    const draftLessonIds = filterValidLessonIdsForGrade(draftGrade, body.lessonIds);
     const draft = {
       id: body.id && typeof body.id === 'string' && /^aidraft_[a-zA-Z0-9_-]+$/.test(body.id) ? body.id : generateId('aidraft'),
       ownerKey,
       title: String(body.title || 'Bản nháp đề AI').trim().slice(0, 180),
       mode: body.mode === 'source' ? 'source' : 'prompt',
       sourceUsageMode: body.sourceUsageMode,
-      grade: [10, 11, 12].includes(Number(body.grade)) ? Number(body.grade) : 12,
+      grade: draftGrade,
       topic: String(body.topic || 'Tổng hợp ôn thi'),
+      lessonIds: draftLessonIds,
+      scopeDetails: typeof body.scopeDetails === 'string' ? body.scopeDetails.slice(0, 1200) : '',
+      sourceDescription: typeof body.sourceDescription === 'string' ? body.sourceDescription.slice(0, 3000) : '',
+      sourceFileRefs: Array.isArray(body.sourceFileRefs) ? body.sourceFileRefs.slice(0, 20) : undefined,
       difficulty: body.difficulty || 'Thông hiểu',
       durationMinutes: Number(body.durationMinutes) || 45,
       maxScore: Number(body.maxScore) || 10,
@@ -2454,13 +2788,23 @@ export async function createApiApp(): Promise<Express> {
         completionStatus = 'in_progress';
       }
 
+      const resolvedGrade: GradeLevel = (asg.examGrade ?? exam?.grade ?? 12) as GradeLevel;
+      const resolvedLessonIds = asg.examLessonIds ?? exam?.lessonIds ?? [];
+      const resolvedCategory = canonicalizeCategoryLabel(asg.examCategory ?? exam?.category);
+      const resolvedTopic =
+        resolvedLessonIds.length > 0
+          ? formatKnttLessonsDisplay(resolvedGrade, resolvedLessonIds, asg.examTopic ?? exam?.topic)
+          : asg.examTopic ?? exam?.topic ?? 'Tổng hợp ôn thi';
+
       return {
         ...asg,
         examSnapshot: undefined,
         examTitle: exam?.title || 'Đề đã xóa',
-        examGrade: exam?.grade || 12,
-        examDifficulty: exam?.difficulty || 'Thông hiểu',
-        examTopic: exam?.topic || 'Tổng hợp ôn thi',
+        examGrade: resolvedGrade,
+        examCategory: resolvedCategory,
+        examLessonIds: resolvedLessonIds,
+        examDifficulty: asg.examDifficulty ?? exam?.difficulty ?? 'Thông hiểu',
+        examTopic: resolvedTopic,
         classNames,
         individualCount: asg.studentIds.length,
         totalRecipients,
@@ -2524,6 +2868,30 @@ export async function createApiApp(): Promise<Express> {
       }),
     );
 
+    const asgGrade: GradeLevel = [10, 11, 12].includes(Number(body.examGrade))
+      ? (Number(body.examGrade) as GradeLevel)
+      : exam.grade;
+    let asgLessonIds: string[] | undefined = exam.lessonIds;
+    if (body.examLessonIds !== undefined) {
+      try {
+        const canon = canonicalizeKnttScope({
+          series: 'KNTT',
+          grade: asgGrade,
+          lessonIds: Array.isArray(body.examLessonIds) ? body.examLessonIds : [],
+          detail: '',
+        });
+        asgLessonIds = canon.lessonIds.length > 0 ? canon.lessonIds : undefined;
+      } catch (scopeErr) {
+        res.status(400).json({ error: scopeErr instanceof Error ? scopeErr.message : 'Danh sách bài học không thuộc khối đã chọn.' });
+        return;
+      }
+    }
+    const asgCategory = canonicalizeCategoryLabel(body.examCategory || exam.category);
+    const asgTopic =
+      asgLessonIds && asgLessonIds.length > 0
+        ? formatKnttLessonsDisplay(asgGrade, asgLessonIds, exam.topic)
+        : exam.topic;
+
     const assignment: Assignment = {
       id: generateId('asg'),
       title: String(body.title || exam.title).trim(),
@@ -2538,6 +2906,11 @@ export async function createApiApp(): Promise<Express> {
       showScorePolicy: body.showScorePolicy || 'after_submit',
       showAnswerPolicy: body.showAnswerPolicy || 'after_close',
       showSolutionPolicy: body.showSolutionPolicy || body.showAnswerPolicy || 'after_close',
+      examGrade: asgGrade,
+      examCategory: asgCategory,
+      examLessonIds: asgLessonIds,
+      examTopic: asgTopic,
+      examDifficulty: body.examDifficulty || exam.difficulty,
       examSnapshot: snapshotExam,
       closedManually: false,
       createdAt: new Date().toISOString(),
@@ -2546,6 +2919,58 @@ export async function createApiApp(): Promise<Express> {
     ws.assignments.unshift(assignment);
     persistIfReal(req.session!.mode);
     res.status(201).json(assignment);
+  });
+
+  // Update assignment metadata (title, grade/lessons, category, difficulty) without mutating source exam or reopening closed assignments
+  app.put('/api/teacher/assignments/:id', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const idx = ws.assignments.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const existing = ws.assignments[idx];
+    const body = req.body || {};
+    const nextGrade: GradeLevel = [10, 11, 12].includes(Number(body.examGrade))
+      ? (Number(body.examGrade) as GradeLevel)
+      : (existing.examGrade ?? existing.examSnapshot?.grade ?? 12);
+    let nextLessonIds = existing.examLessonIds;
+    if (body.examLessonIds !== undefined) {
+      try {
+        const canon = canonicalizeKnttScope({
+          series: 'KNTT',
+          grade: nextGrade,
+          lessonIds: Array.isArray(body.examLessonIds) ? body.examLessonIds : [],
+          detail: '',
+        });
+        nextLessonIds = canon.lessonIds.length > 0 ? canon.lessonIds : undefined;
+      } catch (scopeErr) {
+        res.status(400).json({ error: scopeErr instanceof Error ? scopeErr.message : 'Danh sách bài học không thuộc khối đã chọn.' });
+        return;
+      }
+    }
+    const nextCategory = body.examCategory
+      ? canonicalizeCategoryLabel(body.examCategory)
+      : existing.examCategory;
+    const nextTopic =
+      nextLessonIds && nextLessonIds.length > 0
+        ? formatKnttLessonsDisplay(nextGrade, nextLessonIds, existing.examTopic)
+        : existing.examTopic;
+
+    const updated: Assignment = {
+      ...existing,
+      title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : existing.title,
+      examGrade: nextGrade,
+      examCategory: nextCategory,
+      examLessonIds: nextLessonIds,
+      examTopic: nextTopic,
+      examDifficulty: body.examDifficulty || existing.examDifficulty,
+      // Strictly never reopen a closed assignment or alter recipients/submissions/original exam!
+      closedManually: existing.closedManually,
+    };
+    ws.assignments[idx] = updated;
+    persistIfReal(req.session!.mode);
+    res.json({ ...updated, examSnapshot: undefined });
   });
 
   app.get('/api/teacher/assignments/:id/progress', requirePerm('assignments'), (req: AuthedRequest, res) => {

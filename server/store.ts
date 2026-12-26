@@ -19,16 +19,26 @@ import {
   buildDemoWorkspace,
   buildEmptyRealWorkspace,
   createEmptyTenantSpace,
+  createStoredCredentials,
   ensureDemoSamplePdfs,
   getStaffOwnerKey,
   OWNER_ADMIN_KEY,
+  updateStoredCredentialPin,
   type StoredCredentials,
   type TeacherTenantSpace,
   type TenantDataSlice,
   type WorkspaceData,
 } from './demoSeed.ts';
 
-export { OWNER_ADMIN_KEY, getStaffOwnerKey, createEmptyTenantSpace, type TeacherTenantSpace, type TenantDataSlice };
+export {
+  OWNER_ADMIN_KEY,
+  getStaffOwnerKey,
+  createEmptyTenantSpace,
+  createStoredCredentials,
+  updateStoredCredentialPin,
+  type TeacherTenantSpace,
+  type TenantDataSlice,
+};
 
 const DATABASE_URL = process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || '';
 const USE_TMP_DATA_ROOT = Boolean(process.env.VERCEL && !process.env.DATA_DIR?.trim());
@@ -1479,6 +1489,7 @@ export function sanitizeExamForStudent(
     tfUnderlineConventionConfirmed: undefined,
     importIssues: undefined,
     wordStats: undefined,
+    knowledgeScope: undefined, // NEVER expose internal teacher scope notes to students
     pdfOriginalFileId: undefined, // NEVER expose original PDF file ID to students
     questions: sanitizedQuestions,
   };

@@ -24,7 +24,6 @@ import {
 } from 'lucide-react';
 import {
   DIFFICULTY_LEVELS,
-  MATH_TOPICS,
   type DifficultyLevel,
   type Exam,
   type ExamMediaItem,
@@ -36,18 +35,25 @@ import {
 import {
   AI_PIPELINE_LABELS,
   type AiCreationMode,
+  type AiDraftSourceFileRef,
   type AiExamDraft,
   type AiPipelineStage,
   type IngestedSourceFile,
   type MathFigureSpec,
+  type SourceScopePrecheckResult,
   type SourceStructureBlueprint,
   type SourceUsageMode,
 } from '../../lib/aiExamTypes';
 import { apiFetch } from '../../lib/api';
 import { getGeminiApiKey } from '../../lib/geminiSettings';
-import { preloadMediaIds } from '../../lib/mediaCache';
+import { filterValidLessonIdsForGrade, formatKnttLessonsDisplay } from '../../lib/knttCatalog';
+import { getCachedMediaUrl, preloadMediaIds } from '../../lib/mediaCache';
 import { OPEN_GEMINI_SETTINGS_EVENT } from '../ApiKeySettings';
-import { SourceUploaderPanel } from './ai-tool/SourceUploaderPanel';
+import { KnttLessonPicker } from '../common/KnttLessonPicker';
+import {
+  SourceUploaderPanel,
+  renderTransformedImageBase64,
+} from './ai-tool/SourceUploaderPanel';
 import { QuestionReviewCard } from './ai-tool/QuestionReviewCard';
 import { FigureInspectorModal } from './ai-tool/FigureInspectorModal';
 import { WordExportModal } from './ai-tool/WordExportModal';
@@ -73,14 +79,20 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
   // Creation Mode: A (Prompt) vs B (Source Files)
   const [creationMode, setCreationMode] = useState<AiCreationMode>('prompt');
 
-  // Mode A: Prompt configuration
+  // Mode A & shared KNTT scope configuration
   const [subject, setSubject] = useState('Toán');
   const [grade, setGrade] = useState<GradeLevel>(12);
-  const [topic, setTopic] = useState<string>(MATH_TOPICS[0]);
+  const [lessonIds, setLessonIds] = useState<string[]>([]);
   const [scopeDetails, setScopeDetails] = useState('');
   const [difficulty, setDifficulty] = useState<DifficultyLevel>('Thông hiểu');
   const [durationMinutes, setDurationMinutes] = useState(45);
   const [maxScore, setMaxScore] = useState(10);
+
+  // Derived display topic from KNTT selection (backward-compatible with legacy topic strings)
+  const topic = useMemo(
+    () => formatKnttLessonsDisplay(grade, lessonIds, `Toán ${grade} · Kết nối tri thức`),
+    [grade, lessonIds],
+  );
 
   // Flexible 4-part toggles & counts (NOT forced to always have all 4 parts!)
   const [usePart1, setUsePart1] = useState(true);
@@ -101,10 +113,27 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
   const [figureInstructions, setFigureInstructions] = useState('');
   const [customInstructions, setCustomInstructions] = useState('');
 
-  // Mode B: Source files configuration
+  // Mode B: Source files configuration (preserved across mode/grade/lesson/config switches!)
   const [sources, setSources] = useState<IngestedSourceFile[]>([]);
   const [sourceUsageMode, setSourceUsageMode] = useState<SourceUsageMode>('keep_original');
+  const [sourceDescription, setSourceDescription] = useState('');
   const [blueprint, setBlueprint] = useState<SourceStructureBlueprint | null>(null);
+  const [sourceBusy, setSourceBusy] = useState(false);
+  const [precheck, setPrecheck] = useState<SourceScopePrecheckResult | null>(null);
+  const [restoredMissingFiles, setRestoredMissingFiles] = useState<string[]>([]);
+
+  const handleGradeChange = (nextGrade: GradeLevel) => {
+    if (nextGrade === grade) return;
+    if (lessonIds.length > 0 || scopeDetails.trim().length > 0) {
+      const ok = window.confirm(
+        'Đổi khối sẽ bỏ các bài học và phạm vi chi tiết của khối cũ (tệp đính kèm và mô tả yêu cầu tạo đề vẫn được giữ nguyên). Tiếp tục?',
+      );
+      if (!ok) return;
+    }
+    setGrade(nextGrade);
+    setLessonIds([]);
+    setScopeDetails('');
+  };
 
   // Pipeline state
   const [stage, setStage] = useState<AiPipelineStage>('idle');
@@ -156,6 +185,40 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         100,
     ) / 100;
 
+  // Keep structure_new blueprint sections synchronized when teacher edits the 4-part structure cards in Mode B
+  const syncBlueprintSection = (
+    questionType: 'mcq' | 'true_false' | 'short_answer' | 'essay',
+    patch: { enabled?: boolean; count?: number; pointsPerQuestion?: number },
+  ) => {
+    setBlueprint((prev) => {
+      if (!prev) return prev;
+      const hasMatch = prev.sections.some((s) => s.questionType === questionType);
+      if (!hasMatch) return prev;
+      const nextSections = prev.sections.map((s) => {
+        if (s.questionType !== questionType) return s;
+        const nextEnabled = patch.enabled !== undefined ? patch.enabled : s.enabled;
+        const nextCount = patch.count !== undefined ? patch.count : nextEnabled ? s.count : 0;
+        const nextPts = patch.pointsPerQuestion !== undefined ? patch.pointsPerQuestion : s.pointsPerQuestion;
+        return {
+          ...s,
+          enabled: nextEnabled,
+          count: nextEnabled ? nextCount : 0,
+          pointsPerQuestion: nextPts,
+          figureCount: Math.min(s.figureCount, nextEnabled ? nextCount : 0),
+        };
+      });
+      const nextTotalPoints =
+        Math.round(
+          nextSections.reduce((acc, s) => acc + (s.enabled ? s.count * s.pointsPerQuestion : 0), 0) * 100,
+        ) / 100;
+      return {
+        ...prev,
+        sections: nextSections,
+        totalPoints: nextTotalPoints > 0 ? nextTotalPoints : prev.totalPoints,
+      };
+    });
+  };
+
   // Load teacher's own saved AI drafts
   const loadDrafts = () => {
     apiFetch<{ drafts: AiExamDraft[] }>('/api/teacher-ai-tool/drafts')
@@ -184,6 +247,12 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         subject,
         grade,
         topic,
+        knowledgeScope: {
+          series: 'KNTT',
+          grade,
+          lessonIds,
+          detail: scopeDetails,
+        },
         scopeDetails,
         difficulty,
         durationMinutes,
@@ -210,6 +279,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     subject,
     grade,
     topic,
+    lessonIds,
     scopeDetails,
     difficulty,
     durationMinutes,
@@ -227,6 +297,53 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     customInstructions,
   ]);
 
+  // Live pre-generation scope & conflict check for Mode B
+  const modeBPrecheckSignature = useMemo(
+    () =>
+      sources
+        .filter((s) => s.status !== 'error')
+        .map((s) => `${s.id}:${s.selectedQuestionIds.join(',')}:${s.extractedQuestions.length}`)
+        .join('|'),
+    [sources],
+  );
+
+  useEffect(() => {
+    if (creationMode !== 'source') return;
+    const valid = sources.filter((s) => s.status !== 'error');
+    if (valid.length === 0) {
+      setPrecheck(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      apiFetch<{ precheck: SourceScopePrecheckResult }>('/api/teacher-ai-tool/source/precheck', {
+        method: 'POST',
+        body: JSON.stringify({
+          sources: valid.map((s) => ({
+            id: s.id,
+            filename: s.filename,
+            kind: s.kind,
+            selectedQuestionIds: s.selectedQuestionIds,
+            extractedQuestions: s.extractedQuestions,
+            rawTextSummary: s.rawTextSummary,
+            hasScannedPages: s.hasScannedPages,
+          })),
+          usageMode: sourceUsageMode,
+          sourceDescription,
+          blueprint: sourceUsageMode === 'structure_new' ? blueprint : undefined,
+        }),
+      })
+        .then((res) => setPrecheck(res.precheck || null))
+        .catch(() => {});
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [
+    creationMode,
+    modeBPrecheckSignature,
+    sourceUsageMode,
+    sourceDescription,
+    blueprint,
+  ]);
+
   const currentExamSnapshot = useMemo<Partial<Exam>>(
     () => ({
       title: generatedTitle || `Đề Toán ${grade} - ${topic}`,
@@ -235,6 +352,16 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       source: 'ai',
       difficulty,
       topic,
+      lessonIds: lessonIds.length > 0 ? lessonIds : undefined,
+      knowledgeScope:
+        lessonIds.length > 0 || scopeDetails.trim()
+          ? {
+              series: 'KNTT',
+              grade,
+              lessonIds,
+              detail: scopeDetails.trim() || undefined,
+            }
+          : undefined,
       durationMinutes,
       maxAttempts: 1,
       maxScore,
@@ -251,6 +378,8 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       grade,
       difficulty,
       topic,
+      lessonIds,
+      scopeDetails,
       durationMinutes,
       maxScore,
       subject,
@@ -303,7 +432,14 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     setError('');
     setWarnings([]);
 
-    // Pre-generation validation (score, time, count)
+    if (sourceBusy) {
+      setError('Vui lòng đợi xử lý xong các tệp đang tải lên trước khi tạo đề.');
+      return;
+    }
+
+    const validSources = sources.filter((s) => s.status !== 'error');
+
+    // Pre-generation validation (score, time, count, valid files)
     if (creationMode === 'prompt') {
       if (configuredTotalQuestions <= 0) {
         setError('Vui lòng chọn ít nhất 1 phần với số câu hỏi lớn hơn 0 trước khi tạo đề.');
@@ -319,22 +455,32 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         return;
       }
     } else {
-      if (sources.length === 0) {
-        setError('Vui lòng tải lên ít nhất 1 tệp nguồn (.docx, .pdf hoặc ảnh) trước khi tạo đề.');
+      if (validSources.length === 0) {
+        setError('Vui lòng đính kèm ít nhất 1 tệp nguồn hợp lệ (.docx, .pdf hoặc ảnh) trước khi tạo đề ở mục B.');
         return;
       }
-      const selectedQs = sources.flatMap((s) =>
-        s.extractedQuestions.filter((q) => s.selectedQuestionIds.includes(q.id)),
+      const alreadyExtractedCount = validSources.reduce(
+        (acc, s) => acc + s.selectedQuestionIds.length,
+        0,
       );
-      if (sourceUsageMode !== 'structure_new' && selectedQs.length === 0) {
+      const ocrNeededSources = validSources.filter(
+        (s) =>
+          (s.kind === 'image' || s.hasScannedPages) &&
+          s.extractedQuestions.length === 0 &&
+          !(s.rawTextSummary && s.rawTextSummary.trim().length > 40) &&
+          s.previewMediaIds.length > 0,
+      );
+      const hasApiKey = Boolean(getGeminiApiKey());
+      if (sourceUsageMode !== 'keep_original' && !hasApiKey) {
         setError(
-          'Chưa có câu hỏi nào được chọn từ tệp nguồn. Nếu tải ảnh chụp hoặc PDF quét, hãy bấm nút "Nhận diện AI" trên thẻ tệp nguồn trước.',
+          'Chế độ "Tạo câu tương tự" và "Tạo đề theo cấu trúc tài liệu" cần API key Gemini. Hãy nhập key trong Settings (API Key), hoặc chọn "Giữ nguyên câu gốc" với tệp Word/PDF có sẵn văn bản.',
         );
+        window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
         return;
       }
-      if (sourceUsageMode !== 'keep_original' && !getGeminiApiKey()) {
+      if (sourceUsageMode === 'keep_original' && alreadyExtractedCount === 0 && ocrNeededSources.length > 0 && !hasApiKey) {
         setError(
-          'Chế độ "Tạo câu tương tự" và "Tạo đề theo cấu trúc tài liệu" cần API key Gemini. Hãy nhập key trong Settings (API Key), hoặc chọn "Giữ nguyên câu gốc" (chạy không cần AI).',
+          'Tài liệu đính kèm là ảnh hoặc PDF quét cần API key Gemini để nhận diện nội dung trước khi tạo đề. Vui lòng nhập key trong Settings (API Key).',
         );
         window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
         return;
@@ -346,29 +492,158 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     setGenerating(true);
     setStage(creationMode === 'source' ? 'reading_files' : 'drafting_questions');
 
-    // Stage progress animation while waiting for server pipeline
     const timers: number[] = [];
-    if (creationMode === 'source' && sourceUsageMode === 'keep_original') {
-      timers.push(window.setTimeout(() => setStage('verifying'), 350));
-    } else {
-      timers.push(window.setTimeout(() => setStage('drafting_questions'), 400));
-      timers.push(window.setTimeout(() => setStage('rendering_figures'), 2800));
-      timers.push(window.setTimeout(() => setStage('verifying'), 5200));
-    }
 
     try {
+      let workingSources = [...sources];
+      const skippedOcrWarnings: string[] = [];
+
+      // Auto-run OCR for attached image / scanned PDF files that haven't been recognized yet (when API key is present)
+      if (creationMode === 'source') {
+        const ocrTargets = workingSources.filter(
+          (s) =>
+            s.status !== 'error' &&
+            (s.kind === 'image' || s.hasScannedPages) &&
+            s.extractedQuestions.length === 0 &&
+            !(s.rawTextSummary && s.rawTextSummary.trim().length > 40) &&
+            s.previewMediaIds.length > 0,
+        );
+        if (ocrTargets.length > 0 && !getGeminiApiKey()) {
+          skippedOcrWarnings.push(
+            `Chưa nhập API key Gemini nên tạm bỏ qua nhận diện OCR cho tệp: ${ocrTargets.map((t) => t.filename).join(', ')}. Các câu hỏi từ tệp Word/PDF văn bản vẫn được trích xuất bình thường.`,
+          );
+        } else if (ocrTargets.length > 0) {
+          setStage('recognizing');
+          for (const targetSrc of ocrTargets) {
+            const imagesToSend: Array<{ base64: string; mimeType: string; pageNumber: number; previewMediaId?: string }> = [];
+            const pagesToProcess = targetSrc.kind === 'pdf' ? targetSrc.selectedPages : [1];
+            await preloadMediaIds(targetSrc.previewMediaIds);
+            for (const pageNum of pagesToProcess) {
+              const mid = targetSrc.previewMediaIds[pageNum - 1];
+              if (!mid) continue;
+              const url = getCachedMediaUrl(mid);
+              if (!url) continue;
+              const pageCrops = (targetSrc.cropRegions || []).filter((c) => c.pageNumber === pageNum);
+              if (pageCrops.length > 0) {
+                for (const crop of pageCrops) {
+                  const b64 = await renderTransformedImageBase64(url, targetSrc.rotateDeg || 0, crop);
+                  imagesToSend.push({ base64: b64, mimeType: 'image/jpeg', pageNumber: pageNum });
+                }
+              } else {
+                const b64 = await renderTransformedImageBase64(url, targetSrc.rotateDeg || 0);
+                imagesToSend.push({ base64: b64, mimeType: 'image/jpeg', pageNumber: pageNum, previewMediaId: mid });
+              }
+            }
+            if (imagesToSend.length > 0) {
+              const ocrRes = await apiFetch<{
+                questions: IngestedSourceFile['extractedQuestions'];
+                warnings: string[];
+              }>('/api/teacher-ai-tool/source/recognize', {
+                method: 'POST',
+                body: JSON.stringify({
+                  sourceFileId: targetSrc.id,
+                  sourceFileName: targetSrc.filename,
+                  sourceKind: targetSrc.kind === 'pdf' ? 'pdf' : 'image',
+                  images: imagesToSend,
+                }),
+                signal: ac.signal,
+              });
+              const updatedQs = ocrRes.questions || [];
+              workingSources = workingSources.map((x) =>
+                x.id === targetSrc.id
+                  ? {
+                      ...x,
+                      extractedQuestions: updatedQs,
+                      selectedQuestionIds: updatedQs.map((q) => q.id),
+                      rawTextSummary:
+                        x.rawTextSummary ||
+                        updatedQs.map((q) => q.prompt).join('\n').slice(0, 24000),
+                      warnings: ocrRes.warnings || [],
+                      status: (ocrRes.warnings || []).length > 0 ? 'warning' : 'ok',
+                    }
+                  : x,
+              );
+              setSources(workingSources);
+            }
+          }
+        }
+      }
+
+      // Stage progress animation while waiting for server pipeline
+      if (creationMode === 'source' && sourceUsageMode === 'keep_original') {
+        timers.push(window.setTimeout(() => setStage('verifying'), 350));
+      } else {
+        timers.push(window.setTimeout(() => setStage('drafting_questions'), 350));
+        timers.push(window.setTimeout(() => setStage('rendering_figures'), 2800));
+        timers.push(window.setTimeout(() => setStage('verifying'), 5200));
+      }
+
+      const validWorkingSources = workingSources.filter((s) => s.status !== 'error');
       const mergedSourceMedia: Record<string, ExamMediaItem> = {};
       let mergedSourceTables: Record<string, ExamTableData> | undefined;
       const selectedSourceQuestions: Question[] = [];
-      for (const s of sources) {
+      const sourceDocuments: Array<{
+        id: string;
+        filename: string;
+        kind: 'docx' | 'pdf' | 'image';
+        pageCount: number;
+        selectedPages: number[];
+        rawText: string;
+        extractedCount: number;
+      }> = [];
+
+      for (const s of validWorkingSources) {
         Object.assign(mergedSourceMedia, s.mediaMap || {});
         if (s.tableMap) {
           mergedSourceTables = { ...(mergedSourceTables || {}), ...s.tableMap };
         }
-        for (const q of s.extractedQuestions) {
-          if (s.selectedQuestionIds.includes(q.id)) selectedSourceQuestions.push(q);
+        const pickedQs = s.extractedQuestions.filter((q) => s.selectedQuestionIds.includes(q.id));
+        selectedSourceQuestions.push(...pickedQs);
+
+        const serializedQsFallback = pickedQs
+          .map((q, idx) => {
+            const opts = q.options ? '\n' + q.options.map((o) => `${o.key}. ${o.text}`).join(' | ') : '';
+            const subs = q.subItems ? '\n' + q.subItems.map((sb) => `${sb.key}) ${sb.text}`).join(' | ') : '';
+            return `Câu ${q.originalNumber ?? idx + 1}: ${q.prompt}${opts}${subs}`;
+          })
+          .join('\n\n');
+
+        sourceDocuments.push({
+          id: s.id,
+          filename: s.filename,
+          kind: s.kind,
+          pageCount: s.pageCount,
+          selectedPages: s.selectedPages,
+          rawText: (s.rawTextSummary && s.rawTextSummary.trim().length > 0
+            ? s.rawTextSummary
+            : serializedQsFallback
+          ).slice(0, 24000),
+          extractedCount: pickedQs.length,
+        });
+      }
+
+      if (creationMode === 'source') {
+        const hasAnyTextOrQuestion =
+          selectedSourceQuestions.length > 0 ||
+          sourceDocuments.some((d) => d.rawText.trim().length >= 20);
+        if (sourceUsageMode === 'keep_original' && selectedSourceQuestions.length === 0) {
+          throw new Error(
+            'Chưa có câu hỏi nào được trích chọn từ tệp nguồn để giữ nguyên. Hãy kiểm tra lại tệp đính kèm, bấm "Nhận diện AI" (với ảnh/PDF quét) hoặc chuyển sang chế độ "Tạo đề mới theo cấu trúc tài liệu nguồn".',
+          );
+        }
+        if (!hasAnyTextOrQuestion) {
+          throw new Error(
+            'Không đọc được nội dung văn bản hoặc câu hỏi từ các tệp nguồn đã đính kèm. Vui lòng kiểm tra lại chất lượng tệp hoặc bấm "Nhận diện AI" trên ảnh/PDF quét.',
+          );
         }
       }
+
+      const knowledgeScope = {
+        series: 'KNTT' as const,
+        grade,
+        lessonIds,
+        detail: scopeDetails.trim(),
+      };
 
       const payload =
         creationMode === 'prompt'
@@ -377,6 +652,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
               subject,
               grade,
               topic,
+              knowledgeScope,
               scopeDetails,
               difficulty,
               durationMinutes,
@@ -399,7 +675,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
               mode: sourceUsageMode,
               subject,
               grade: blueprint?.grade || grade,
-              topic: blueprint?.topics?.[0] || topic,
+              topic: blueprint?.topics?.[0] || 'Tổng hợp ôn thi',
               difficulty,
               durationMinutes: blueprint?.durationMinutes || durationMinutes,
               maxScore: blueprint?.totalPoints || maxScore,
@@ -407,14 +683,22 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
               trueFalseCount: effectiveTf,
               shortAnswerCount: effectiveShort,
               essayCount: effectiveEssay,
+              partPoints: {
+                mcq: part1Pts,
+                true_false: part2Pts,
+                short_answer: part3Pts,
+                essay: part4Pts,
+              },
               autoFigures,
-              customInstructions,
+              sourceDescription: sourceDescription.trim(),
+              customInstructions: sourceDescription.trim(),
+              sourceDocuments,
               sourceQuestions: selectedSourceQuestions,
               sourceMediaMap: mergedSourceMedia,
               sourceTableMap: mergedSourceTables,
               blueprint: sourceUsageMode === 'structure_new' ? blueprint : undefined,
               restrictToSourceKnowledge: blueprint?.restrictToSourceKnowledge ?? true,
-              sourceTitle: sources[0]?.filename.replace(/\.[^.]+$/, ''),
+              sourceTitle: validWorkingSources[0]?.filename.replace(/\.[^.]+$/, ''),
             };
 
       const res = await apiFetch<{
@@ -436,8 +720,6 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         signal: ac.signal,
       });
 
-      // Preserve any locked questions if regenerating over an existing draft?
-      // Here fresh generation populates clean result while keeping drafts safe!
       setGeneratedTitle(res.title);
       setGeneratedSections(res.sections || []);
       setGeneratedQuestions(res.questions || []);
@@ -445,7 +727,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       setTableMap(res.tableMap);
       setDurationMinutes(res.durationMinutes || durationMinutes);
       setMaxScore(res.maxScore || maxScore);
-      setWarnings(res.warnings || []);
+      setWarnings([...skippedOcrWarnings, ...(res.warnings || [])]);
       setModelUsed(res.modelUsed || '');
       setStage('ready_for_review');
     } catch (err: any) {
@@ -511,6 +793,12 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
           question: q,
           grade,
           topic,
+          knowledgeScope: {
+            series: 'KNTT',
+            grade,
+            lessonIds,
+            detail: scopeDetails,
+          },
           difficulty,
           autoFigures,
         }),
@@ -543,6 +831,19 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     setSavingDraft(true);
     setDraftToast('');
     try {
+      const sourceFileRefs: AiDraftSourceFileRef[] = sources
+        .filter((s) => s.status !== 'error')
+        .map((s) => ({
+          id: s.id,
+          filename: s.filename,
+          kind: s.kind,
+          sizeBytes: s.sizeBytes,
+          pageCount: s.pageCount,
+          previewMediaIds: s.previewMediaIds,
+          extractedCount: s.extractedQuestions.length,
+          status: s.status,
+        }));
+
       const saved = await apiFetch<AiExamDraft>('/api/teacher-ai-tool/drafts', {
         method: 'POST',
         body: JSON.stringify({
@@ -552,6 +853,10 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
           sourceUsageMode: creationMode === 'source' ? sourceUsageMode : undefined,
           grade,
           topic,
+          lessonIds,
+          scopeDetails,
+          sourceDescription,
+          sourceFileRefs: creationMode === 'source' ? sourceFileRefs : undefined,
           difficulty,
           durationMinutes,
           maxScore,
@@ -575,7 +880,21 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     setCreationMode(d.mode);
     if (d.sourceUsageMode) setSourceUsageMode(d.sourceUsageMode);
     setGrade(d.grade);
-    setTopic(d.topic);
+    const restoredLessons = filterValidLessonIdsForGrade(
+      d.grade,
+      d.lessonIds || d.exam?.lessonIds || [],
+    );
+    setLessonIds(restoredLessons);
+    setScopeDetails(d.scopeDetails || d.exam?.knowledgeScope?.detail || '');
+    setSourceDescription(d.sourceDescription || '');
+    if (d.mode === 'source' && Array.isArray(d.sourceFileRefs) && d.sourceFileRefs.length > 0) {
+      const missingNames = d.sourceFileRefs
+        .filter((ref) => !sources.some((s) => s.id === ref.id || (s.filename === ref.filename && s.sizeBytes === ref.sizeBytes)))
+        .map((ref) => ref.filename);
+      setRestoredMissingFiles(missingNames);
+    } else {
+      setRestoredMissingFiles([]);
+    }
     setDifficulty(d.difficulty);
     setDurationMinutes(d.durationMinutes);
     setMaxScore(d.maxScore);
@@ -585,7 +904,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     setGeneratedQuestions(d.exam?.questions || []);
     setMediaMap(d.exam?.mediaMap || {});
     setTableMap(d.exam?.tableMap);
-    setStage('ready_for_review');
+    setStage((d.exam?.questions?.length || 0) > 0 ? 'ready_for_review' : 'idle');
     setShowDraftsPanel(false);
   };
 
@@ -668,6 +987,16 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       source: 'ai',
       difficulty,
       topic,
+      lessonIds: lessonIds.length > 0 ? lessonIds : undefined,
+      knowledgeScope:
+        lessonIds.length > 0 || scopeDetails.trim()
+          ? {
+              series: 'KNTT',
+              grade,
+              lessonIds,
+              detail: scopeDetails.trim() || undefined,
+            }
+          : undefined,
       durationMinutes,
       maxAttempts: 1,
       maxScore,
@@ -691,6 +1020,131 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     ? (inspectQ.prompt.match(/\[\[media:([a-zA-Z0-9_-]+)\]\]/) || [])[1]
     : undefined;
 
+  const partStructureSection = (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-extrabold text-slate-700">
+          Cấu trúc các phần (Chọn linh hoạt — không bắt buộc đủ 4 phần)
+        </span>
+        <span
+          className={`font-bold ${
+            Math.abs(configuredTotalScore - maxScore) > 0.05
+              ? 'text-amber-700'
+              : 'text-emerald-700'
+          }`}
+        >
+          Tổng: {configuredTotalQuestions} câu · {configuredTotalScore} / {maxScore} điểm
+          {Math.abs(configuredTotalScore - maxScore) > 0.05 && ' (Tổng điểm lệch thang điểm mục tiêu)'}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        {(
+          [
+            {
+              qType: 'mcq' as const,
+              label: 'Phần I · Trắc nghiệm A–D',
+              enabled: usePart1,
+              setEnabled: setUsePart1,
+              count: mcqCount,
+              setCount: setMcqCount,
+              pts: part1Pts,
+              setPts: setPart1Pts,
+              max: 40,
+            },
+            {
+              qType: 'true_false' as const,
+              label: 'Phần II · Đúng/Sai (a–d)',
+              enabled: usePart2,
+              setEnabled: setUsePart2,
+              count: trueFalseCount,
+              setCount: setTrueFalseCount,
+              pts: part2Pts,
+              setPts: setPart2Pts,
+              max: 10,
+            },
+            {
+              qType: 'short_answer' as const,
+              label: 'Phần III · Trả lời ngắn',
+              enabled: usePart3,
+              setEnabled: setUsePart3,
+              count: shortAnswerCount,
+              setCount: setShortAnswerCount,
+              pts: part3Pts,
+              setPts: setPart3Pts,
+              max: 15,
+            },
+            {
+              qType: 'essay' as const,
+              label: 'Phần IV · Tự luận',
+              enabled: usePart4,
+              setEnabled: setUsePart4,
+              count: essayCount,
+              setCount: setEssayCount,
+              pts: part4Pts,
+              setPts: setPart4Pts,
+              max: 10,
+            },
+          ] as const
+        ).map((p) => (
+          <div
+            key={p.label}
+            className={`rounded-2xl border p-3 space-y-2 transition ${
+              p.enabled ? 'border-indigo-200 bg-indigo-50/30' : 'border-slate-200 bg-slate-50/60 opacity-70'
+            }`}
+          >
+            <label className="flex items-center gap-2 text-xs font-extrabold text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={p.enabled}
+                onChange={(e) => {
+                  const nextEnabled = e.target.checked;
+                  p.setEnabled(nextEnabled);
+                  syncBlueprintSection(p.qType, { enabled: nextEnabled, count: nextEnabled ? p.count : 0 });
+                }}
+              />
+              {p.label}
+            </label>
+            {p.enabled && (
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <label>
+                  <span className="text-[10px] font-bold text-slate-500">Số câu</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={p.max}
+                    value={p.count}
+                    onChange={(e) => {
+                      const nextCount = Math.max(0, Number(e.target.value));
+                      p.setCount(nextCount);
+                      syncBlueprintSection(p.qType, { count: nextCount });
+                    }}
+                    className="w-full h-8 px-2 rounded-lg border border-slate-200 bg-white tabular-nums"
+                  />
+                </label>
+                <label>
+                  <span className="text-[10px] font-bold text-slate-500">Điểm/câu</span>
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0.1}
+                    value={p.pts}
+                    onChange={(e) => {
+                      const nextPts = Math.max(0.05, Number(e.target.value));
+                      p.setPts(nextPts);
+                      syncBlueprintSection(p.qType, { pointsPerQuestion: nextPts });
+                    }}
+                    className="w-full h-8 px-2 rounded-lg border border-slate-200 bg-white tabular-nums"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-6">
       {/* Top Header */}
@@ -707,7 +1161,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
           <div>
             <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 flex items-center gap-2">
               <Bot className="w-6 h-6 text-[#00a8cc]" />
-              Tạo đề bằng AI (Toán THPT · Tự dựng hình &amp; Xuất Word OMML)
+              Tạo đề bằng AI
             </h1>
             <p className="text-xs text-slate-500">
               Riêng tư theo tài khoản giáo viên · Dựng bảng biến thiên, đồ thị, hình học 2D/3D bằng công cụ toán học xác định · Kiểm tra độc lập trước khi dùng.
@@ -831,15 +1285,15 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
                   type="text"
                   value={subject}
                   onChange={(e) => setSubject(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
                 />
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Khối lớp</label>
                 <select
                   value={grade}
-                  onChange={(e) => setGrade(Number(e.target.value) as GradeLevel)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
+                  onChange={(e) => handleGradeChange(Number(e.target.value) as GradeLevel)}
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
                 >
                   <option value={10}>Toán 10</option>
                   <option value={11}>Toán 11</option>
@@ -847,135 +1301,58 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Chủ đề Toán học</label>
-                <select
-                  value={topic}
-                  onChange={(e) => setTopic(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
-                >
-                  {MATH_TOPICS.map((t) => (
-                    <option key={t} value={t}>{t}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Mức độ chung</label>
                 <select
                   value={difficulty}
                   onChange={(e) => setDifficulty(e.target.value as DifficultyLevel)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
                 >
                   {DIFFICULTY_LEVELS.map((d) => (
                     <option key={d} value={d}>{d}</option>
                   ))}
                 </select>
               </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Thời lượng (phút)</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={240}
+                    value={durationMinutes}
+                    onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Thang điểm</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={maxScore}
+                    onChange={(e) => setMaxScore(Number(e.target.value))}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
+                  />
+                </div>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3.5">
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-bold text-slate-700 mb-1">Phạm vi kiến thức chi tiết</label>
-                <input
-                  type="text"
-                  value={scopeDetails}
-                  onChange={(e) => setScopeDetails(e.target.value)}
-                  placeholder="VD: Cực trị bậc 3, tiệm cận hàm phân thức, tích phân quãng đường, thể tích hình chóp có cạnh bên vuông góc đáy..."
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Thời lượng (phút)</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={240}
-                  value={durationMinutes}
-                  onChange={(e) => setDurationMinutes(Number(e.target.value))}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Thang điểm mục tiêu</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={maxScore}
-                  onChange={(e) => setMaxScore(Number(e.target.value))}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums"
-                />
-              </div>
-            </div>
+            {/* Unified 2-column KNTT Chapter & Lesson Picker + Phạm vi kiến thức chi tiết */}
+            <KnttLessonPicker
+              idPrefix="ai-mode-a-scope"
+              grade={grade}
+              selectedLessonIds={lessonIds}
+              onSelectedLessonIdsChange={setLessonIds}
+              label="Chương và bài học (SGK Toán Kết nối tri thức)"
+              showDetailInput={true}
+              detailValue={scopeDetails}
+              onDetailChange={setScopeDetails}
+              detailPlaceholder="VD: Chỉ xét tiệm cận đứng và tiệm cận ngang, không lấy tiệm cận xiên; cực trị bậc 3, tích phân quãng đường..."
+            />
 
             {/* Flexible 4-Part Structure Selection */}
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-extrabold text-slate-700">
-                  Cấu trúc các phần (Chọn linh hoạt — không bắt buộc đủ 4 phần)
-                </span>
-                <span
-                  className={`font-bold ${
-                    Math.abs(configuredTotalScore - maxScore) > 0.05
-                      ? 'text-amber-700'
-                      : 'text-emerald-700'
-                  }`}
-                >
-                  Tổng: {configuredTotalQuestions} câu · {configuredTotalScore} / {maxScore} điểm
-                  {Math.abs(configuredTotalScore - maxScore) > 0.05 && ' (Tổng điểm lệch thang điểm mục tiêu)'}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                {[
-                  { label: 'Phần I · Trắc nghiệm A–D', enabled: usePart1, setEnabled: setUsePart1, count: mcqCount, setCount: setMcqCount, pts: part1Pts, setPts: setPart1Pts, max: 40 },
-                  { label: 'Phần II · Đúng/Sai (a–d)', enabled: usePart2, setEnabled: setUsePart2, count: trueFalseCount, setCount: setTrueFalseCount, pts: part2Pts, setPts: setPart2Pts, max: 10 },
-                  { label: 'Phần III · Trả lời ngắn', enabled: usePart3, setEnabled: setUsePart3, count: shortAnswerCount, setCount: setShortAnswerCount, pts: part3Pts, setPts: setPart3Pts, max: 15 },
-                  { label: 'Phần IV · Tự luận', enabled: usePart4, setEnabled: setUsePart4, count: essayCount, setCount: setEssayCount, pts: part4Pts, setPts: setPart4Pts, max: 10 },
-                ].map((p) => (
-                  <div
-                    key={p.label}
-                    className={`rounded-2xl border p-3 space-y-2 transition ${
-                      p.enabled ? 'border-indigo-200 bg-indigo-50/30' : 'border-slate-200 bg-slate-50/60 opacity-70'
-                    }`}
-                  >
-                    <label className="flex items-center gap-2 text-xs font-extrabold text-slate-800 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={p.enabled}
-                        onChange={(e) => p.setEnabled(e.target.checked)}
-                      />
-                      {p.label}
-                    </label>
-                    {p.enabled && (
-                      <div className="grid grid-cols-2 gap-2 text-xs">
-                        <label>
-                          <span className="text-[10px] font-bold text-slate-500">Số câu</span>
-                          <input
-                            type="number"
-                            min={0}
-                            max={p.max}
-                            value={p.count}
-                            onChange={(e) => p.setCount(Math.max(0, Number(e.target.value)))}
-                            className="w-full h-8 px-2 rounded-lg border border-slate-200 bg-white tabular-nums"
-                          />
-                        </label>
-                        <label>
-                          <span className="text-[10px] font-bold text-slate-500">Điểm/câu</span>
-                          <input
-                            type="number"
-                            step={0.05}
-                            min={0.1}
-                            value={p.pts}
-                            onChange={(e) => p.setPts(Math.max(0.05, Number(e.target.value)))}
-                            className="w-full h-8 px-2 rounded-lg border border-slate-200 bg-white tabular-nums"
-                          />
-                        </label>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
+            {partStructureSection}
 
             {/* Auto-Figures Toggle (ON by default) + Figure & Custom Instructions */}
             <div className="rounded-2xl bg-cyan-50/50 border border-cyan-200 p-4 space-y-3">
@@ -1024,25 +1401,38 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
             </div>
           </>
         ) : (
-          <SourceUploaderPanel
-            sources={sources}
-            onSourcesChange={setSources}
-            usageMode={sourceUsageMode}
-            onUsageModeChange={setSourceUsageMode}
-            blueprint={blueprint}
-            onBlueprintChange={setBlueprint}
-            onBusyChange={(busy, st) => {
-              if (busy && st) setStage(st);
-              else if (!busy && !generating) setStage(generatedQuestions.length > 0 ? 'ready_for_review' : 'idle');
-            }}
-          />
+          <div className="space-y-5">
+            <SourceUploaderPanel
+              sources={sources}
+              onSourcesChange={setSources}
+              usageMode={sourceUsageMode}
+              onUsageModeChange={setSourceUsageMode}
+              blueprint={blueprint}
+              onBlueprintChange={setBlueprint}
+              sourceDescription={sourceDescription}
+              onSourceDescriptionChange={setSourceDescription}
+              precheck={precheck}
+              restoredMissingFiles={restoredMissingFiles}
+              onDismissMissingFiles={() => setRestoredMissingFiles([])}
+              onBusyChange={(busy, st) => {
+                setSourceBusy(busy);
+                if (busy && st) setStage(st);
+                else if (!busy && !generating) setStage(generatedQuestions.length > 0 ? 'ready_for_review' : 'idle');
+              }}
+            />
+
+            {/* Flexible 4-Part Structure Selection for Mode B */}
+            <div className="pt-1 border-t border-slate-100">
+              {partStructureSection}
+            </div>
+          </div>
         )}
 
         {/* Primary Action Buttons */}
         <div className="flex flex-wrap items-center gap-3 pt-1">
           <button
             type="button"
-            disabled={generating}
+            disabled={generating || sourceBusy}
             onClick={handleGenerate}
             className="inline-flex items-center gap-2 rounded-2xl bg-[#00a8cc] hover:bg-[#0090b0] disabled:opacity-60 px-5 py-3 text-sm font-bold text-white shadow-md cursor-pointer"
           >
@@ -1050,13 +1440,25 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
             {generating
               ? `Đang xử lý: ${AI_PIPELINE_LABELS[stage]}...`
               : creationMode === 'source' && sourceUsageMode === 'keep_original'
-                ? 'Trích & Kiểm tra câu gốc từ tài liệu'
+                ? 'Tạo đề bằng AI · Giữ nguyên câu gốc'
                 : creationMode === 'source' && sourceUsageMode === 'similar'
-                  ? 'Tạo đề câu tương tự + Dựng hình mới'
+                  ? 'Tạo đề bằng AI · Câu tương tự + Dựng hình'
                   : creationMode === 'source'
-                    ? 'Tạo đề mới theo cấu trúc tài liệu'
-                    : 'Soạn đề bằng AI + Tự dựng hình'}
+                    ? 'Tạo đề bằng AI · Theo cấu trúc tài liệu'
+                    : 'Tạo đề bằng AI + Tự dựng hình'}
           </button>
+
+          {creationMode === 'source' && (
+            <button
+              type="button"
+              disabled={savingDraft}
+              onClick={handleSaveDraft}
+              className="inline-flex items-center gap-1.5 rounded-2xl bg-amber-50 hover:bg-amber-100 border border-amber-200 px-4 py-3 text-xs font-bold text-amber-900 cursor-pointer"
+            >
+              <Save className="w-4 h-4" />
+              {savingDraft ? 'Đang lưu...' : 'Lưu nháp cấu hình'}
+            </button>
+          )}
 
           {generating && (
             <button

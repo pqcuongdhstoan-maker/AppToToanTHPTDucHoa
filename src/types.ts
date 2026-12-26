@@ -76,6 +76,11 @@ export const MATH_TOPICS: string[] = [
 export const EXAM_CATEGORIES = [
   'Bài tập về nhà',
   'Kiểm tra 15 phút',
+  'Kiểm tra giữa kì I',
+  'Kiểm tra cuối kì I',
+  'Kiểm tra giữa kì II',
+  'Kiểm tra cuối kì II',
+  'Ôn tập TN THPT',
   'Kiểm tra 1 tiết',
   'Đề ôn tập',
   'Đề thi thử',
@@ -282,6 +287,13 @@ export interface Exam {
   source: 'manual' | 'ai' | 'pdf' | 'word';
   difficulty: DifficultyLevel;
   topic: string;
+  lessonIds?: string[];
+  knowledgeScope?: {
+    series: 'KNTT';
+    grade: GradeLevel;
+    lessonIds: string[];
+    detail?: string;
+  };
   durationMinutes: number;
   maxAttempts: number;
   maxScore: number;
@@ -361,6 +373,11 @@ export interface Assignment {
   showScorePolicy: ScoreVisibilityPolicy;
   showAnswerPolicy: AnswerVisibilityPolicy;
   showSolutionPolicy?: AnswerVisibilityPolicy;
+  examGrade?: GradeLevel;
+  examCategory?: ExamCategory;
+  examLessonIds?: string[];
+  examTopic?: string;
+  examDifficulty?: DifficultyLevel;
   examSnapshot?: Exam;
   closedManually: boolean;
   createdAt: string;

@@ -11,6 +11,7 @@
  * - PII scrubbing: strips student names / score lists before any AI call.
  */
 
+import crypto from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
 import type {
@@ -23,8 +24,19 @@ import type {
 } from '../src/types.ts';
 import type {
   IngestedSourceFile,
+  SourceScopePrecheckResult,
   SourceStructureBlueprint,
+  SourceUsageMode,
 } from '../src/lib/aiExamTypes.ts';
+import {
+  canonicalizeKnttScope,
+  classifyQuestionAgainstKnttScope,
+  detectDescriptionConflicts,
+  formatKnttLessonsDisplay,
+  getKnttLessonById,
+  parseRequestedCountsFromDescription,
+  type KnttKnowledgeScope,
+} from '../src/lib/knttCatalog.ts';
 import { generateId, removeDiacritics } from './cryptoUtils.ts';
 import { parseWordDocxBuffer, type ParsedMediaBlob } from './wordParser.ts';
 import { DEFAULT_GEMINI_MODEL, GEMINI_FALLBACK_ORDER, type GeminiCallOptions } from './aiTool.ts';
@@ -562,6 +574,7 @@ export async function ingestUploadedSourceFile(params: {
 }): Promise<{ sourceFile: IngestedSourceFile; mediaBlobs: ParsedMediaBlob[] }> {
   const { buffer, filename } = params;
   const sourceId = generateId('src');
+  const contentHash = crypto.createHash('sha256').update(buffer || Buffer.alloc(0)).digest('hex');
   const detected = detectSourceFileKind(buffer, filename);
 
   if ('error' in detected) {
@@ -611,6 +624,30 @@ export async function ingestUploadedSourceFile(params: {
       }));
 
       const warnings = parsed.issues.map((iss) => iss.message);
+
+      // Extract full actual text from ALL blocks (paragraphs + tables) + parsed questions, scrubbed of PII
+      const blockLines: string[] = [];
+      for (const blk of parsed.draftExam.wordOriginalBlocks || []) {
+        if (blk.kind === 'p' && blk.text) {
+          blockLines.push(blk.text);
+        } else if (blk.kind === 'tbl' && blk.tableId && parsed.draftExam.tableMap?.[blk.tableId]) {
+          const tbl = parsed.draftExam.tableMap[blk.tableId];
+          const rowsText = tbl.rows
+            .map((row) => row.map((c) => c.text.replace(/\[\[media:[^\]]+\]\]/g, '[Hình]').trim()).join(' | '))
+            .join('\n');
+          if (rowsText.trim()) blockLines.push(`[Bảng]\n${rowsText}`);
+        }
+      }
+      const fallbackQText = questions
+        .map((q) => {
+          const opts = q.options ? '\n' + q.options.map((o) => `${o.key}. ${o.text}`).join(' | ') : '';
+          const subs = q.subItems ? '\n' + q.subItems.map((s) => `${s.key}) ${s.text}`).join(' | ') : '';
+          return `${q.labelPrefix || 'Câu'} ${q.originalNumber ?? q.number}: ${q.prompt}${opts}${subs}`;
+        })
+        .join('\n\n');
+      const combinedDocxRaw = blockLines.length > 0 ? blockLines.join('\n') : fallbackQText;
+      const { cleaned: cleanedDocxRaw, scrubbedCount: docxPiiCount } = scrubStudentPii(combinedDocxRaw);
+
       return {
         sourceFile: {
           id: sourceId,
@@ -634,7 +671,9 @@ export async function ingestUploadedSourceFile(params: {
             imageCount: parsed.stats.imageCount,
             boundaryStatus: parsed.stats.boundaryStatus,
           },
-          rawTextSummary: questions.map((q) => q.prompt).join('\n').slice(0, 3000),
+          rawTextSummary: cleanedDocxRaw.slice(0, 24000),
+          contentHash,
+          piiScrubbedCount: docxPiiCount || undefined,
         },
         mediaBlobs,
       };
@@ -798,7 +837,13 @@ export async function ingestUploadedSourceFile(params: {
         extractedQuestions,
         selectedQuestionIds: extractedQuestions.map((q) => q.id),
         mediaMap: {},
-        rawTextSummary: textPages.map((p) => p.text).join('\n').slice(0, 3000),
+        rawTextSummary: scrubStudentPii(
+          textPages
+            .sort((a, b) => a.page - b.page)
+            .map((p) => `[Trang ${p.page}]\n${p.text}`)
+            .join('\n\n'),
+        ).cleaned.slice(0, 24000),
+        contentHash,
         hasScannedPages,
         piiScrubbedCount,
       },
@@ -858,6 +903,8 @@ export async function ingestUploadedSourceFile(params: {
       extractedQuestions,
       selectedQuestionIds: extractedQuestions.map((q) => q.id),
       mediaMap,
+      rawTextSummary: extractedQuestions.map((q) => q.prompt).join('\n').slice(0, 24000),
+      contentHash,
       hasScannedPages: true,
     },
     mediaBlobs,
@@ -870,6 +917,7 @@ export async function ingestUploadedSourceFile(params: {
 
 export function analyzeSourceStructureBlueprint(
   sources: IngestedSourceFile[],
+  overrideScope?: { grade?: GradeLevel; lessonIds?: string[]; scopeDetails?: string },
 ): SourceStructureBlueprint {
   const allQuestions = sources.flatMap((s) =>
     s.extractedQuestions.filter((q) => s.selectedQuestionIds.length === 0 || s.selectedQuestionIds.includes(q.id)),
@@ -921,16 +969,23 @@ export function analyzeSourceStructureBlueprint(
     aiInferredNotes.push('Chủ đề chính được suy đoán mặc định là "Tổng hợp ôn thi" do tài liệu nguồn chưa ghi rõ chuyên đề.');
   }
 
-  // Infer grade level
-  let grade: GradeLevel = 12;
-  if (/nguyên hàm|tích phân|tiệm cận|oxyz/i.test(fullText)) {
-    grade = 12;
-    aiInferredNotes.push('Khối lớp 12 được suy đoán từ nội dung Tích phân / Tiệm cận / Không gian.');
-  } else if (/lượng giác|cấp số|giới hạn|đạo hàm/i.test(fullText)) {
-    grade = 11;
-    aiInferredNotes.push('Khối lớp 11 được suy đoán từ nội dung Lượng giác / Giới hạn.');
-  } else {
-    aiInferredNotes.push('Khối lớp mặc định 12 (giáo viên có thể chọn lại Khối 10 / 11 / 12 trước khi tạo đề).');
+  // Infer grade level (prefer explicit teacher-selected grade when provided!)
+  let grade: GradeLevel = overrideScope?.grade && [10, 11, 12].includes(overrideScope.grade) ? overrideScope.grade : 12;
+  if (!overrideScope?.grade) {
+    if (/nguyên hàm|tích phân|tiệm cận|oxyz/i.test(fullText)) {
+      grade = 12;
+      aiInferredNotes.push('Khối lớp 12 được suy đoán từ nội dung Tích phân / Tiệm cận / Không gian.');
+    } else if (/lượng giác|cấp số|giới hạn|đạo hàm/i.test(fullText)) {
+      grade = 11;
+      aiInferredNotes.push('Khối lớp 11 được suy đoán từ nội dung Lượng giác / Giới hạn.');
+    } else {
+      aiInferredNotes.push('Khối lớp mặc định 12 (giáo viên có thể chọn lại Khối 10 / 11 / 12 trước khi tạo đề).');
+    }
+  }
+  if (overrideScope?.lessonIds && overrideScope.lessonIds.length > 0) {
+    const scopeText = formatKnttLessonsDisplay(grade, overrideScope.lessonIds);
+    topics.length = 0;
+    topics.push(scopeText);
   }
 
   const diffDist: Record<DifficultyLevel, number> = {
@@ -972,6 +1027,136 @@ export function analyzeSourceStructureBlueprint(
     totalPoints: totalPoints > 0 ? totalPoints : 10,
     restrictToSourceKnowledge: true,
     aiInferredNotes,
+    shortageWarnings,
+  };
+}
+
+// =============================================================================
+// Pre-generation KNTT Scope, Shortage & Conflict Checker for Mode B
+// =============================================================================
+
+export function precheckSourcesAgainstScope(params: {
+  sources: Array<Pick<IngestedSourceFile, 'id' | 'filename' | 'kind' | 'selectedQuestionIds' | 'extractedQuestions' | 'rawTextSummary' | 'hasScannedPages'>>;
+  usageMode: SourceUsageMode;
+  knowledgeScope?: KnttKnowledgeScope | null;
+  sourceDescription?: string;
+  blueprint?: SourceStructureBlueprint | null;
+}): SourceScopePrecheckResult {
+  const allSelectedQs = (params.sources || []).flatMap((s) =>
+    (s.extractedQuestions || []).filter(
+      (q) => !s.selectedQuestionIds || s.selectedQuestionIds.length === 0 || s.selectedQuestionIds.includes(q.id),
+    ),
+  );
+
+  let canonical: ReturnType<typeof canonicalizeKnttScope> | null = null;
+  if (params.knowledgeScope && [10, 11, 12].includes(Number(params.knowledgeScope.grade))) {
+    try {
+      canonical = canonicalizeKnttScope(params.knowledgeScope);
+    } catch {
+      canonical = null;
+    }
+  }
+
+  const inScopeQuestionIds: string[] = [];
+  const outOfScopeQuestionIds: string[] = [];
+  const uncertainQuestionIds: string[] = [];
+  const lessonCounter = new Map<string, number>();
+
+  for (const q of allSelectedQs) {
+    if (!canonical || canonical.lessonIds.length === 0) {
+      inScopeQuestionIds.push(q.id);
+      continue;
+    }
+    const check = classifyQuestionAgainstKnttScope(q, canonical);
+    if (check.status === 'in_scope' || check.status === 'unrestricted') {
+      inScopeQuestionIds.push(q.id);
+      for (const lid of check.matchedLessonIds) {
+        lessonCounter.set(lid, (lessonCounter.get(lid) || 0) + 1);
+      }
+    } else if (check.status === 'out_of_scope') {
+      outOfScopeQuestionIds.push(q.id);
+    } else {
+      uncertainQuestionIds.push(q.id);
+    }
+  }
+
+  const perLessonCounts = (canonical?.lessonIds || []).map((lid) => {
+    const lesson = getKnttLessonById(lid);
+    return {
+      lessonId: lid,
+      label: lesson ? `Bài ${lesson.no}` : lid,
+      count: lessonCounter.get(lid) || 0,
+    };
+  });
+
+  const conflictWarnings = detectDescriptionConflicts({
+    description: params.sourceDescription || '',
+    usageMode: params.usageMode,
+    scope: canonical,
+  });
+
+  const shortageWarnings: string[] = [];
+  const unocredVisual = (params.sources || []).filter(
+    (s) =>
+      (s.kind === 'image' || s.hasScannedPages) &&
+      (s.extractedQuestions || []).length === 0 &&
+      !(s.rawTextSummary && s.rawTextSummary.trim().length > 40),
+  );
+  if (unocredVisual.length > 0) {
+    shortageWarnings.push(
+      `Có ${unocredVisual.length} tệp ảnh/PDF quét (${unocredVisual.map((s) => s.filename).join(', ')}) chưa nhận diện văn bản. Hệ thống sẽ tự động chạy Nhận diện AI khi bấm tạo đề (cần API key Gemini), hoặc thầy có thể bấm "Nhận diện AI" ngay trên thẻ tệp để duyệt câu trước.`,
+    );
+  }
+
+  const eligibleCount = inScopeQuestionIds.length + uncertainQuestionIds.length;
+  if (canonical && canonical.lessonIds.length > 0 && allSelectedQs.length > 0) {
+    if (outOfScopeQuestionIds.length > 0 && eligibleCount === 0) {
+      shortageWarnings.push(
+        `Tất cả ${outOfScopeQuestionIds.length} câu trích được đều có dấu hiệu nằm ngoài các bài KNTT đã chọn. Hãy kiểm tra lại phạm vi bài học hoặc bổ sung thêm tệp nguồn phù hợp.`,
+      );
+    } else if (outOfScopeQuestionIds.length > 0) {
+      shortageWarnings.push(
+        `Phát hiện ${outOfScopeQuestionIds.length} câu ngoài phạm vi bài học KNTT đã chọn (sẽ tự động loại bỏ khi tạo đề, giữ lại ${inScopeQuestionIds.length} câu đúng phạm vi và ${uncertainQuestionIds.length} câu cần giáo viên duyệt).`,
+      );
+    }
+  }
+
+  // Check requested counts mentioned in teacher's description vs available source questions (especially for keep_original!)
+  const descCounts = parseRequestedCountsFromDescription(params.sourceDescription || '');
+  if (params.usageMode === 'keep_original' && allSelectedQs.length > 0) {
+    const eligibleQs = allSelectedQs.filter((q) => !outOfScopeQuestionIds.includes(q.id));
+    if (descCounts.totalMentioned && eligibleQs.length < descCounts.totalMentioned) {
+      shortageWarnings.push(
+        `Yêu cầu trong mô tả cần ${descCounts.totalMentioned} câu, nhưng tài liệu nguồn chỉ có ${eligibleQs.length} câu phù hợp (thiếu ${descCounts.totalMentioned - eligibleQs.length} câu). Ở chế độ "Giữ nguyên câu gốc", hệ thống sẽ KHÔNG tự tạo bù hay nhân bản câu — thầy có thể bổ sung tệp, giảm số câu hoặc chỉnh phạm vi.`,
+      );
+    }
+    const typeChecks: Array<[QuestionType, number | undefined, string]> = [
+      ['mcq', descCounts.mcq, 'trắc nghiệm nhiều lựa chọn'],
+      ['true_false', descCounts.true_false, 'đúng/sai'],
+      ['short_answer', descCounts.short_answer, 'trả lời ngắn'],
+      ['essay', descCounts.essay, 'tự luận'],
+    ];
+    for (const [qt, reqN, label] of typeChecks) {
+      if (!reqN) continue;
+      const avail = eligibleQs.filter((q) => q.type === qt).length;
+      if (avail < reqN) {
+        shortageWarnings.push(
+          `Mô tả yêu cầu ${reqN} câu ${label}, nhưng tệp nguồn chỉ có ${avail} câu loại này phù hợp phạm vi (thiếu ${reqN - avail} câu).`,
+        );
+      }
+    }
+  }
+
+  return {
+    totalSelectedQuestions: allSelectedQs.length,
+    inScopeCount: inScopeQuestionIds.length,
+    outOfScopeCount: outOfScopeQuestionIds.length,
+    uncertainCount: uncertainQuestionIds.length,
+    inScopeQuestionIds,
+    outOfScopeQuestionIds,
+    uncertainQuestionIds,
+    perLessonCounts,
+    conflictWarnings,
     shortageWarnings,
   };
 }

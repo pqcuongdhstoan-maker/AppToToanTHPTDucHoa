@@ -12,11 +12,46 @@ import type {
   StudentRecord,
   Submission,
 } from '../src/types.ts';
-import { hashSecret, type PasswordHash } from './cryptoUtils.ts';
+import {
+  encryptPinForTeacher,
+  generatePin,
+  hashSecret,
+  type EncryptedPin,
+  type PasswordHash,
+} from './cryptoUtils.ts';
 
 export interface StoredCredentials {
   studentHash: PasswordHash;
   parentHash: PasswordHash;
+  studentPinEnc?: EncryptedPin;
+  parentPinEnc?: EncryptedPin;
+}
+
+export function createStoredCredentials(studentPin: string, parentPin: string): StoredCredentials {
+  return {
+    studentHash: hashSecret(studentPin),
+    parentHash: hashSecret(parentPin),
+    studentPinEnc: encryptPinForTeacher(studentPin),
+    parentPinEnc: encryptPinForTeacher(parentPin),
+  };
+}
+
+export function updateStoredCredentialPin(
+  existing: StoredCredentials | undefined,
+  target: 'student' | 'parent',
+  newPin: string,
+): StoredCredentials {
+  const base: StoredCredentials = existing
+    ? { ...existing }
+    : createStoredCredentials(generatePin(6), generatePin(6));
+  if (target === 'parent') {
+    base.parentHash = hashSecret(newPin);
+    base.parentPinEnc = encryptPinForTeacher(newPin);
+  } else {
+    base.studentHash = hashSecret(newPin);
+    base.studentPinEnc = encryptPinForTeacher(newPin);
+  }
+  return base;
 }
 
 export const OWNER_ADMIN_KEY = 'owner_admin';
@@ -261,6 +296,8 @@ export function buildDemoWorkspace(): WorkspaceData {
     credentials[id] = {
       studentHash: demoStudentPinHash,
       parentHash: demoParentPinHash,
+      studentPinEnc: encryptPinForTeacher('123456'),
+      parentPinEnc: encryptPinForTeacher('654321'),
     };
   }
 

@@ -332,8 +332,22 @@ export interface IngestedSourceFile {
     boundaryStatus?: string;
   };
   rawTextSummary?: string;
+  contentHash?: string;
   hasScannedPages?: boolean;
   piiScrubbedCount?: number;
+}
+
+export interface SourceScopePrecheckResult {
+  totalSelectedQuestions: number;
+  inScopeCount: number;
+  outOfScopeCount: number;
+  uncertainCount: number;
+  inScopeQuestionIds: string[];
+  outOfScopeQuestionIds: string[];
+  uncertainQuestionIds: string[];
+  perLessonCounts: Array<{ lessonId: string; label: string; count: number }>;
+  conflictWarnings: string[];
+  shortageWarnings: string[];
 }
 
 export interface SourceStructureBlueprint {
@@ -395,6 +409,18 @@ export interface DocxExportOptions {
   allowDraftWithWarnings?: boolean;
 }
 
+export interface AiDraftSourceFileRef {
+  id: string;
+  filename: string;
+  kind: 'docx' | 'pdf' | 'image';
+  sizeBytes: number;
+  pageCount: number;
+  previewMediaIds: string[];
+  extractedCount: number;
+  status: 'ok' | 'warning' | 'error';
+  missingFromStorage?: boolean;
+}
+
 export interface AiExamDraft {
   id: string;
   ownerKey: string;
@@ -403,6 +429,10 @@ export interface AiExamDraft {
   sourceUsageMode?: SourceUsageMode;
   grade: GradeLevel;
   topic: string;
+  lessonIds?: string[];
+  scopeDetails?: string;
+  sourceDescription?: string;
+  sourceFileRefs?: AiDraftSourceFileRef[];
   difficulty: DifficultyLevel;
   durationMinutes: number;
   maxScore: number;

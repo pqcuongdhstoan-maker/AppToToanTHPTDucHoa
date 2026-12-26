@@ -209,13 +209,13 @@ interface ApiKeyHeaderButtonProps {
 export const ApiKeyHeaderButton: React.FC<ApiKeyHeaderButtonProps> = ({ onClick }) => {
   const hasKey = useGeminiKeyPresent();
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
       <button
         type="button"
         onClick={onClick}
-        className="inline-flex items-center gap-1.5 rounded-2xl bg-[#f3f5f9] hover:bg-[#e7ebf3] border border-slate-200/80 px-3 sm:px-4 py-2.5 text-sm font-extrabold text-slate-800 transition cursor-pointer whitespace-nowrap"
+        className="inline-flex items-center gap-1.5 rounded-2xl bg-[#f3f5f9] hover:bg-[#e7ebf3] border border-slate-200/80 px-2.5 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm font-extrabold text-slate-800 transition cursor-pointer whitespace-nowrap shrink-0"
       >
-        <Settings className="w-4 h-4" />
+        <Settings className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
         <span className="hidden sm:inline">Settings (API Key)</span>
         <span className="sm:hidden">API Key</span>
         <span
@@ -227,7 +227,7 @@ export const ApiKeyHeaderButton: React.FC<ApiKeyHeaderButtonProps> = ({ onClick 
         href={GEMINI_KEY_URL}
         target="_blank"
         rel="noopener noreferrer"
-        className="inline text-[10px] sm:text-xs leading-tight max-w-[92px] sm:max-w-none font-bold text-red-600 hover:text-red-700 underline-offset-2 hover:underline sm:whitespace-nowrap"
+        className="inline text-[10px] sm:text-xs leading-tight max-w-[78px] sm:max-w-none font-bold text-red-600 hover:text-red-700 underline-offset-2 hover:underline sm:whitespace-nowrap"
       >
         Lấy API key để sử dụng app
       </a>

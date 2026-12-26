@@ -1,25 +1,35 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Download, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
+import { Download, Pencil, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
 import {
   DIFFICULTY_LEVELS,
-  MATH_TOPICS,
+  EXAM_CATEGORIES,
   type AnswerVisibilityPolicy,
   type Assignment,
   type Classroom,
   type DifficultyLevel,
   type Exam,
+  type ExamCategory,
+  type GradeLevel,
   type ScoreVisibilityPolicy,
   type StudentRecord,
   type Submission,
 } from '../../types';
 import { apiFetch, formatVnDateTime, removeDiacritics, toLocalDateTimeInputValue } from '../../lib/api';
+import {
+  canonicalizeCategoryLabel,
+  filterValidLessonIdsForGrade,
+  matchesAssignmentFilter,
+} from '../../lib/knttCatalog';
 import { getCachedMediaUrl, preloadMediaIds, subscribeMediaCache } from '../../lib/mediaCache';
+import { KnttLessonPicker } from '../common/KnttLessonPicker';
 import { RichMathContent } from '../RichMathContent';
 
 interface EnrichedAssignment extends Assignment {
   examTitle: string;
-  examGrade: number;
+  examGrade: GradeLevel;
+  examCategory?: ExamCategory;
+  examLessonIds?: string[];
   examDifficulty: DifficultyLevel;
   examTopic: string;
   classNames: string[];
@@ -58,16 +68,22 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  // Advanced Filters
+  // Advanced Filters (Grade, KNTT Lessons, Category, Difficulty, Status, Search)
   const [searchQuery, setSearchQuery] = useState('');
+  const [gradeFilter, setGradeFilter] = useState<GradeLevel | null>(null);
+  const [lessonFilterIds, setLessonFilterIds] = useState<string[]>([]);
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [difficultyFilter, setDifficultyFilter] = useState<'all' | DifficultyLevel>('all');
-  const [topicFilter, setTopicFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
   // Create Assignment Modal
   const [showCreate, setShowCreate] = useState(false);
   const [formTitle, setFormTitle] = useState('');
   const [formExamId, setFormExamId] = useState('');
+  const [formGrade, setFormGrade] = useState<GradeLevel>(12);
+  const [formCategory, setFormCategory] = useState<ExamCategory>('Bài tập về nhà');
+  const [formLessonIds, setFormLessonIds] = useState<string[]>([]);
+  const [formDifficulty, setFormDifficulty] = useState<DifficultyLevel>('Thông hiểu');
   const [formClassIds, setFormClassIds] = useState<string[]>([]);
   const [formStudentIds, setFormStudentIds] = useState<string[]>([]);
   const [studentSearchInModal, setStudentSearchInModal] = useState('');
@@ -78,6 +94,14 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const [formScorePolicy, setFormScorePolicy] = useState<ScoreVisibilityPolicy>('after_submit');
   const [formAnswerPolicy, setFormAnswerPolicy] = useState<AnswerVisibilityPolicy>('after_close');
   const [formSolutionPolicy, setFormSolutionPolicy] = useState<AnswerVisibilityPolicy>('after_close');
+
+  // Edit Assignment Metadata Modal (never edits source exam or reopens closed assignment!)
+  const [editingAsg, setEditingAsg] = useState<EnrichedAssignment | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editGrade, setEditGrade] = useState<GradeLevel>(12);
+  const [editCategory, setEditCategory] = useState<ExamCategory>('Bài tập về nhà');
+  const [editLessonIds, setEditLessonIds] = useState<string[]>([]);
+  const [editDifficulty, setEditDifficulty] = useState<DifficultyLevel>('Thông hiểu');
 
   // Progress Modal
   const [progressData, setProgressData] = useState<{
@@ -157,6 +181,14 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     const nextWeek = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
     setFormExamId(chosenExam?.id || '');
     setFormTitle(chosenExam?.title || '');
+    setFormGrade((chosenExam?.grade || 12) as GradeLevel);
+    setFormCategory(chosenExam?.category ? canonicalizeCategoryLabel(chosenExam.category) : 'Bài tập về nhà');
+    setFormLessonIds(
+      chosenExam
+        ? filterValidLessonIdsForGrade(chosenExam.grade, chosenExam.lessonIds || chosenExam.knowledgeScope?.lessonIds || [])
+        : [],
+    );
+    setFormDifficulty(chosenExam?.difficulty || 'Thông hiểu');
     setFormDuration(chosenExam?.durationMinutes || 90);
     setFormMaxAttempts(chosenExam?.maxAttempts || 1);
     setFormClassIds([]);
@@ -175,8 +207,47 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     const ex = exams.find((e) => e.id === id);
     if (ex) {
       setFormTitle(ex.title);
+      setFormGrade(ex.grade);
+      setFormCategory(canonicalizeCategoryLabel(ex.category));
+      setFormLessonIds(
+        filterValidLessonIdsForGrade(ex.grade, ex.lessonIds || ex.knowledgeScope?.lessonIds || []),
+      );
+      setFormDifficulty(ex.difficulty);
       setFormDuration(ex.durationMinutes);
       setFormMaxAttempts(ex.maxAttempts);
+    }
+  };
+
+  const openEditAssignmentModal = (asg: EnrichedAssignment) => {
+    setEditingAsg(asg);
+    setEditTitle(asg.title);
+    setEditGrade(asg.examGrade);
+    setEditCategory(canonicalizeCategoryLabel(asg.examCategory));
+    setEditLessonIds(filterValidLessonIdsForGrade(asg.examGrade, asg.examLessonIds || []));
+    setEditDifficulty(asg.examDifficulty);
+    setError('');
+  };
+
+  const handleSaveEditAssignment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAsg) return;
+    setError('');
+    try {
+      await apiFetch(`/api/teacher/assignments/${editingAsg.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          examGrade: editGrade,
+          examCategory: editCategory,
+          examLessonIds: editLessonIds,
+          examDifficulty: editDifficulty,
+        }),
+      });
+      setEditingAsg(null);
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thể cập nhật thông tin đợt giao bài.');
     }
   };
 
@@ -207,6 +278,10 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           showScorePolicy: formScorePolicy,
           showAnswerPolicy: formAnswerPolicy,
           showSolutionPolicy: formSolutionPolicy,
+          examGrade: formGrade,
+          examCategory: formCategory,
+          examLessonIds: formLessonIds,
+          examDifficulty: formDifficulty,
         }),
       });
       setShowCreate(false);
@@ -306,24 +381,31 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   };
 
   const filteredAssignments = useMemo(() => {
-    const q = removeDiacritics(searchQuery.trim());
-    return assignments.filter((a) => {
-      if (difficultyFilter !== 'all' && a.examDifficulty !== difficultyFilter) return false;
-      if (topicFilter !== 'all' && a.examTopic !== topicFilter) return false;
-      if (statusFilter !== 'all' && a.completionStatus !== statusFilter) return false;
-      if (q) {
-        const hay = removeDiacritics(`${a.title} ${a.examTitle} ${a.examTopic} ${a.classNames.join(' ')}`);
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [assignments, difficultyFilter, topicFilter, statusFilter, searchQuery]);
+    return assignments.filter((a) =>
+      matchesAssignmentFilter(a, {
+        grade: gradeFilter,
+        lessonIds: lessonFilterIds,
+        category: categoryFilter,
+        difficulty: difficultyFilter,
+        status: statusFilter,
+        query: searchQuery,
+      }),
+    );
+  }, [assignments, gradeFilter, lessonFilterIds, categoryFilter, difficultyFilter, statusFilter, searchQuery]);
 
   const activeFilterCount =
+    (gradeFilter !== null ? 1 : 0) +
+    (lessonFilterIds.length > 0 ? 1 : 0) +
+    (categoryFilter !== 'all' ? 1 : 0) +
     (difficultyFilter !== 'all' ? 1 : 0) +
-    (topicFilter !== 'all' ? 1 : 0) +
     (statusFilter !== 'all' ? 1 : 0) +
     (searchQuery.trim() ? 1 : 0);
+
+  const handleFilterGradeChange = (nextGrade: GradeLevel | null) => {
+    setGradeFilter(nextGrade);
+    // In assignment filter mode, changing grade only clears incompatible lesson filter IDs!
+    setLessonFilterIds((prev) => (nextGrade ? filterValidLessonIdsForGrade(nextGrade, prev) : []));
+  };
 
   return (
     <div className="space-y-6">
@@ -362,8 +444,10 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
               type="button"
               onClick={() => {
                 setSearchQuery('');
+                setGradeFilter(null);
+                setLessonFilterIds([]);
+                setCategoryFilter('all');
                 setDifficultyFilter('all');
-                setTopicFilter('all');
                 setStatusFilter('all');
               }}
               className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
@@ -374,7 +458,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
@@ -387,6 +471,35 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           </div>
 
           <select
+            aria-label="Lọc theo khối"
+            value={gradeFilter ?? 'all'}
+            onChange={(e) =>
+              handleFilterGradeChange(e.target.value === 'all' ? null : (Number(e.target.value) as GradeLevel))
+            }
+            className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="all">Tất cả khối</option>
+            <option value={10}>Khối 10</option>
+            <option value={11}>Khối 11</option>
+            <option value={12}>Khối 12</option>
+          </select>
+
+          <select
+            aria-label="Lọc theo loại bài"
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="all">Tất cả loại bài</option>
+            {EXAM_CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Lọc theo mức độ"
             value={difficultyFilter}
             onChange={(e) => setDifficultyFilter(e.target.value as 'all' | DifficultyLevel)}
             className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
@@ -400,19 +513,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           </select>
 
           <select
-            value={topicFilter}
-            onChange={(e) => setTopicFilter(e.target.value)}
-            className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
-          >
-            <option value="all">Tất cả chủ đề Toán</option>
-            {MATH_TOPICS.map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
-
-          <select
+            aria-label="Lọc theo trạng thái hoàn thành"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             className="h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
@@ -423,6 +524,18 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
             <option value="completed">Đã hoàn thành 100%</option>
             <option value="closed">Đã đóng bài</option>
           </select>
+        </div>
+
+        {/* Unified 2-Column KNTT Lesson Filter (replaces "Tất cả chủ đề Toán") */}
+        <div>
+          <KnttLessonPicker
+            idPrefix="assignments-filter-scope"
+            grade={gradeFilter}
+            onGradeSelectInsideMenu={(g) => handleFilterGradeChange(g)}
+            selectedLessonIds={lessonFilterIds}
+            onSelectedLessonIdsChange={setLessonFilterIds}
+            filterMode={true}
+          />
         </div>
       </div>
 
@@ -457,10 +570,17 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                   const pct = a.totalRecipients > 0 ? Math.round((a.submittedCount / a.totalRecipients) * 100) : 0;
                   return (
                     <tr key={a.id} className="hover:bg-slate-50/70 transition">
-                      <td className="py-4 px-5 max-w-[320px]">
-                        <div className="font-extrabold text-slate-900">{a.title}</div>
+                      <td className="py-4 px-5 max-w-[360px]">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-extrabold text-slate-900">{a.title}</span>
+                          {a.examCategory && (
+                            <span className="inline-flex items-center rounded-full bg-teal-50 border border-teal-200 px-2 py-0.5 text-[11px] font-bold text-teal-800 whitespace-nowrap">
+                              {a.examCategory}
+                            </span>
+                          )}
+                        </div>
                         <div className="text-xs text-slate-500 mt-0.5">
-                          {a.examTitle} · khối {a.examGrade} · {a.examDifficulty} · {a.examTopic}
+                          {a.examTitle} · Khối {a.examGrade} · {a.examDifficulty} · {a.examTopic}
                         </div>
                       </td>
                       <td className="py-4 px-5 text-slate-700">
@@ -489,6 +609,15 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                       </td>
                       <td className="py-4 px-5">
                         <div className="flex items-center justify-end gap-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => openEditAssignmentModal(a)}
+                            className="inline-flex items-center gap-1 rounded-xl bg-slate-100 hover:bg-slate-200 px-3 py-2 text-xs font-bold text-slate-700 transition cursor-pointer"
+                            title="Sửa thông tin bài học / loại bài của đợt giao"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Sửa
+                          </button>
                           <button
                             type="button"
                             onClick={() => openProgress(a.id)}
@@ -561,6 +690,65 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                   className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-indigo-500"
                 />
               </div>
+
+              {/* Assignment-scoped Grade, Category & KNTT Lessons (auto-filled from chosen exam, independently saved!) */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Khối lớp</label>
+                  <select
+                    value={formGrade}
+                    onChange={(e) => {
+                      const nextG = Number(e.target.value) as GradeLevel;
+                      if (nextG !== formGrade && formLessonIds.length > 0) {
+                        if (!window.confirm('Đổi khối sẽ bỏ các bài học đã chọn của khối cũ. Tiếp tục?')) return;
+                      }
+                      setFormGrade(nextG);
+                      setFormLessonIds((prev) => filterValidLessonIdsForGrade(nextG, prev));
+                    }}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                  >
+                    <option value={10}>Khối 10</option>
+                    <option value={11}>Khối 11</option>
+                    <option value={12}>Khối 12</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Loại bài</label>
+                  <select
+                    value={formCategory}
+                    onChange={(e) => setFormCategory(e.target.value as ExamCategory)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                  >
+                    {EXAM_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Mức độ</label>
+                  <select
+                    value={formDifficulty}
+                    onChange={(e) => setFormDifficulty(e.target.value as DifficultyLevel)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                  >
+                    {DIFFICULTY_LEVELS.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <KnttLessonPicker
+                idPrefix="assignment-create-scope"
+                grade={formGrade}
+                selectedLessonIds={formLessonIds}
+                onSelectedLessonIdsChange={setFormLessonIds}
+                label="Chương và bài học của đợt giao"
+              />
 
               {/* Select Classes */}
               <div>
@@ -1070,6 +1258,116 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           </div>
         );
       })()}
+
+      {/* Edit Assignment Metadata Modal (does not mutate original exam or reopen closed assignment) */}
+      {editingAsg && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-[26px] bg-white shadow-2xl overflow-hidden">
+            <div className="rainbow-top-bar h-1 w-full shrink-0" />
+            <div className="p-6 border-b border-slate-100 flex items-center justify-between shrink-0">
+              <div>
+                <h3 className="text-lg font-extrabold text-slate-900">Chỉnh sửa thông tin đợt giao bài</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Chỉ cập nhật thông tin trên đợt giao này — không sửa đề gốc, không thay đổi học sinh nhận bài hay trạng thái đóng/mở.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingAsg(null)}
+                className="p-1.5 rounded-xl text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditAssignment} className="p-6 overflow-y-auto space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Tên đợt giao bài *</label>
+                <input
+                  type="text"
+                  required
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Khối lớp</label>
+                  <select
+                    value={editGrade}
+                    onChange={(e) => {
+                      const nextG = Number(e.target.value) as GradeLevel;
+                      if (nextG !== editGrade && editLessonIds.length > 0) {
+                        if (!window.confirm('Đổi khối sẽ bỏ các bài học đã chọn của khối cũ. Tiếp tục?')) return;
+                      }
+                      setEditGrade(nextG);
+                      setEditLessonIds((prev) => filterValidLessonIdsForGrade(nextG, prev));
+                    }}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                  >
+                    <option value={10}>Khối 10</option>
+                    <option value={11}>Khối 11</option>
+                    <option value={12}>Khối 12</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Loại bài</label>
+                  <select
+                    value={editCategory}
+                    onChange={(e) => setEditCategory(e.target.value as ExamCategory)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                  >
+                    {EXAM_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Mức độ</label>
+                  <select
+                    value={editDifficulty}
+                    onChange={(e) => setEditDifficulty(e.target.value as DifficultyLevel)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                  >
+                    {DIFFICULTY_LEVELS.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <KnttLessonPicker
+                idPrefix="assignment-edit-scope"
+                grade={editGrade}
+                selectedLessonIds={editLessonIds}
+                onSelectedLessonIdsChange={setEditLessonIds}
+                label="Chương và bài học của đợt giao"
+              />
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingAsg(null)}
+                  className="rounded-xl bg-slate-100 hover:bg-slate-200 px-4 py-2.5 text-xs font-bold text-slate-700 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary-gradient rounded-xl px-5 py-2.5 text-xs font-bold text-white cursor-pointer"
+                >
+                  Lưu thay đổi
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Confirm Close Assignment Modal */}
       {confirmClose && (
