@@ -31,6 +31,7 @@ import {
   type ExamTableData,
   type GradeLevel,
   type Question,
+  type TfScoringMode,
 } from '../../types';
 import {
   AI_PIPELINE_LABELS,
@@ -108,6 +109,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
   const [part2Pts, setPart2Pts] = useState(2);
   const [part3Pts, setPart3Pts] = useState(1.5);
   const [part4Pts, setPart4Pts] = useState(3);
+  const [tfScoringMode, setTfScoringMode] = useState<TfScoringMode>('bgd_2025');
 
   const [autoFigures, setAutoFigures] = useState(true); // ON by default!
   const [figureInstructions, setFigureInstructions] = useState('');
@@ -267,6 +269,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
           short_answer: part3Pts,
           essay: part4Pts,
         },
+        tfScoringMode,
         autoFigures,
         figureInstructions,
         customInstructions,
@@ -292,6 +295,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     part2Pts,
     part3Pts,
     part4Pts,
+    tfScoringMode,
     autoFigures,
     figureInstructions,
     customInstructions,
@@ -367,8 +371,10 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       maxScore,
       status: 'draft',
       subjectName: `Môn: ${subject}`,
-      sections: generatedSections,
-      tfScoringMode: 'bgd_2025',
+      sections: generatedSections.map((sec) =>
+        sec.questionType === 'true_false' ? { ...sec, tfScoringMode } : sec,
+      ),
+      tfScoringMode,
       mediaMap,
       tableMap,
       questions: generatedQuestions,
@@ -384,6 +390,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       maxScore,
       subject,
       generatedSections,
+      tfScoringMode,
       mediaMap,
       tableMap,
       generatedQuestions,
@@ -667,6 +674,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
                 short_answer: part3Pts,
                 essay: part4Pts,
               },
+              tfScoringMode,
               autoFigures,
               figureInstructions,
               customInstructions,
@@ -689,6 +697,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
                 short_answer: part3Pts,
                 essay: part4Pts,
               },
+              tfScoringMode,
               autoFigures,
               sourceDescription: sourceDescription.trim(),
               customInstructions: sourceDescription.trim(),
@@ -860,6 +869,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
           difficulty,
           durationMinutes,
           maxScore,
+          tfScoringMode,
           autoFigures,
           exam: currentExamSnapshot,
         }),
@@ -898,6 +908,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     setDifficulty(d.difficulty);
     setDurationMinutes(d.durationMinutes);
     setMaxScore(d.maxScore);
+    setTfScoringMode(d.tfScoringMode || d.exam?.tfScoringMode || 'bgd_2025');
     setAutoFigures(d.autoFigures);
     setGeneratedTitle(d.exam?.title || d.title);
     setGeneratedSections(d.exam?.sections || []);
@@ -1002,8 +1013,10 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       maxScore,
       status: 'draft',
       subjectName: `Môn: ${subject}`,
-      sections: generatedSections,
-      tfScoringMode: 'bgd_2025',
+      sections: generatedSections.map((sec) =>
+        sec.questionType === 'true_false' ? { ...sec, tfScoringMode } : sec,
+      ),
+      tfScoringMode,
       mediaMap,
       tableMap,
       questions: generatedQuestions,
@@ -1141,6 +1154,29 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
             )}
           </div>
         ))}
+      </div>
+
+      {/* True/False 4-item Scoring Mode Selector (Shared across Mode A & Mode B) */}
+      <div className="pt-1.5">
+        <label className="block text-xs font-bold text-slate-700 mb-1">
+          Cách chấm câu Đúng / Sai (4 ý)
+        </label>
+        <select
+          value={tfScoringMode}
+          onChange={(e) => {
+            const nextMode = e.target.value as TfScoringMode;
+            setTfScoringMode(nextMode);
+            setGeneratedSections((prev) =>
+              prev.map((sec) =>
+                sec.questionType === 'true_false' ? { ...sec, tfScoringMode: nextMode } : sec,
+              ),
+            );
+          }}
+          className="w-full sm:w-auto h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 focus:outline-none focus:border-indigo-500"
+        >
+          <option value="bgd_2025">Chuẩn BGD 2025 (0→0 · 1 ý→0,1 · 2 ý→0,25 · 3 ý→0,5 · 4 ý→1,0đ)</option>
+          <option value="linear">Cộng đều từng ý</option>
+        </select>
       </div>
     </div>
   );

@@ -2076,8 +2076,8 @@ export async function createApiApp(): Promise<Express> {
         res.status(400).json({ error: 'Vui lòng chọn ảnh bài làm (PNG, JPG/JPEG, WebP).' });
         return;
       }
-      if (req.file.buffer.length > 4 * 1024 * 1024) {
-        res.status(400).json({ error: 'Ảnh bài làm không được vượt quá 4MB.' });
+      if (req.file.buffer.length > 8 * 1024 * 1024) {
+        res.status(400).json({ error: 'Ảnh bài làm không được vượt quá 8MB.' });
         return;
       }
       const mimeType = detectAllowedImageMime(req.file.buffer);
@@ -2238,6 +2238,7 @@ export async function createApiApp(): Promise<Express> {
       shortAnswerCount: Math.max(0, Math.min(15, Number(body.shortAnswerCount) || 0)),
       essayCount: Math.max(0, Math.min(10, Number(body.essayCount) || 0)),
       partPoints: body.partPoints,
+      tfScoringMode: body.tfScoringMode === 'linear' ? 'linear' : 'bgd_2025',
       autoFigures: body.autoFigures !== false,
       figureInstructions: String(body.figureInstructions || ''),
       customInstructions: String(body.customInstructions || ''),
@@ -2447,6 +2448,7 @@ export async function createApiApp(): Promise<Express> {
           shortAnswerCount: Math.max(0, Math.min(15, Number(body.shortAnswerCount) || 0)),
           essayCount: Math.max(0, Math.min(10, Number(body.essayCount) || 0)),
           partPoints: body.partPoints,
+          tfScoringMode: body.tfScoringMode === 'linear' ? 'linear' : 'bgd_2025',
           autoFigures: body.autoFigures !== false,
           figureInstructions: String(body.figureInstructions || ''),
           customInstructions: String(body.customInstructions || ''),
@@ -2610,6 +2612,7 @@ export async function createApiApp(): Promise<Express> {
       difficulty: body.difficulty || 'Thông hiểu',
       durationMinutes: Number(body.durationMinutes) || 45,
       maxScore: Number(body.maxScore) || 10,
+      tfScoringMode: body.tfScoringMode === 'linear' ? 'linear' : 'bgd_2025',
       autoFigures: body.autoFigures !== false,
       exam: body.exam || {},
       createdAt: body.createdAt || now,
@@ -3532,11 +3535,24 @@ export async function createApiApp(): Promise<Express> {
           isOpen,
           closedManually: asg.closedManually,
           activeSubmissionId: activeAttempt?.id || null,
+          activeStartedAt: activeAttempt?.startedAt || null,
           activeDeadlineAt: activeAttempt?.deadlineAt || null,
           latestSubmission: latestSubmitted
             ? {
                 id: latestSubmitted.id,
+                startedAt: latestSubmitted.startedAt,
                 submittedAt: latestSubmitted.submittedAt,
+                timeSpentSeconds:
+                  latestSubmitted.startedAt && latestSubmitted.submittedAt
+                    ? Math.max(
+                        0,
+                        Math.round(
+                          (new Date(latestSubmitted.submittedAt).getTime() -
+                            new Date(latestSubmitted.startedAt).getTime()) /
+                            1000,
+                        ),
+                      )
+                    : null,
                 submitReason: latestSubmitted.submitReason,
                 canSeeScore: canStudentSeeScore(asg, latestSubmitted),
                 canSeeAnswers: canStudentSeeAnswers(asg, latestSubmitted),
@@ -3712,6 +3728,7 @@ export async function createApiApp(): Promise<Express> {
         canSeeScore: showScore,
         canSeeAnswers: showAns,
         canSeeSolutions: showSol,
+        durationMinutes: asg.durationMinutes,
         exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
       });
       return;
@@ -3750,6 +3767,7 @@ export async function createApiApp(): Promise<Express> {
       canSeeScore: showScore,
       canSeeAnswers: showAns,
       canSeeSolutions: showSol,
+      durationMinutes: asg.durationMinutes,
       exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
     });
   });
@@ -3782,6 +3800,7 @@ export async function createApiApp(): Promise<Express> {
       canSeeSolutions: showSol,
       exam: sanitizeExamForStudent(exam, showAns, showSol),
       assignmentTitle: asg.title,
+      durationMinutes: asg.durationMinutes,
     });
   });
 

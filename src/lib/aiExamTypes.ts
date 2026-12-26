@@ -3,7 +3,7 @@
  * Independent Math Verification Engine, Multi-Format Source Reader, and Word (.docx) Exporter.
  */
 
-import type { DifficultyLevel, Exam, GradeLevel, Question, QuestionType, SectionKey } from '../types';
+import type { DifficultyLevel, Exam, GradeLevel, Question, QuestionType, SectionKey, TfScoringMode } from '../types';
 
 export type AiCreationMode = 'prompt' | 'source';
 export type SourceUsageMode = 'keep_original' | 'similar' | 'structure_new';
@@ -436,6 +436,7 @@ export interface AiExamDraft {
   difficulty: DifficultyLevel;
   durationMinutes: number;
   maxScore: number;
+  tfScoringMode?: TfScoringMode;
   autoFigures: boolean;
   exam: Partial<Exam>;
   createdAt: string;

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
@@ -19,6 +20,7 @@ import {
   Trash2,
   Volume2,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import type {
   ExamMediaItem,
@@ -268,6 +270,8 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
   const [showMathBar, setShowMathBar] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [photoErr, setPhotoErr] = useState('');
+  const [photoDragOver, setPhotoDragOver] = useState(false);
+  const [previewLightbox, setPreviewLightbox] = useState<{ url: string; name: string } | null>(null);
   const [, setCacheTick] = useState(0);
   const audioInputRef = useRef<HTMLInputElement>(null);
   const essayTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -285,8 +289,14 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
       const ids = question.rightSideMediaIds.map((occ) => mediaMap[occ]?.mediaId).filter(Boolean) as string[];
       if (ids.length > 0) preloadMediaIds(ids);
     }
+    const attIds = (studentAnswer?.attachments || []).map((a) => a.mediaId).filter(Boolean);
+    if (attIds.length > 0) preloadMediaIds(attIds);
     return unsub;
-  }, [question.audioMediaId, question.rightSideMediaIds?.join(',')]);
+  }, [
+    question.audioMediaId,
+    question.rightSideMediaIds?.join(','),
+    (studentAnswer?.attachments || []).map((a) => a.mediaId).join(','),
+  ]);
 
   const errorIssues = issues.filter((i) => i.severity === 'error');
   const warningIssues = issues.filter((i) => i.severity === 'warning');
@@ -337,15 +347,17 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
     }, 0);
   };
 
-  const handleStudentPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    onAfterFilePicker?.();
-    if (!files || files.length === 0) return;
+  const uploadEssayFiles = async (fileList: File[]) => {
+    const imgFiles = fileList.filter((f) => !f.type || f.type.startsWith('image/'));
+    if (imgFiles.length === 0) {
+      setPhotoErr('Vui lòng chọn tệp hình ảnh (PNG, JPG/JPEG hoặc WebP).');
+      return;
+    }
     setPhotoErr('');
     setUploadingPhoto(true);
     try {
       const added: StudentAttachmentRef[] = [];
-      for (const f of Array.from(files)) {
+      for (const f of imgFiles) {
         const res = await uploadStudentImageFile(f);
         added.push({ mediaId: res.mediaId, filename: res.filename, mimeType: res.mimeType });
       }
@@ -357,7 +369,26 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
       setPhotoErr(err instanceof Error ? err.message : 'Tải ảnh bài làm thất bại.');
     } finally {
       setUploadingPhoto(false);
-      e.target.value = '';
+    }
+  };
+
+  const handleStudentPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    onAfterFilePicker?.();
+    if (!files || files.length === 0) return;
+    await uploadEssayFiles(Array.from(files));
+    e.target.value = '';
+  };
+
+  const handleEssayPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedImgs = items
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => Boolean(f));
+    if (pastedImgs.length > 0) {
+      e.preventDefault();
+      await uploadEssayFiles(pastedImgs);
     }
   };
 
@@ -1156,7 +1187,7 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
 
                             <label
                               onClick={() => onBeforeFilePicker?.()}
-                              className={`inline-flex items-center gap-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-3 py-1.5 text-xs font-bold text-emerald-800 cursor-pointer ${
+                              className={`inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs cursor-pointer transition ${
                                 uploadingPhoto ? 'opacity-60 pointer-events-none' : ''
                               }`}
                             >
@@ -1165,15 +1196,38 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                               ) : (
                                 <ImagePlus className="w-3.5 h-3.5" />
                               )}
-                              <span>{uploadingPhoto ? 'Đang tải ảnh...' : 'Đính kèm ảnh bài làm'}</span>
+                              <span>{uploadingPhoto ? 'Đang tải ảnh...' : 'Tải ảnh bài làm'}</span>
                               <input
                                 type="file"
-                                accept="image/png,image/jpeg,image/webp"
+                                accept="image/png,image/jpeg,image/webp,image/*"
                                 multiple
                                 className="hidden"
                                 onChange={handleStudentPhotoUpload}
                               />
                             </label>
+
+                            <label
+                              onClick={() => onBeforeFilePicker?.()}
+                              className={`inline-flex items-center gap-1.5 rounded-xl bg-cyan-50 hover:bg-cyan-100 border border-cyan-200 px-3 py-1.5 text-xs font-bold text-cyan-800 cursor-pointer transition ${
+                                uploadingPhoto ? 'opacity-60 pointer-events-none' : ''
+                              }`}
+                            >
+                              <Camera className="w-3.5 h-3.5" />
+                              <span>Chụp ảnh</span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                capture="environment"
+                                className="hidden"
+                                onChange={handleStudentPhotoUpload}
+                              />
+                            </label>
+
+                            {studentAttachments.length > 0 && (
+                              <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-700">
+                                Đã tải {studentAttachments.length} ảnh
+                              </span>
+                            )}
                           </div>
 
                           {showMathBar && (
@@ -1199,29 +1253,67 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                             onChange={(e) =>
                               onStudentAnswerChange?.({ ...studentAnswer, essayText: e.target.value })
                             }
-                            placeholder="Trình bày lời giải tự luận nhiều dòng tại đây (có thể dùng bàn phím Toán và đính kèm ảnh bài làm)..."
+                            onPaste={handleEssayPaste}
+                            placeholder="Trình bày lời giải tự luận nhiều dòng tại đây (hoặc dán ảnh trực tiếp bằng Ctrl+V / tải ảnh bài làm bên dưới)..."
                             className="w-full rounded-xl border border-slate-200 bg-white p-3.5 text-sm sm:text-base focus:outline-none focus:border-[#6D28D9]"
                           />
+
+                          {/* Drag-and-drop & click upload box for student handwritten essay photos */}
+                          <div
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              setPhotoDragOver(true);
+                            }}
+                            onDragLeave={() => setPhotoDragOver(false)}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              setPhotoDragOver(false);
+                              const dropped = Array.from(e.dataTransfer.files || []);
+                              if (dropped.length > 0) uploadEssayFiles(dropped);
+                            }}
+                            className={`rounded-xl border-2 border-dashed px-3.5 py-2.5 text-xs transition flex flex-wrap items-center justify-between gap-2 ${
+                              photoDragOver
+                                ? 'border-emerald-500 bg-emerald-50/80 text-emerald-900'
+                                : 'border-emerald-200 bg-emerald-50/35 text-slate-600'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <ImagePlus className="w-4 h-4 text-emerald-600 shrink-0" />
+                              <span>
+                                Kéo thả ảnh chụp vở bài làm vào đây, dán <strong className="text-slate-800">Ctrl+V</strong> hoặc bấm <strong className="text-emerald-700">Tải ảnh bài làm</strong> (PNG, JPG, WebP · có thể tải nhiều ảnh).
+                              </span>
+                            </div>
+                          </div>
 
                           {photoErr && <div className="text-xs font-semibold text-rose-700">{photoErr}</div>}
 
                           {studentAttachments.length > 0 && (
-                            <div className="flex flex-wrap gap-2">
+                            <div className="flex flex-wrap gap-2.5">
                               {studentAttachments.map((att) => {
                                 const u = getCachedMediaUrl(att.mediaId);
                                 return (
                                   <div
                                     key={att.mediaId}
-                                    className="rounded-xl border border-slate-200 bg-slate-50 p-1.5 flex items-center gap-2"
+                                    className="rounded-xl border border-emerald-200 bg-white p-1.5 flex items-center gap-2 shadow-2xs"
                                   >
                                     {u ? (
-                                      <img src={u} alt={att.filename} className="w-16 h-16 object-cover rounded-lg" />
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewLightbox({ url: u, name: att.filename })}
+                                        className="relative group rounded-lg overflow-hidden cursor-pointer shrink-0"
+                                        title="Bấm để phóng to ảnh bài làm"
+                                      >
+                                        <img src={u} alt={att.filename} className="w-16 h-16 object-cover" />
+                                        <span className="absolute inset-0 bg-slate-900/35 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-white">
+                                          <ZoomIn className="w-4 h-4" />
+                                        </span>
+                                      </button>
                                     ) : (
-                                      <div className="w-16 h-16 rounded-lg bg-slate-200 flex items-center justify-center text-[10px] text-slate-500">
-                                        Ảnh
+                                      <div className="w-16 h-16 rounded-lg bg-slate-100 flex items-center justify-center text-[10px] text-slate-500">
+                                        Đang tải...
                                       </div>
                                     )}
-                                    <div className="text-[11px] max-w-[120px] truncate font-semibold text-slate-700">
+                                    <div className="text-[11px] max-w-[130px] truncate font-semibold text-slate-700">
                                       {att.filename}
                                     </div>
                                     <button
@@ -1232,7 +1324,7 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                                           attachments: studentAttachments.filter((x) => x.mediaId !== att.mediaId),
                                         })
                                       }
-                                      className="p-1 rounded-lg text-rose-600 hover:bg-rose-100 cursor-pointer"
+                                      className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-100 cursor-pointer"
                                       title="Gỡ ảnh bài làm"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
@@ -1252,7 +1344,9 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                             {studentAnswer?.essayText?.trim() ? (
                               <RichMathContent text={studentAnswer.essayText} enableLightbox />
                             ) : (
-                              <span className="italic text-slate-400">(Không nhập nội dung chữ)</span>
+                              <span className="italic text-slate-400">
+                                {studentAttachments.length > 0 ? '(Làm bài bằng ảnh đính kèm)' : '(Không nhập nội dung chữ)'}
+                              </span>
                             )}
                           </div>
                           {studentAttachments.length > 0 && (
@@ -1260,16 +1354,55 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                               {studentAttachments.map((att) => {
                                 const u = getCachedMediaUrl(att.mediaId);
                                 return u ? (
-                                  <img
+                                  <button
                                     key={att.mediaId}
-                                    src={u}
-                                    alt={att.filename}
-                                    className="max-h-40 rounded-lg border border-slate-200"
-                                  />
-                                ) : null;
+                                    type="button"
+                                    onClick={() => setPreviewLightbox({ url: u, name: att.filename })}
+                                    className="rounded-lg border border-slate-200 overflow-hidden hover:border-indigo-400 transition cursor-pointer"
+                                    title="Bấm để xem ảnh lớn"
+                                  >
+                                    <img
+                                      src={u}
+                                      alt={att.filename}
+                                      className="max-h-40 object-contain bg-white"
+                                    />
+                                  </button>
+                                ) : (
+                                  <span key={att.mediaId} className="text-xs text-slate-400 italic">
+                                    Đang tải ảnh ({att.filename})...
+                                  </span>
+                                );
                               })}
                             </div>
                           )}
+                        </div>
+                      )}
+
+                      {previewLightbox && (
+                        <div
+                          className="fixed inset-0 z-[80] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+                          onClick={() => setPreviewLightbox(null)}
+                        >
+                          <div
+                            className="relative max-w-4xl max-h-[90vh] bg-white rounded-2xl p-3 shadow-2xl flex flex-col gap-2"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="flex items-center justify-between gap-3 px-1">
+                              <span className="text-xs font-bold text-slate-700 truncate">{previewLightbox.name}</span>
+                              <button
+                                type="button"
+                                onClick={() => setPreviewLightbox(null)}
+                                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                            <img
+                              src={previewLightbox.url}
+                              alt={previewLightbox.name}
+                              className="max-h-[80vh] max-w-full object-contain rounded-xl"
+                            />
+                          </div>
                         </div>
                       )}
                     </div>

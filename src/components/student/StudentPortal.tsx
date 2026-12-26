@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   CheckCircle2,
   Clock,
   Eye,
@@ -14,6 +15,7 @@ import {
   Trash2,
   WifiOff,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import type {
   Assignment,
@@ -72,10 +74,13 @@ interface StudentAssignmentItem {
   isOpen: boolean;
   closedManually: boolean;
   activeSubmissionId: string | null;
+  activeStartedAt?: string | null;
   activeDeadlineAt: string | null;
   latestSubmission: {
     id: string;
+    startedAt?: string;
     submittedAt?: string;
+    timeSpentSeconds?: number | null;
     submitReason?: SubmitReason;
     canSeeScore: boolean;
     canSeeAnswers: boolean;
@@ -85,6 +90,21 @@ interface StudentAssignmentItem {
     pendingEssayGrading?: boolean;
     maxScore: number;
   } | null;
+}
+
+function formatDurationVi(totalSec: number | null | undefined): string {
+  if (totalSec === null || totalSec === undefined || !Number.isFinite(totalSec)) return '';
+  const sec = Math.max(0, Math.round(totalSec));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) {
+    return s > 0 ? `${h} giờ ${m} phút ${s} giây` : `${h} giờ ${m} phút`;
+  }
+  if (m > 0) {
+    return s > 0 ? `${m} phút ${s} giây` : `${m} phút`;
+  }
+  return `${s} giây`;
 }
 
 interface StudentPortalProps {
@@ -111,6 +131,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   const [answers, setAnswers] = useState<Record<string, SubmissionAnswerValue>>({});
   const [flaggedIds, setFlaggedIds] = useState<string[]>([]);
   const [secondsLeft, setSecondsLeft] = useState<number>(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [dashboardOffsetMs, setDashboardOffsetMs] = useState<number>(0);
+  const [dashboardNowMs, setDashboardNowMs] = useState<number>(() => Date.now());
+  const [reviewLightbox, setReviewLightbox] = useState<{ url: string; name: string } | null>(null);
+  const [, setReviewCacheTick] = useState<number>(0);
   const [mobilePane, setMobilePane] = useState<'exam' | 'sheet'>('exam');
 
   // Offline & Sync Queue state
@@ -158,6 +183,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   // Post-submit / review modal
   const [reviewData, setReviewData] = useState<{
     assignmentTitle: string;
+    durationMinutes?: number;
     submission: Submission;
     canSeeScore: boolean;
     canSeeAnswers: boolean;
@@ -168,12 +194,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   answersRef.current = answers;
   flaggedRef.current = flaggedIds;
 
+  useEffect(() => {
+    return subscribeMediaCache(() => setReviewCacheTick((n) => n + 1));
+  }, []);
+
   const loadAssignments = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const res = await apiFetch<{ assignments: StudentAssignmentItem[] }>('/api/student/assignments');
+      const res = await apiFetch<{ assignments: StudentAssignmentItem[]; serverTime?: string }>('/api/student/assignments');
       setAssignments(res.assignments);
+      if (res.serverTime) {
+        setDashboardOffsetMs(new Date(res.serverTime).getTime() - Date.now());
+      }
+      setDashboardNowMs(Date.now());
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể tải danh sách bài tập được giao.');
     } finally {
@@ -184,6 +218,17 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   useEffect(() => {
     loadAssignments();
   }, [loadAssignments]);
+
+  // Live 1-second tick on student dashboard whenever any assignment is currently in progress
+  const hasAnyActiveOnDashboard = useMemo(
+    () => !activeSession && assignments.some((a) => Boolean(a.activeSubmissionId && a.activeDeadlineAt)),
+    [activeSession, assignments],
+  );
+  useEffect(() => {
+    if (!hasAnyActiveOnDashboard) return;
+    const id = window.setInterval(() => setDashboardNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasAnyActiveOnDashboard]);
 
   // Network online/offline listeners
   useEffect(() => {
@@ -259,6 +304,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           canSeeScore: boolean;
           canSeeAnswers: boolean;
           canSeeSolutions?: boolean;
+          durationMinutes?: number;
           exam?: Exam;
         }>(`/api/student/submissions/${activeSession.submission.id}/submit`, {
           method: 'POST',
@@ -273,9 +319,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
         }
 
         const title = activeSession.assignment.title;
+        const durMin = res.durationMinutes ?? activeSession.assignment.durationMinutes;
         setActiveSession(null);
         setReviewData({
           assignmentTitle: title,
+          durationMinutes: durMin,
           submission: res.submission,
           canSeeScore: res.canSeeScore,
           canSeeAnswers: res.canSeeAnswers,
@@ -292,14 +340,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     [activeSession, loadAssignments],
   );
 
-  // Server-authoritative countdown timer
+  // Server-authoritative countdown & elapsed time tracker
   useEffect(() => {
     if (!activeSession) return;
     const deadlineMs = new Date(activeSession.submission.deadlineAt).getTime();
+    const startedMs = new Date(activeSession.submission.startedAt).getTime();
+    const maxSec = Math.max(60, (activeSession.assignment.durationMinutes || 45) * 60);
     const tick = () => {
       const approxServerNow = Date.now() + activeSession.serverOffsetMs;
       const remain = Math.max(0, Math.floor((deadlineMs - approxServerNow) / 1000));
+      const spent = Number.isFinite(startedMs)
+        ? Math.min(maxSec, Math.max(0, Math.floor((approxServerNow - startedMs) / 1000)))
+        : Math.max(0, maxSec - remain);
       setSecondsLeft(remain);
+      setElapsedSeconds(spent);
       if (remain <= 0 && !submittingRef.current) {
         submitExam('timeout');
       }
@@ -381,6 +435,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     try {
       const res = await apiFetch<{
         assignmentTitle: string;
+        durationMinutes?: number;
         submission: Submission;
         canSeeScore: boolean;
         canSeeAnswers: boolean;
@@ -464,44 +519,77 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     const { exam, assignment } = activeSession;
     const isPdfExam = exam.source === 'pdf' && Boolean(exam.pdfStudentFileId);
 
+    const totalDurationSec = Math.max(60, (assignment.durationMinutes || 45) * 60);
+    const remainRatio = Math.max(0, Math.min(100, (secondsLeft / totalDurationSec) * 100));
+    const timerToneCls =
+      secondsLeft <= 120
+        ? 'bg-rose-100 text-rose-700 border border-rose-300 animate-pulse'
+        : secondsLeft <= 300
+          ? 'bg-amber-100 text-amber-900 border border-amber-300'
+          : 'bg-indigo-50 text-indigo-800 border border-indigo-200';
+    const progressBarCls =
+      secondsLeft <= 120 ? 'bg-rose-500' : secondsLeft <= 300 ? 'bg-amber-500' : 'bg-indigo-600';
+
     return (
       <div className="min-h-screen flex flex-col bg-[#F5F5FC]">
         <div className="rainbow-top-bar h-1 w-full sticky top-0 z-30" />
 
-        {/* Sticky Exam Top Bar with Always-Visible Countdown */}
-        <header className="sticky top-1 z-20 bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
-          <div className="min-w-0">
-            <div className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
-              {assignment.title}
+        {/* Sticky Exam Top Bar with Always-Visible Duration, Elapsed & Countdown Timer */}
+        <header className="sticky top-1 z-20 bg-white border-b border-slate-200 shadow-xs">
+          <div className="px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
+                {assignment.title}
+              </div>
+              <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                <span>{session.displayName} · Khối {exam.grade}</span>
+                <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-bold text-slate-700 tabular-nums">
+                  <Clock className="w-3 h-3 text-indigo-600" />
+                  Thời gian làm bài: {assignment.durationMinutes} phút
+                </span>
+                <span className="font-semibold text-slate-600 tabular-nums">
+                  Đã làm: {formatTimer(elapsedSeconds)}
+                </span>
+                <span>
+                  {syncState === 'saving' && '· Đang lưu lên máy chủ...'}
+                  {syncState === 'saved' && '· Đã lưu tự động'}
+                  {syncState === 'pending_offline' && '· Chờ có mạng để đồng bộ'}
+                </span>
+              </div>
             </div>
-            <div className="text-xs text-slate-500">
-              {session.displayName} · Khối {exam.grade}
-              {syncState === 'saving' && ' · Đang lưu lên máy chủ...'}
-              {syncState === 'saved' && ' · Đã lưu tự động'}
-              {syncState === 'pending_offline' && ' · Chờ có mạng để đồng bộ'}
+
+            <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+              <div
+                className={`inline-flex items-center gap-2 rounded-2xl px-3.5 sm:px-4 py-1.5 sm:py-2 tabular-nums ${timerToneCls}`}
+                title={`Thời gian làm bài: ${assignment.durationMinutes} phút · Đã làm: ${formatTimer(elapsedSeconds)}`}
+              >
+                <Clock className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
+                <div className="leading-tight">
+                  <div className="text-[10px] font-bold uppercase tracking-wide opacity-80">
+                    Còn lại / {assignment.durationMinutes}p
+                  </div>
+                  <div className="font-mono text-base sm:text-lg font-extrabold">
+                    {formatTimer(secondsLeft)}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowSubmitConfirm(true)}
+                className="btn-primary-gradient inline-flex items-center gap-1.5 rounded-2xl px-4 sm:px-5 py-2.5 text-sm font-bold text-white shadow-md cursor-pointer whitespace-nowrap"
+              >
+                <Send className="w-4 h-4" />
+                Nộp bài
+              </button>
             </div>
           </div>
-
-          <div className="flex items-center gap-3 shrink-0">
+          {/* Thin remaining-time progress strip */}
+          <div className="h-1 w-full bg-slate-100 overflow-hidden">
             <div
-              className={`inline-flex items-center gap-2 rounded-2xl px-4 py-2 font-mono text-base sm:text-lg font-extrabold tabular-nums ${
-                secondsLeft <= 120
-                  ? 'bg-rose-100 text-rose-700 border border-rose-300'
-                  : 'bg-indigo-50 text-indigo-800 border border-indigo-200'
-              }`}
-            >
-              <Clock className="w-5 h-5" />
-              {formatTimer(secondsLeft)}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setShowSubmitConfirm(true)}
-              className="btn-primary-gradient inline-flex items-center gap-1.5 rounded-2xl px-4 sm:px-5 py-2.5 text-sm font-bold text-white shadow-md cursor-pointer whitespace-nowrap"
-            >
-              <Send className="w-4 h-4" />
-              Nộp bài
-            </button>
+              className={`h-full transition-all duration-1000 ${progressBarCls}`}
+              style={{ width: `${remainRatio}%` }}
+            />
           </div>
         </header>
 
@@ -625,6 +713,17 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                   </span>
                 </div>
 
+                {/* Compact Time Summary inside Answer Sheet */}
+                <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 flex items-center justify-between gap-2 text-xs tabular-nums">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-600">
+                    <Clock className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    Thời lượng: <strong className="text-slate-900">{assignment.durationMinutes} phút</strong>
+                  </span>
+                  <span className={`font-mono font-extrabold ${secondsLeft <= 120 ? 'text-rose-600' : 'text-indigo-700'}`}>
+                    Còn {formatTimer(secondsLeft)}
+                  </span>
+                </div>
+
                 {/* Color legend + Question Navigator Grid */}
                 <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold text-slate-500">
                   <span className="inline-flex items-center gap-1">
@@ -734,6 +833,22 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                   <span className="text-slate-600">Câu đã đánh dấu xem lại:</span>
                   <strong className="text-amber-700 tabular-nums">{flaggedIds.length}</strong>
                 </div>
+                <div className="pt-1.5 mt-1.5 border-t border-slate-200 space-y-1">
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">Thời gian làm bài quy định:</span>
+                    <strong className="text-slate-800 tabular-nums">{assignment.durationMinutes} phút</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">Thời gian đã làm:</span>
+                    <strong className="text-indigo-700 tabular-nums">{formatDurationVi(elapsedSeconds)}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">Thời gian còn lại:</span>
+                    <strong className={`font-mono tabular-nums ${secondsLeft <= 120 ? 'text-rose-600' : 'text-slate-800'}`}>
+                      {formatTimer(secondsLeft)}
+                    </strong>
+                  </div>
+                </div>
               </div>
 
               {unansweredCount > 0 && (
@@ -836,9 +951,25 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                       <span className="text-xs font-bold text-indigo-700">· Khối {asg.grade}</span>
                       <span className="text-xs text-slate-500">· {asg.category}</span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-600 tabular-nums">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 font-extrabold text-indigo-800">
+                        <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                        Thời gian làm bài: {asg.durationMinutes} phút
+                      </span>
+                      {hasActive && asg.activeDeadlineAt && (() => {
+                        const remSec = Math.max(
+                          0,
+                          Math.floor(
+                            (new Date(asg.activeDeadlineAt).getTime() - (dashboardNowMs + dashboardOffsetMs)) / 1000,
+                          ),
+                        );
+                        return (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2.5 py-0.5 font-extrabold text-amber-900 font-mono">
+                            Đang làm · Còn {formatTimer(remSec)}
+                          </span>
+                        );
+                      })()}
                       <span>Hạn nộp: <strong>{formatVnDateTime(asg.closeAt)}</strong></span>
-                      <span>Thời gian: <strong>{asg.durationMinutes} phút</strong></span>
                       <span>
                         Lượt còn lại: <strong>{asg.attemptsRemaining}/{asg.maxAttempts}</strong>
                       </span>
@@ -850,6 +981,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                           Đã nộp lúc {formatVnDateTime(asg.latestSubmission.submittedAt)} (
                           {reasonLabel(asg.latestSubmission.submitReason)})
                         </span>
+                        {asg.latestSubmission.timeSpentSeconds !== null &&
+                          asg.latestSubmission.timeSpentSeconds !== undefined && (
+                            <span className="text-slate-600">
+                              · Thời gian đã làm: <strong className="text-slate-800">{formatDurationVi(asg.latestSubmission.timeSpentSeconds)}</strong>
+                            </span>
+                          )}
                         {asg.latestSubmission.pendingEssayGrading ? (
                           <span className="text-amber-700">
                             · Chờ chấm tự luận
@@ -972,9 +1109,34 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                 <h3 className="text-xl font-extrabold text-slate-900">
                   Kết quả: {reviewData.assignmentTitle}
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Nộp lúc: {formatVnDateTime(reviewData.submission.submittedAt)} ·{' '}
-                  {reasonLabel(reviewData.submission.submitReason)}
+                <p className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span>
+                    Nộp lúc: {formatVnDateTime(reviewData.submission.submittedAt)} ·{' '}
+                    {reasonLabel(reviewData.submission.submitReason)}
+                  </span>
+                  {(() => {
+                    const spentSec =
+                      reviewData.submission.startedAt && reviewData.submission.submittedAt
+                        ? Math.max(
+                            0,
+                            Math.round(
+                              (new Date(reviewData.submission.submittedAt).getTime() -
+                                new Date(reviewData.submission.startedAt).getTime()) /
+                                1000,
+                            ),
+                          )
+                        : null;
+                    return (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 font-bold text-indigo-800 tabular-nums">
+                        <Clock className="w-3 h-3 text-indigo-600" />
+                        {spentSec !== null
+                          ? `Thời gian làm bài: ${formatDurationVi(spentSec)}${reviewData.durationMinutes ? ` / ${reviewData.durationMinutes} phút` : ''}`
+                          : reviewData.durationMinutes
+                            ? `Thời gian làm bài: ${reviewData.durationMinutes} phút`
+                            : ''}
+                      </span>
+                    );
+                  })()}
                 </p>
               </div>
               <button
@@ -1025,7 +1187,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                 </div>
               )}
 
-              {(reviewData.canSeeAnswers || reviewData.canSeeSolutions) && reviewData.exam && (
+              {(reviewData.canSeeAnswers || reviewData.canSeeSolutions) && reviewData.exam ? (
                 <div className="space-y-4">
                   <h4 className="font-extrabold text-sm text-slate-900">
                     {reviewData.canSeeAnswers && reviewData.canSeeSolutions
@@ -1049,8 +1211,92 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                     />
                   ))}
                 </div>
+              ) : (
+                (() => {
+                  const submittedEssays = Object.entries(reviewData.submission.answers || {}).filter(
+                    ([, ans]) =>
+                      Boolean(ans?.essayText?.trim()) || (ans?.attachments && ans.attachments.length > 0),
+                  );
+                  if (submittedEssays.length === 0) return null;
+                  return (
+                    <div className="space-y-3">
+                      <h4 className="font-extrabold text-sm text-slate-900">
+                        Bài tự luận &amp; ảnh bài làm em đã nộp
+                      </h4>
+                      {submittedEssays.map(([qId, ans], idx) => {
+                        const matchedQ = reviewData.exam?.questions.find((q) => q.id === qId);
+                        const qTitle = matchedQ
+                          ? `${matchedQ.labelPrefix || 'Câu'} ${matchedQ.originalNumber ?? matchedQ.number}`
+                          : `Câu tự luận ${idx + 1}`;
+                        return (
+                          <div
+                            key={qId}
+                            className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-2 text-sm"
+                          >
+                            <div className="font-extrabold text-indigo-800">{qTitle}</div>
+                            {ans.essayText?.trim() && (
+                              <div className="whitespace-pre-wrap text-slate-800">
+                                <RichMathContent text={ans.essayText} enableLightbox />
+                              </div>
+                            )}
+                            {ans.attachments && ans.attachments.length > 0 && (
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                {ans.attachments.map((att) => {
+                                  const u = getCachedMediaUrl(att.mediaId);
+                                  return u ? (
+                                    <button
+                                      key={att.mediaId}
+                                      type="button"
+                                      onClick={() => setReviewLightbox({ url: u, name: att.filename })}
+                                      className="rounded-xl border border-slate-200 bg-white overflow-hidden hover:border-indigo-400 transition cursor-pointer"
+                                      title="Bấm để xem ảnh lớn"
+                                    >
+                                      <img src={u} alt={att.filename} className="max-h-36 object-contain" />
+                                    </button>
+                                  ) : (
+                                    <span key={att.mediaId} className="text-xs text-slate-500">
+                                      {att.filename}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {reviewLightbox && (
+        <div
+          className="fixed inset-0 z-[80] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setReviewLightbox(null)}
+        >
+          <div
+            className="relative max-w-4xl max-h-[90vh] bg-white rounded-2xl p-3 shadow-2xl flex flex-col gap-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 px-1">
+              <span className="text-xs font-bold text-slate-700 truncate">{reviewLightbox.name}</span>
+              <button
+                type="button"
+                onClick={() => setReviewLightbox(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={reviewLightbox.url}
+              alt={reviewLightbox.name}
+              className="max-h-[80vh] max-w-full object-contain rounded-xl"
+            />
           </div>
         </div>
       )}
@@ -1080,13 +1326,17 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
   const [showMathBar, setShowMathBar] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [photoErr, setPhotoErr] = useState('');
+  const [photoDragOver, setPhotoDragOver] = useState(false);
+  const [previewLightbox, setPreviewLightbox] = useState<{ url: string; name: string } | null>(null);
   const [, setCacheTick] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     const unsub = subscribeMediaCache(() => setCacheTick((n) => n + 1));
+    const attIds = (value?.attachments || []).map((a) => a.mediaId).filter(Boolean);
+    if (attIds.length > 0) preloadMediaIds(attIds);
     return unsub;
-  }, []);
+  }, [(value?.attachments || []).map((a) => a.mediaId).join(',')]);
 
   if (question.type === 'mcq' && question.options) {
     return (
@@ -1207,15 +1457,17 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
     }, 0);
   };
 
-  const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    onAfterFilePicker?.();
-    if (!files || files.length === 0) return;
+  const uploadEssayFiles = async (fileList: File[]) => {
+    const imgFiles = fileList.filter((f) => !f.type || f.type.startsWith('image/'));
+    if (imgFiles.length === 0) {
+      setPhotoErr('Vui lòng chọn tệp hình ảnh (PNG, JPG/JPEG hoặc WebP).');
+      return;
+    }
     setPhotoErr('');
     setUploadingPhoto(true);
     try {
       const added: StudentAttachmentRef[] = [];
-      for (const file of Array.from(files)) {
+      for (const file of imgFiles) {
         const res = await uploadStudentImageFile(file);
         added.push({ mediaId: res.mediaId, filename: res.filename, mimeType: res.mimeType });
       }
@@ -1227,7 +1479,26 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
       setPhotoErr(err instanceof Error ? err.message : 'Tải ảnh bài làm thất bại.');
     } finally {
       setUploadingPhoto(false);
-      e.target.value = '';
+    }
+  };
+
+  const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    onAfterFilePicker?.();
+    if (!files || files.length === 0) return;
+    await uploadEssayFiles(Array.from(files));
+    e.target.value = '';
+  };
+
+  const handleEssayPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedImgs = items
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => Boolean(f));
+    if (pastedImgs.length > 0) {
+      e.preventDefault();
+      await uploadEssayFiles(pastedImgs);
     }
   };
 
@@ -1244,8 +1515,9 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
         </div>
       )}
 
-      {!compact && (
-        <div className="flex flex-wrap items-center gap-2">
+      {/* Always show student essay image upload controls (including PDF exams & right-hand Answer Sheet!) */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {!compact && (
           <button
             type="button"
             onClick={() => setShowMathBar((v) => !v)}
@@ -1254,25 +1526,48 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
             <Keyboard className="w-3.5 h-3.5" />
             {showMathBar ? 'Ẩn bàn phím Toán' : 'Bàn phím Toán'}
           </button>
+        )}
 
-          <label
-            onClick={() => onBeforeFilePicker?.()}
-            className={`inline-flex items-center gap-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-3 py-1.5 text-xs font-bold text-emerald-800 cursor-pointer ${
-              uploadingPhoto ? 'opacity-60 pointer-events-none' : ''
-            }`}
-          >
-            {uploadingPhoto ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
-            <span>{uploadingPhoto ? 'Đang tải ảnh...' : 'Đính kèm ảnh bài làm'}</span>
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              multiple
-              className="hidden"
-              onChange={handlePhotoSelect}
-            />
-          </label>
-        </div>
-      )}
+        <label
+          onClick={() => onBeforeFilePicker?.()}
+          className={`inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-xs cursor-pointer transition ${
+            uploadingPhoto ? 'opacity-60 pointer-events-none' : ''
+          }`}
+        >
+          {uploadingPhoto ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
+          <span>{uploadingPhoto ? 'Đang tải ảnh...' : 'Tải ảnh bài làm'}</span>
+          <input
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/*"
+            multiple
+            className="hidden"
+            onChange={handlePhotoSelect}
+          />
+        </label>
+
+        <label
+          onClick={() => onBeforeFilePicker?.()}
+          className={`inline-flex items-center gap-1 rounded-xl bg-cyan-50 hover:bg-cyan-100 border border-cyan-200 px-2.5 py-1.5 text-xs font-bold text-cyan-800 cursor-pointer transition ${
+            uploadingPhoto ? 'opacity-60 pointer-events-none' : ''
+          }`}
+        >
+          <Camera className="w-3.5 h-3.5" />
+          <span>Chụp ảnh</span>
+          <input
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={handlePhotoSelect}
+          />
+        </label>
+
+        {attachments.length > 0 && (
+          <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-extrabold text-emerald-700">
+            {attachments.length} ảnh
+          </span>
+        )}
+      </div>
 
       {showMathBar && !compact && (
         <div className="flex flex-wrap gap-1.5 rounded-xl bg-slate-50 border border-slate-200 p-2">
@@ -1295,9 +1590,32 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
         rows={compact ? 3 : 5}
         value={value?.essayText || ''}
         onChange={(e) => onChange({ ...value, essayText: e.target.value })}
-        placeholder="Trình bày lời giải tự luận nhiều dòng tại đây (có thể chèn công thức Toán và ảnh bài làm)..."
+        onPaste={handleEssayPaste}
+        placeholder="Trình bày lời giải tự luận hoặc tải / dán ảnh (Ctrl+V) chụp bài làm..."
         className="w-full rounded-xl border border-slate-200 bg-white p-3 text-sm focus:outline-none focus:border-indigo-500"
       />
+
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setPhotoDragOver(true);
+        }}
+        onDragLeave={() => setPhotoDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setPhotoDragOver(false);
+          const dropped = Array.from(e.dataTransfer.files || []);
+          if (dropped.length > 0) uploadEssayFiles(dropped);
+        }}
+        className={`rounded-xl border border-dashed px-3 py-2 text-[11px] transition flex items-center gap-1.5 ${
+          photoDragOver
+            ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+            : 'border-emerald-200 bg-emerald-50/35 text-slate-600'
+        }`}
+      >
+        <ImagePlus className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+        <span>Kéo thả ảnh vào đây, dán Ctrl+V hoặc bấm “Tải ảnh bài làm” (PNG, JPG, WebP · hỗ trợ nhiều ảnh).</span>
+      </div>
 
       {photoErr && (
         <div className="text-xs font-semibold text-rose-700">{photoErr}</div>
@@ -1310,16 +1628,26 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
             return (
               <div
                 key={att.mediaId}
-                className="relative rounded-xl border border-slate-200 bg-slate-50 p-1.5 flex items-center gap-2"
+                className="relative rounded-xl border border-emerald-200 bg-white p-1.5 flex items-center gap-2"
               >
                 {url ? (
-                  <img src={url} alt={att.filename} className="w-16 h-16 object-cover rounded-lg" />
+                  <button
+                    type="button"
+                    onClick={() => setPreviewLightbox({ url, name: att.filename })}
+                    className="relative group rounded-lg overflow-hidden cursor-pointer shrink-0"
+                    title="Bấm để phóng to ảnh"
+                  >
+                    <img src={url} alt={att.filename} className="w-14 h-14 object-cover" />
+                    <span className="absolute inset-0 bg-slate-900/35 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-white">
+                      <ZoomIn className="w-3.5 h-3.5" />
+                    </span>
+                  </button>
                 ) : (
-                  <div className="w-16 h-16 rounded-lg bg-slate-200 flex items-center justify-center text-[10px] text-slate-500">
-                    Ảnh
+                  <div className="w-14 h-14 rounded-lg bg-slate-100 flex items-center justify-center text-[10px] text-slate-500">
+                    Đang tải...
                   </div>
                 )}
-                <div className="text-[11px] max-w-[120px] truncate font-semibold text-slate-700">
+                <div className="text-[11px] max-w-[110px] truncate font-semibold text-slate-700">
                   {att.filename}
                 </div>
                 <button
@@ -1338,6 +1666,34 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {previewLightbox && (
+        <div
+          className="fixed inset-0 z-[80] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPreviewLightbox(null)}
+        >
+          <div
+            className="relative max-w-4xl max-h-[90vh] bg-white rounded-2xl p-3 shadow-2xl flex flex-col gap-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 px-1">
+              <span className="text-xs font-bold text-slate-700 truncate">{previewLightbox.name}</span>
+              <button
+                type="button"
+                onClick={() => setPreviewLightbox(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={previewLightbox.url}
+              alt={previewLightbox.name}
+              className="max-h-[80vh] max-w-full object-contain rounded-xl"
+            />
+          </div>
         </div>
       )}
     </div>

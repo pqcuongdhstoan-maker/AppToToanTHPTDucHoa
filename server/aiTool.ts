@@ -7,6 +7,7 @@ import type {
   GradeLevel,
   Question,
   SectionKey,
+  TfScoringMode,
 } from '../src/types.ts';
 import type {
   MathFigureSpec,
@@ -62,6 +63,7 @@ export interface AiExamGenerateRequest {
     short_answer?: number;
     essay?: number;
   };
+  tfScoringMode?: TfScoringMode;
   autoFigures?: boolean;
   figureInstructions?: string;
   customInstructions?: string;
@@ -84,6 +86,7 @@ export interface AiExamGenerateResult {
   difficulty: DifficultyLevel;
   durationMinutes: number;
   maxScore: number;
+  tfScoringMode?: TfScoringMode;
   sections: ExamSection[];
   questions: Question[];
   mediaMap: Record<string, ExamMediaItem>;
@@ -212,7 +215,13 @@ export function buildTeacherPromptText(req: AiExamGenerateRequest): string {
     parts.push(`  + Phần I — Trắc nghiệm nhiều lựa chọn (A, B, C, D): ${req.mcqCount} câu${req.partPoints?.mcq ? ` (${req.partPoints.mcq}đ/câu)` : ''}`);
   }
   if (req.trueFalseCount > 0) {
-    parts.push(`  + Phần II — Trắc nghiệm Đúng/Sai (mỗi câu 4 ý a, b, c, d): ${req.trueFalseCount} câu${req.partPoints?.true_false ? ` (${req.partPoints.true_false}đ/câu)` : ''}`);
+    const tfModeNote =
+      req.tfScoringMode === 'linear'
+        ? ' — cách chấm: cộng đều từng ý'
+        : ' — cách chấm: chuẩn BGD 2025 (0→0; 1 ý→0,1; 2 ý→0,25; 3 ý→0,5; 4 ý→1,0đ)';
+    parts.push(
+      `  + Phần II — Trắc nghiệm Đúng/Sai (mỗi câu 4 ý a, b, c, d): ${req.trueFalseCount} câu${req.partPoints?.true_false ? ` (${req.partPoints.true_false}đ/câu)` : ''}${tfModeNote}`,
+    );
   }
   if (req.shortAnswerCount > 0) {
     parts.push(`  + Phần III — Trả lời ngắn (kết quả số ngắn gọn): ${req.shortAnswerCount} câu${req.partPoints?.short_answer ? ` (${req.partPoints.short_answer}đ/câu)` : ''}`);
@@ -506,7 +515,10 @@ export async function attachRenderedFiguresToQuestion(
   return warnings;
 }
 
-function buildSectionsFromQuestions(questions: Question[]): ExamSection[] {
+function buildSectionsFromQuestions(
+  questions: Question[],
+  tfScoringMode: TfScoringMode = 'bgd_2025',
+): ExamSection[] {
   const defs: Array<{ key: SectionKey; title: string; type: Question['type'] }> = [
     { key: 'I', title: 'PHẦN I. Trắc nghiệm nhiều lựa chọn', type: 'mcq' },
     { key: 'II', title: 'PHẦN II. Trắc nghiệm đúng hoặc sai', type: 'true_false' },
@@ -524,7 +536,7 @@ function buildSectionsFromQuestions(questions: Question[]): ExamSection[] {
       questionType: def.type,
       pointsPerQuestion: qs[0].points,
       totalPoints,
-      tfScoringMode: def.type === 'true_false' ? 'bgd_2025' : undefined,
+      tfScoringMode: def.type === 'true_false' ? tfScoringMode : undefined,
     });
   }
   return sections;
@@ -739,7 +751,8 @@ export async function generateExamWithGemini(
       }),
     );
 
-    const sections = buildSectionsFromQuestions(kept);
+    const resolvedTfScoringMode: TfScoringMode = req.tfScoringMode === 'linear' ? 'linear' : 'bgd_2025';
+    const sections = buildSectionsFromQuestions(kept, resolvedTfScoringMode);
     const totalPts = Math.round(kept.reduce((s, q) => s + (q.points || 0), 0) * 100) / 100;
     return {
       title: req.sourceTitle || `Đề gốc từ tài liệu (${kept.length} câu)`,
@@ -748,6 +761,7 @@ export async function generateExamWithGemini(
       difficulty: req.difficulty,
       durationMinutes: req.durationMinutes || (kept.length <= 6 ? 20 : 45),
       maxScore: req.maxScore || (totalPts > 0 ? totalPts : 10),
+      tfScoringMode: resolvedTfScoringMode,
       sections,
       questions: kept,
       mediaMap,
@@ -1049,7 +1063,8 @@ export async function generateExamWithGemini(
   }
 
   const normalized = normalizeSectionAndNumbers(builtQuestions);
-  const sections = buildSectionsFromQuestions(normalized);
+  const resolvedTfScoringMode: TfScoringMode = req.tfScoringMode === 'linear' ? 'linear' : 'bgd_2025';
+  const sections = buildSectionsFromQuestions(normalized, resolvedTfScoringMode);
   const totalPts = Math.round(normalized.reduce((s, q) => s + (q.points || 0), 0) * 100) / 100;
 
   return {
@@ -1059,6 +1074,7 @@ export async function generateExamWithGemini(
     difficulty: req.difficulty,
     durationMinutes: req.durationMinutes || 45,
     maxScore: req.maxScore || (totalPts > 0 ? totalPts : 10),
+    tfScoringMode: resolvedTfScoringMode,
     sections,
     questions: normalized,
     mediaMap,

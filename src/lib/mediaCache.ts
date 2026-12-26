@@ -138,20 +138,68 @@ export async function uploadTeacherImageFile(file: File): Promise<UploadedImageR
   return res;
 }
 
-export async function uploadStudentImageFile(file: File): Promise<UploadedImageResult> {
+async function compressStudentPhotoIfNeeded(file: File): Promise<File> {
   const allowed = ['image/png', 'image/jpeg', 'image/webp'];
-  if (file.type && !allowed.includes(file.type)) {
+  const needsConvert = Boolean(file.type && !allowed.includes(file.type));
+  const needsShrink = file.size > 3.2 * 1024 * 1024;
+  if (!needsConvert && !needsShrink) return file;
+
+  if (typeof window === 'undefined' || typeof document === 'undefined') return file;
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('decode_failed'));
+        el.src = objectUrl;
+      });
+      const maxDim = 2048;
+      let w = img.naturalWidth || img.width;
+      let h = img.naturalHeight || img.height;
+      if (w > maxDim || h > maxDim) {
+        const scale = Math.min(maxDim / w, maxDim / h);
+        w = Math.max(1, Math.round(w * scale));
+        h = Math.max(1, Math.round(h * scale));
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return file;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.86));
+      if (!blob) return file;
+      const baseName = (file.name || 'bai-lam').replace(/\.[^.]+$/, '');
+      return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    return file;
+  }
+}
+
+export async function uploadStudentImageFile(file: File): Promise<UploadedImageResult> {
+  if (file.type && !file.type.startsWith('image/')) {
     throw new Error('Chỉ hỗ trợ ảnh bài làm định dạng PNG, JPG/JPEG hoặc WebP.');
   }
-  if (file.size > 4 * 1024 * 1024) {
-    throw new Error('Ảnh bài làm không được vượt quá 4MB.');
+  const processed = await compressStudentPhotoIfNeeded(file);
+  const allowed = ['image/png', 'image/jpeg', 'image/webp'];
+  if (processed.type && !allowed.includes(processed.type)) {
+    throw new Error('Chỉ hỗ trợ ảnh bài làm định dạng PNG, JPG/JPEG hoặc WebP.');
+  }
+  if (processed.size > 8 * 1024 * 1024) {
+    throw new Error('Ảnh bài làm vượt quá 8MB sau khi nén. Vui lòng chọn ảnh nhỏ hơn.');
   }
   const fd = new FormData();
-  fd.append('file', file);
+  fd.append('file', processed);
   const res = await apiFetch<UploadedImageResult>('/api/student/media/upload', {
     method: 'POST',
     body: fd,
   });
-  setCachedMediaBlob(res.mediaId, file);
+  setCachedMediaBlob(res.mediaId, processed);
   return res;
 }
