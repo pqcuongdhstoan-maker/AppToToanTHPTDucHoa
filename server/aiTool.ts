@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import type {
   DifficultyLevel,
   ExamMediaItem,
@@ -9,6 +9,19 @@ import type {
   SectionKey,
   TfScoringMode,
 } from '../src/types.ts';
+import {
+  AI_PROVIDERS,
+  DEFAULT_MODELS_BY_PROVIDER,
+  classifyAiApiError,
+  getDefaultModelForProvider,
+  normalizeAiApiKey,
+  sanitizeAiProviderId,
+  type AiProviderId,
+} from '../src/lib/aiProviders.ts';
+import {
+  buildSameProviderModelChain,
+  createGenAiClient,
+} from './aiProvider.ts';
 import type {
   MathFigureSpec,
   QuestionFigureAttachment,
@@ -96,16 +109,14 @@ export interface AiExamGenerateResult {
   modelUsed?: string;
 }
 
-export const GEMINI_FALLBACK_ORDER = [
-  'gemini-3-flash-preview',
-  'gemini-3-pro-preview',
-  'gemini-2.5-flash',
-] as const;
-export const DEFAULT_GEMINI_MODEL = GEMINI_FALLBACK_ORDER[0];
+export const GEMINI_FALLBACK_ORDER: readonly string[] = DEFAULT_MODELS_BY_PROVIDER.gemini.map((m) => m.id);
+export const DEFAULT_GEMINI_MODEL = getDefaultModelForProvider('gemini');
 
 export interface GeminiCallOptions {
+  provider?: AiProviderId;
   apiKey?: string;
   model?: string;
+  candidateModels?: string[];
   allowEnvFallback?: boolean;
 }
 
@@ -252,27 +263,6 @@ export function buildTeacherPromptText(req: AiExamGenerateRequest): string {
     '- Không chứa bất kỳ thông tin cá nhân, tên lớp hay dữ liệu học sinh.',
   );
   return parts.join('\n');
-}
-
-function extractReadableApiError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err || 'Lỗi không xác định từ Gemini.');
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed) as { error?: { code?: number; status?: string; message?: string } };
-      if (parsed.error?.message) {
-        const prefix = [parsed.error.code, parsed.error.status].filter(Boolean).join(' ');
-        return prefix ? `${prefix}: ${parsed.error.message}` : parsed.error.message;
-      }
-    } catch {
-      // keep raw
-    }
-  }
-  return raw;
-}
-
-function isAuthKeyError(msg: string): boolean {
-  return /API_KEY_INVALID|API key not valid|invalid api key|PERMISSION_DENIED|UNAUTHENTICATED|\b401\b/i.test(msg);
 }
 
 const FIGURE_SPEC_INSTRUCTIONS = `
@@ -578,29 +568,38 @@ async function callGeminiStructured(
   schema: any,
   options: GeminiCallOptions,
 ): Promise<{ parsed: any; modelUsed: string }> {
-  const envKey = options.allowEnvFallback === false ? '' : process.env.GEMINI_API_KEY;
-  const apiKey = options.apiKey?.trim() || (envKey && envKey !== 'MY_GEMINI_API_KEY' ? envKey : '');
+  const provider = sanitizeAiProviderId(options.provider);
+  const providerDef = AI_PROVIDERS[provider];
+  // Strictly NEVER fall back to GEMINI_API_KEY when ShopAIKey is selected (no cross-provider fallback).
+  const envKey =
+    provider === 'gemini' && options.allowEnvFallback !== false
+      ? process.env.GEMINI_API_KEY?.trim() || ''
+      : '';
+  const apiKey =
+    normalizeAiApiKey(options.apiKey || '') ||
+    (envKey && envKey !== 'MY_GEMINI_API_KEY' ? envKey : '');
   if (!apiKey) {
     throw new Error(
-      'Chưa có API key Gemini. Bấm "Settings (API Key)" trên thanh đầu trang để nhập key (lấy tại https://aistudio.google.com/api-keys). Hoặc dùng chế độ "Giữ nguyên câu gốc" từ tệp Word, hay bấm "Sao chép yêu cầu" để chạy AI ngoài rồi "Dán đề AI".',
+      `Chưa có API Key cho ${providerDef.shortLabel}. Bấm "Settings (API Key)" trên thanh đầu trang để cấu hình. Hoặc dùng chế độ "Giữ nguyên câu gốc" từ tệp Word, hay bấm "Sao chép yêu cầu" để chạy AI ngoài rồi "Dán đề AI".`,
     );
   }
 
-  const preferred = (GEMINI_FALLBACK_ORDER as readonly string[]).includes(options.model || '')
-    ? (options.model as string)
-    : DEFAULT_GEMINI_MODEL;
-  const chain = [preferred, ...GEMINI_FALLBACK_ORDER.filter((m) => m !== preferred)];
-  const endpointModes: boolean[] = apiKey.startsWith('AQ.') ? [false, true] : [false];
+  const chain = buildSameProviderModelChain(
+    provider,
+    options.model,
+    options.candidateModels?.map((id) => ({ id, label: id, description: '' })),
+  );
+  // Vertex express fallback applies strictly to official Google Gemini AQ.* keys, never ShopAIKey.
+  const endpointModes: boolean[] =
+    provider === 'gemini' && apiKey.startsWith('AQ.') ? [false, true] : [false];
 
-  let lastMsg = 'Lỗi không xác định từ Gemini.';
+  let lastMsg = `Lỗi không xác định từ ${providerDef.shortLabel}.`;
   for (let modeIdx = 0; modeIdx < endpointModes.length; modeIdx++) {
     const useVertexExpress = endpointModes[modeIdx];
     const hasNextMode = modeIdx < endpointModes.length - 1;
     for (const model of chain) {
       try {
-        const ai = useVertexExpress
-          ? new GoogleGenAI({ vertexai: true, apiKey })
-          : new GoogleGenAI({ apiKey });
+        const ai = createGenAiClient({ provider, apiKey, useVertexExpress });
         const response = await ai.models.generateContent({
           model,
           contents: promptText,
@@ -619,11 +618,18 @@ async function callGeminiStructured(
         if (!rawText) throw new Error(`Model ${model} trả về nội dung trống.`);
         return { parsed: JSON.parse(rawText), modelUsed: model };
       } catch (err) {
-        lastMsg = extractReadableApiError(err);
-        if (isAuthKeyError(lastMsg)) {
+        const classified = classifyAiApiError(err, provider, apiKey);
+        lastMsg = classified.detail
+          ? `${classified.message} (${classified.detail})`
+          : classified.message;
+        if (classified.code === 'invalid_key' || classified.code === 'permission_denied') {
           if (hasNextMode) break;
-          throw new Error(`API key Gemini không hợp lệ hoặc chưa được cấp quyền (${lastMsg}).`);
+          throw new Error(lastMsg);
         }
+        if (classified.code === 'insufficient_credit' || classified.code === 'quota_exceeded') {
+          throw new Error(lastMsg);
+        }
+        // Only retry next compatible model within the SAME provider on unsupported_model/overloaded/empty output.
       }
     }
   }

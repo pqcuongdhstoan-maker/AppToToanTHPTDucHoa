@@ -46,7 +46,8 @@ import {
   type SourceUsageMode,
 } from '../../lib/aiExamTypes';
 import { apiFetch } from '../../lib/api';
-import { getGeminiApiKey } from '../../lib/geminiSettings';
+import { AI_PROVIDERS } from '../../lib/aiProviders';
+import { getActiveAiProvider, hasConfiguredAiKey } from '../../lib/geminiSettings';
 import { filterValidLessonIdsForGrade, formatKnttLessonsDisplay } from '../../lib/knttCatalog';
 import { getCachedMediaUrl, preloadMediaIds } from '../../lib/mediaCache';
 import { OPEN_GEMINI_SETTINGS_EVENT } from '../ApiKeySettings';
@@ -456,8 +457,9 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         setError('Thời gian làm bài cần nằm trong khoảng 5 đến 240 phút.');
         return;
       }
-      if (!getGeminiApiKey()) {
-        setError('Chưa có API key Gemini. Vui lòng nhập key trong Settings (API Key) rồi bấm tạo đề lại.');
+      if (!hasConfiguredAiKey()) {
+        const pLabel = AI_PROVIDERS[getActiveAiProvider()].shortLabel;
+        setError(`Chưa có API Key cho ${pLabel}. Vui lòng cấu hình trong Settings (API Key) rồi bấm tạo đề lại.`);
         window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
         return;
       }
@@ -477,17 +479,18 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
           !(s.rawTextSummary && s.rawTextSummary.trim().length > 40) &&
           s.previewMediaIds.length > 0,
       );
-      const hasApiKey = Boolean(getGeminiApiKey());
+      const hasApiKey = hasConfiguredAiKey();
+      const pLabel = AI_PROVIDERS[getActiveAiProvider()].shortLabel;
       if (sourceUsageMode !== 'keep_original' && !hasApiKey) {
         setError(
-          'Chế độ "Tạo câu tương tự" và "Tạo đề theo cấu trúc tài liệu" cần API key Gemini. Hãy nhập key trong Settings (API Key), hoặc chọn "Giữ nguyên câu gốc" với tệp Word/PDF có sẵn văn bản.',
+          `Chế độ "Tạo câu tương tự" và "Tạo đề theo cấu trúc tài liệu" cần API Key (${pLabel}). Hãy cấu hình trong Settings (API Key), hoặc chọn "Giữ nguyên câu gốc" với tệp Word/PDF có sẵn văn bản.`,
         );
         window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
         return;
       }
       if (sourceUsageMode === 'keep_original' && alreadyExtractedCount === 0 && ocrNeededSources.length > 0 && !hasApiKey) {
         setError(
-          'Tài liệu đính kèm là ảnh hoặc PDF quét cần API key Gemini để nhận diện nội dung trước khi tạo đề. Vui lòng nhập key trong Settings (API Key).',
+          `Tài liệu đính kèm là ảnh hoặc PDF quét cần API Key (${pLabel}) để nhận diện nội dung trước khi tạo đề. Vui lòng cấu hình trong Settings (API Key).`,
         );
         window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
         return;
@@ -515,9 +518,10 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
             !(s.rawTextSummary && s.rawTextSummary.trim().length > 40) &&
             s.previewMediaIds.length > 0,
         );
-        if (ocrTargets.length > 0 && !getGeminiApiKey()) {
+        if (ocrTargets.length > 0 && !hasConfiguredAiKey()) {
+          const pLabel = AI_PROVIDERS[getActiveAiProvider()].shortLabel;
           skippedOcrWarnings.push(
-            `Chưa nhập API key Gemini nên tạm bỏ qua nhận diện OCR cho tệp: ${ocrTargets.map((t) => t.filename).join(', ')}. Các câu hỏi từ tệp Word/PDF văn bản vẫn được trích xuất bình thường.`,
+            `Chưa có API Key (${pLabel}) nên tạm bỏ qua nhận diện OCR cho tệp: ${ocrTargets.map((t) => t.filename).join(', ')}. Các câu hỏi từ tệp Word/PDF văn bản vẫn được trích xuất bình thường.`,
           );
         } else if (ocrTargets.length > 0) {
           setStage('recognizing');
@@ -785,8 +789,9 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
   const handleRegenerateSingle = async (q: Question) => {
     if (q.aiMeta?.locked) return;
     setError('');
-    if (!getGeminiApiKey()) {
-      setError('Cần API key Gemini để tạo câu thay thế.');
+    if (!hasConfiguredAiKey()) {
+      const pLabel = AI_PROVIDERS[getActiveAiProvider()].shortLabel;
+      setError(`Cần API Key (${pLabel}) để tạo câu thay thế.`);
       window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
       return;
     }

@@ -12,7 +12,7 @@
  */
 
 import crypto from 'crypto';
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
 import type {
   DifficultyLevel,
@@ -39,7 +39,17 @@ import {
 } from '../src/lib/knttCatalog.ts';
 import { generateId, removeDiacritics } from './cryptoUtils.ts';
 import { parseWordDocxBuffer, type ParsedMediaBlob } from './wordParser.ts';
-import { DEFAULT_GEMINI_MODEL, GEMINI_FALLBACK_ORDER, type GeminiCallOptions } from './aiTool.ts';
+import { type GeminiCallOptions } from './aiTool.ts';
+import {
+  AI_PROVIDERS,
+  classifyAiApiError,
+  normalizeAiApiKey,
+  sanitizeAiProviderId,
+} from '../src/lib/aiProviders.ts';
+import {
+  buildSameProviderModelChain,
+  createGenAiClient,
+} from './aiProvider.ts';
 
 export const MAX_DOCX_BYTES = 20 * 1024 * 1024; // 20 MB
 export const MAX_PDF_BYTES = 20 * 1024 * 1024;  // 20 MB
@@ -411,21 +421,32 @@ export async function recognizeQuestionsFromImagesWithGemini(
   sourceKind: 'pdf' | 'image',
   options: GeminiCallOptions = {},
 ): Promise<{ questions: Question[]; warnings: string[] }> {
-  const envKey = options.allowEnvFallback === false ? '' : process.env.GEMINI_API_KEY;
-  const apiKey = options.apiKey?.trim() || (envKey && envKey !== 'MY_GEMINI_API_KEY' ? envKey : '');
+  const provider = sanitizeAiProviderId(options.provider);
+  const providerDef = AI_PROVIDERS[provider];
+  // Strictly NEVER fall back to GEMINI_API_KEY when ShopAIKey is selected (no cross-provider fallback).
+  const envKey =
+    provider === 'gemini' && options.allowEnvFallback !== false
+      ? process.env.GEMINI_API_KEY?.trim() || ''
+      : '';
+  const apiKey =
+    normalizeAiApiKey(options.apiKey || '') ||
+    (envKey && envKey !== 'MY_GEMINI_API_KEY' ? envKey : '');
   if (!apiKey) {
     return {
       questions: [],
       warnings: [
-        'Chưa nhập API key Gemini nên chưa thể chạy nhận dạng chữ/công thức (OCR) cho ảnh hoặc PDF quét. Vui lòng bấm Settings (API Key) để nhập key rồi thử nhận diện lại.',
+        `Chưa có API Key cho ${providerDef.shortLabel} nên chưa thể chạy nhận dạng chữ/công thức (OCR) cho ảnh hoặc PDF quét. Vui lòng bấm Settings (API Key) để cấu hình rồi thử nhận diện lại.`,
       ],
     };
   }
 
-  const preferred = (GEMINI_FALLBACK_ORDER as readonly string[]).includes(options.model || '')
-    ? (options.model as string)
-    : DEFAULT_GEMINI_MODEL;
-  const chain = [preferred, ...GEMINI_FALLBACK_ORDER.filter((m) => m !== preferred)];
+  const chain = buildSameProviderModelChain(
+    provider,
+    options.model,
+    options.candidateModels?.map((id) => ({ id, label: id, description: '' })),
+  );
+  const endpointModes: boolean[] =
+    provider === 'gemini' && apiKey.startsWith('AQ.') ? [false, true] : [false];
 
   const systemPrompt =
     'Bạn là bộ nhận dạng tài liệu Toán THPT Việt Nam chính xác tuyệt đối. ' +
@@ -450,21 +471,24 @@ export async function recognizeQuestionsFromImagesWithGemini(
     });
   }
 
-  let lastErr = 'Không thể nhận dạng ảnh bằng Gemini.';
-  for (const model of chain) {
-    try {
-      const ai = new GoogleGenAI({ apiKey });
-      const response = await ai.models.generateContent({
-        model,
-        contents: [{ role: 'user', parts }],
-        config: {
-          systemInstruction: systemPrompt,
-          responseMimeType: 'application/json',
-          responseSchema: VISION_OCR_SCHEMA,
-        },
-      });
-      const raw = (response.text || '').trim().replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-      const parsed = JSON.parse(raw) as { questions?: any[]; answersOnly?: any[] };
+  let lastErr = `Không thể nhận dạng ảnh bằng ${providerDef.shortLabel}.`;
+  for (let modeIdx = 0; modeIdx < endpointModes.length; modeIdx++) {
+    const useVertexExpress = endpointModes[modeIdx];
+    const hasNextMode = modeIdx < endpointModes.length - 1;
+    for (const model of chain) {
+      try {
+        const ai = createGenAiClient({ provider, apiKey, useVertexExpress });
+        const response = await ai.models.generateContent({
+          model,
+          contents: [{ role: 'user', parts }],
+          config: {
+            systemInstruction: systemPrompt,
+            responseMimeType: 'application/json',
+            responseSchema: VISION_OCR_SCHEMA,
+          },
+        });
+        const raw = (response.text || '').trim().replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+        const parsed = JSON.parse(raw) as { questions?: any[]; answersOnly?: any[] };
       const outQuestions: Question[] = (parsed.questions || []).map((q, idx) => {
         const secKey: SectionKey =
           (['I', 'II', 'III', 'IV'].includes(q.sectionKey)
@@ -553,8 +577,19 @@ export async function recognizeQuestionsFromImagesWithGemini(
       }
 
       return { questions: outQuestions, warnings: [] };
-    } catch (err) {
-      lastErr = err instanceof Error ? err.message : String(err);
+      } catch (err) {
+        const classified = classifyAiApiError(err, provider, apiKey);
+        lastErr = classified.detail
+          ? `${classified.message} (${classified.detail})`
+          : classified.message;
+        if (classified.code === 'invalid_key' || classified.code === 'permission_denied') {
+          if (hasNextMode) break;
+          return { questions: [], warnings: [`Lỗi nhận diện ảnh/PDF quét: ${lastErr}`] };
+        }
+        if (classified.code === 'insufficient_credit' || classified.code === 'quota_exceeded') {
+          return { questions: [], warnings: [`Lỗi nhận diện ảnh/PDF quét: ${lastErr}`] };
+        }
+      }
     }
   }
   return { questions: [], warnings: [`Lỗi nhận diện ảnh/PDF quét: ${lastErr}`] };

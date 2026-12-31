@@ -104,6 +104,86 @@ export function decryptPinForTeacher(stored?: EncryptedPin | null): string | nul
   }
 }
 
+export interface EncryptedSecret {
+  v: 1;
+  iv: string;
+  tag: string;
+  data: string;
+}
+
+let cachedAiVaultKey: Buffer | null = null;
+
+function resolveAiVaultKey(): Buffer {
+  if (cachedAiVaultKey) return cachedAiVaultKey;
+  const envSeed =
+    process.env.AI_KEY_VAULT_SECRET?.trim() ||
+    process.env.PIN_VAULT_SECRET?.trim() ||
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.TEACHER_ADMIN_PASSCODE?.trim() ||
+    process.env.DATABASE_URL?.trim() ||
+    process.env.POSTGRES_URL?.trim() ||
+    '';
+  if (envSeed) {
+    cachedAiVaultKey = crypto.createHash('sha256').update(`apptotoan-ai-key-vault:v1:${envSeed}`).digest();
+    return cachedAiVaultKey;
+  }
+
+  const useTmpRoot = Boolean(process.env.VERCEL && !process.env.DATA_DIR?.trim());
+  const dataRoot = process.env.DATA_DIR?.trim()
+    ? path.resolve(process.env.DATA_DIR.trim())
+    : useTmpRoot
+      ? path.join(os.tmpdir(), 'apptotoan-data')
+      : path.resolve(process.cwd(), 'data');
+  const keyFile = path.join(dataRoot, '.ai-vault.key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const hex = fs.readFileSync(keyFile, 'utf8').trim();
+      if (/^[a-f0-9]{64}$/i.test(hex)) {
+        cachedAiVaultKey = Buffer.from(hex, 'hex');
+        return cachedAiVaultKey;
+      }
+    }
+    fs.mkdirSync(dataRoot, { recursive: true });
+    const freshKey = crypto.randomBytes(32);
+    fs.writeFileSync(keyFile, freshKey.toString('hex'), { mode: 0o600 });
+    cachedAiVaultKey = freshKey;
+    return cachedAiVaultKey;
+  } catch {
+    cachedAiVaultKey = crypto.createHash('sha256').update(`apptotoan-ai-key-vault:ephemeral:${SESSION_SECRET}`).digest();
+    return cachedAiVaultKey;
+  }
+}
+
+export function encryptSecretForTeacher(plaintext: string): EncryptedSecret {
+  const key = resolveAiVaultKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    v: 1,
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: enc.toString('base64'),
+  };
+}
+
+export function decryptSecretForTeacher(stored?: EncryptedSecret | null): string | null {
+  if (!stored || stored.v !== 1 || !stored.iv || !stored.tag || !stored.data) return null;
+  try {
+    const key = resolveAiVaultKey();
+    const iv = Buffer.from(stored.iv, 'base64');
+    const tag = Buffer.from(stored.tag, 'base64');
+    const data = Buffer.from(stored.data, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const dec = Buffer.concat([decipher.update(data), decipher.final()]);
+    return dec.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
 export function hashSecret(secret: string): PasswordHash {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(secret, salt, 64).toString('hex');

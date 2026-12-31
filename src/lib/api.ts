@@ -1,5 +1,3 @@
-import { getGeminiApiKey, getGeminiModel } from './geminiSettings';
-
 // In-memory Bearer token only (NEVER persisted in localStorage or sessionStorage)
 let authTokenMemory = '';
 
@@ -25,13 +23,6 @@ export async function apiFetch<T = any>(
   }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
-  }
-  if (url.startsWith('/api/teacher-ai-tool/')) {
-    const geminiKey = getGeminiApiKey();
-    if (geminiKey) {
-      headers.set('X-Gemini-Api-Key', geminiKey);
-      headers.set('X-Gemini-Model', getGeminiModel());
-    }
   }
 
   const res = await fetch(url, {

@@ -12,6 +12,7 @@ import type {
   StudentRecord,
   Submission,
 } from '../src/types.ts';
+import type { StoredTeacherAiSettings } from './aiProvider.ts';
 import {
   encryptPinForTeacher,
   generatePin,
@@ -82,6 +83,7 @@ export interface TenantDataSlice {
   parentReports: ParentReport[];
   drawings?: any[];
   aiDrafts?: any[];
+  aiSettings?: StoredTeacherAiSettings;
   sheetConfig?: SheetSyncConfig;
 }
 
@@ -106,6 +108,7 @@ export function createEmptyTenantSpace(ownerKey: string, initializedAt = new Dat
     parentReports: [],
     drawings: [],
     aiDrafts: [],
+    aiSettings: undefined,
     sheetConfig: undefined,
   };
 }

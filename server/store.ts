@@ -93,6 +93,7 @@ const KV_KEYS = [
   'parentReports',
   'drawings',
   'aiDrafts',
+  'aiSettings',
   'staffTeachers',
   'staffCredentials',
 ] as const;
@@ -111,6 +112,7 @@ const TENANT_KV_KEYS = [
   'parentReports',
   'drawings',
   'aiDrafts',
+  'aiSettings',
 ] as const;
 
 type TenantKvKey = (typeof TENANT_KV_KEYS)[number];
@@ -175,6 +177,8 @@ function applyTenantKvRow(space: TeacherTenantSpace, key: TenantKvKey, val: unkn
     space.drawings = val;
   } else if (key === 'aiDrafts' && Array.isArray(val)) {
     space.aiDrafts = val;
+  } else if (key === 'aiSettings') {
+    space.aiSettings = val && typeof val === 'object' ? (val as TeacherTenantSpace['aiSettings']) : undefined;
   }
 }
 
@@ -333,6 +337,8 @@ export async function loadRealWorkspaceContext(
         ws.drawings = val;
       } else if (key === 'aiDrafts' && Array.isArray(val)) {
         ws.aiDrafts = val;
+      } else if (key === 'aiSettings') {
+        ws.aiSettings = val && typeof val === 'object' ? (val as WorkspaceData['aiSettings']) : undefined;
       } else if (key === 'staffTeachers' && Array.isArray(val)) {
         ws.staffTeachers = val;
       } else if (key === 'staffCredentials' && val && typeof val === 'object') {

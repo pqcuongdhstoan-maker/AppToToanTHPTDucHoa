@@ -28,7 +28,8 @@ import type {
 } from '../../../lib/aiExamTypes';
 import { apiFetch } from '../../../lib/api';
 import { getCachedMediaUrl, preloadMediaIds, subscribeMediaCache } from '../../../lib/mediaCache';
-import { getGeminiApiKey } from '../../../lib/geminiSettings';
+import { AI_PROVIDERS } from '../../../lib/aiProviders';
+import { getActiveAiProvider, hasConfiguredAiKey } from '../../../lib/geminiSettings';
 import { OPEN_GEMINI_SETTINGS_EVENT } from '../../ApiKeySettings';
 import { RichMathContent } from '../../RichMathContent';
 
@@ -410,9 +411,10 @@ export const SourceUploaderPanel: React.FC<SourceUploaderPanelProps> = ({
 
   const handleRunOcrOnSource = async (src: IngestedSourceFile) => {
     setError('');
-    if (!getGeminiApiKey()) {
+    if (!hasConfiguredAiKey()) {
+      const pLabel = AI_PROVIDERS[getActiveAiProvider()].shortLabel;
       setError(
-        'Cần nhập API key Gemini (Settings → API Key) để nhận diện chữ tiếng Việt và công thức từ ảnh/PDF quét.',
+        `Cần cấu hình API Key (${pLabel}) tại Settings → API Key để nhận diện chữ tiếng Việt và công thức từ ảnh/PDF quét.`,
       );
       window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
       return;

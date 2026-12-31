@@ -26,7 +26,33 @@ import {
   generateExamWithGemini,
   regenerateSingleQuestionWithGemini,
   type AiExamGenerateRequest,
+  type GeminiCallOptions,
 } from './server/aiTool.ts';
+import {
+  buildPublicTeacherAiSettings,
+  clearKeyOnProviderConfig,
+  ensureStoredTeacherAiSettings,
+  fetchCompatibleModelsForProvider,
+  resolveEffectiveProviderApiKey,
+  resolveTeacherActiveAiConfig,
+  setEncryptedKeyOnProviderConfig,
+  testAiProviderConnection,
+} from './server/aiProvider.ts';
+import {
+  AI_PROVIDERS,
+  AI_STATUS_HINTS,
+  AI_STATUS_MESSAGES,
+  classifyAiApiError,
+  getDefaultModelForProvider,
+  isDeprecatedGeminiModel,
+  isValidAiApiKeyFormat,
+  isValidAiProviderId,
+  isValidModelIdFormat,
+  normalizeAiApiKey,
+  redactSecretText,
+  sanitizeAiProviderId,
+  stripModelPrefix,
+} from './src/lib/aiProviders.ts';
 import { computeFormulaInventory, exportExamToDocx } from './server/docxExporter.ts';
 import { renderMathFigure } from './server/figureRenderer.ts';
 import { verifyQuestionIndependently } from './server/mathEngine.ts';
@@ -333,8 +359,7 @@ export async function createApiApp(): Promise<Express> {
       (req.path === '/teacher/pdfs/upload' ||
         req.path === '/teacher/pdfs/save-student-version' ||
         req.path === '/teacher/word/parse' ||
-        req.path === '/teacher/media/upload' ||
-        (req.path.startsWith('/teacher-ai-tool/') && !req.path.startsWith('/teacher-ai-tool/drafts')))
+        req.path === '/teacher/media/upload')
     ) {
       next();
       return;
@@ -2243,6 +2268,230 @@ export async function createApiApp(): Promise<Express> {
     return { mimeType: rec.mimeType, filename: rec.filename, buffer: rec.buffer };
   };
 
+  // =========================================================================
+  // TEACHER AI PROVIDER SETTINGS (Dual-provider: Google Gemini & ShopAIKey)
+  // Strictly isolated per authenticated teacher; keys encrypted at rest with AES-256-GCM.
+  // =========================================================================
+  const resolveTeacherAiCallOptions = (req: AuthedRequest): GeminiCallOptions => {
+    const { tws } = getRequestTenant(req);
+    const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
+    const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+    const resolved = resolveTeacherActiveAiConfig({
+      savedSettings: tws.aiSettings,
+      isAdmin: isAdminSession(req.session!),
+      legacyHeaderKey: headerKey,
+      legacyHeaderModel: headerModel,
+    });
+    return {
+      provider: resolved.provider,
+      apiKey: resolved.apiKey,
+      model: resolved.model,
+      candidateModels: resolved.candidateModels,
+      allowEnvFallback: resolved.provider === 'gemini' && isAdminSession(req.session!),
+    };
+  };
+
+  app.get('/api/teacher/ai-settings', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    const { tws } = getRequestTenant(req);
+    res.json({
+      settings: buildPublicTeacherAiSettings(tws.aiSettings, isAdminSession(req.session!)),
+    });
+  });
+
+  app.put('/api/teacher/ai-settings', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    const { tws } = getRequestTenant(req);
+    const body = req.body || {};
+    if (!isValidAiProviderId(body.activeProvider)) {
+      res.status(400).json({ error: 'Nhà cung cấp API không hợp lệ. Chỉ hỗ trợ Google Gemini hoặc ShopAIKey.' });
+      return;
+    }
+    const provider = body.activeProvider;
+    const providerDef = AI_PROVIDERS[provider];
+
+    // Prevent SSRF / arbitrary endpoint tampering from client
+    if (body.baseUrl !== undefined && String(body.baseUrl || '').trim() !== '') {
+      const suppliedBase = String(body.baseUrl).trim().replace(/\/+$/, '');
+      if (!providerDef.baseUrl || suppliedBase !== providerDef.baseUrl) {
+        res.status(400).json({ error: 'Base URL không khớp với cấu hình nhà cung cấp được phê duyệt.' });
+        return;
+      }
+    }
+
+    const nextSettings = ensureStoredTeacherAiSettings(tws.aiSettings);
+    nextSettings.activeProvider = provider;
+    const targetCfg = nextSettings.providers[provider] || { model: getDefaultModelForProvider(provider) };
+
+    if (body.model !== undefined) {
+      const cleanedModel = stripModelPrefix(String(body.model || ''));
+      if (!cleanedModel || !isValidModelIdFormat(cleanedModel)) {
+        res.status(400).json({ error: 'Tên model không hợp lệ.' });
+        return;
+      }
+      if (isDeprecatedGeminiModel(cleanedModel)) {
+        res.status(400).json({
+          error: `Model "${cleanedModel}" đã ngừng hoạt động. Vui lòng cập nhật danh sách và chọn model đang được hỗ trợ.`,
+        });
+        return;
+      }
+      targetCfg.model = cleanedModel;
+    }
+
+    const clearKey = Boolean(body.clearKey);
+    const rawNewKey = body.apiKey !== undefined ? normalizeAiApiKey(String(body.apiKey || '')) : '';
+    if (clearKey) {
+      clearKeyOnProviderConfig(targetCfg);
+    } else if (rawNewKey) {
+      if (!isValidAiApiKeyFormat(rawNewKey)) {
+        res.status(400).json({
+          error: 'API Key không hợp lệ (không chứa khoảng trắng, dấu tiếng Việt và dài 16–256 ký tự).',
+        });
+        return;
+      }
+      setEncryptedKeyOnProviderConfig(targetCfg, rawNewKey);
+      // Reset previous connection check when key changes
+      delete targetCfg.lastTestStatus;
+      delete targetCfg.lastTestMessage;
+      delete targetCfg.lastTestAt;
+    }
+
+    nextSettings.providers[provider] = targetCfg;
+    nextSettings.updatedAt = new Date().toISOString();
+    tws.aiSettings = nextSettings;
+    persistIfReal(req.session!.mode);
+
+    res.json({
+      settings: buildPublicTeacherAiSettings(tws.aiSettings, isAdminSession(req.session!)),
+    });
+  });
+
+  app.delete('/api/teacher/ai-settings/:provider', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
+    if (!isValidAiProviderId(req.params.provider)) {
+      res.status(400).json({ error: 'Nhà cung cấp API không hợp lệ.' });
+      return;
+    }
+    const provider = req.params.provider;
+    const { tws } = getRequestTenant(req);
+    const nextSettings = ensureStoredTeacherAiSettings(tws.aiSettings);
+    const targetCfg = nextSettings.providers[provider] || { model: getDefaultModelForProvider(provider) };
+    clearKeyOnProviderConfig(targetCfg);
+    nextSettings.providers[provider] = targetCfg;
+    nextSettings.updatedAt = new Date().toISOString();
+    tws.aiSettings = nextSettings;
+    persistIfReal(req.session!.mode);
+
+    res.json({
+      settings: buildPublicTeacherAiSettings(tws.aiSettings, isAdminSession(req.session!)),
+    });
+  });
+
+  app.post('/api/teacher/ai-settings/models', requirePerm('ai_tool'), async (req: AuthedRequest, res) => {
+    const body = req.body || {};
+    const provider = sanitizeAiProviderId(body.provider);
+    const { tws } = getRequestTenant(req);
+    const overrideKey = body.apiKey !== undefined ? normalizeAiApiKey(String(body.apiKey || '')) : '';
+    const { apiKey, source } = resolveEffectiveProviderApiKey({
+      provider,
+      savedSettings: tws.aiSettings,
+      isAdmin: isAdminSession(req.session!),
+      overrideKey,
+    });
+
+    try {
+      const result = await fetchCompatibleModelsForProvider(provider, apiKey);
+      // Persist refreshed model list only when using the teacher's saved key (not an unsaved draft key)
+      if (source !== 'override' && source !== 'none') {
+        const nextSettings = ensureStoredTeacherAiSettings(tws.aiSettings);
+        const cfg = nextSettings.providers[provider] || { model: getDefaultModelForProvider(provider) };
+        cfg.cachedModels = result.models;
+        cfg.modelsUpdatedAt = result.updatedAt;
+        cfg.removedDeprecatedCount = result.removedDeprecatedCount;
+        if (isDeprecatedGeminiModel(cfg.model) && result.models[0]?.id) {
+          cfg.model = result.models[0].id;
+        }
+        nextSettings.providers[provider] = cfg;
+        nextSettings.updatedAt = new Date().toISOString();
+        tws.aiSettings = nextSettings;
+        persistIfReal(req.session!.mode);
+      }
+      res.json({
+        ...result,
+        settings: buildPublicTeacherAiSettings(tws.aiSettings, isAdminSession(req.session!)),
+      });
+    } catch (err) {
+      const classified = classifyAiApiError(err, provider, apiKey);
+      const httpCode =
+        classified.code === 'invalid_key'
+          ? 401
+          : classified.code === 'permission_denied'
+            ? 403
+            : classified.code === 'insufficient_credit'
+              ? 402
+              : classified.code === 'quota_exceeded'
+                ? 429
+                : classified.code === 'overloaded'
+                  ? 503
+                  : 502;
+      res.status(httpCode).json({
+        error: classified.message,
+        code: classified.code,
+        hint: classified.hint,
+        detail: classified.detail,
+      });
+    }
+  });
+
+  app.post('/api/teacher/ai-settings/test', requirePerm('ai_tool'), async (req: AuthedRequest, res) => {
+    const body = req.body || {};
+    if (!isValidAiProviderId(body.provider)) {
+      res.status(400).json({
+        ok: false,
+        code: 'unknown_error',
+        message: 'Nhà cung cấp API không hợp lệ.',
+        hint: AI_STATUS_HINTS.unknown_error,
+      });
+      return;
+    }
+    const provider = body.provider;
+    const { tws } = getRequestTenant(req);
+    const overrideKey = body.apiKey !== undefined ? normalizeAiApiKey(String(body.apiKey || '')) : '';
+    const { apiKey, source } = resolveEffectiveProviderApiKey({
+      provider,
+      savedSettings: tws.aiSettings,
+      isAdmin: isAdminSession(req.session!),
+      overrideKey,
+    });
+    const model =
+      stripModelPrefix(String(body.model || '')) ||
+      tws.aiSettings?.providers?.[provider]?.model ||
+      getDefaultModelForProvider(provider);
+
+    if (!apiKey) {
+      res.json({
+        ok: false,
+        code: 'missing_key',
+        message: AI_STATUS_MESSAGES.missing_key,
+        hint: AI_STATUS_HINTS.missing_key,
+        provider,
+        modelUsed: model,
+      });
+      return;
+    }
+
+    const result = await testAiProviderConnection({ provider, model, apiKey });
+    if (source !== 'override' && source !== 'none') {
+      const nextSettings = ensureStoredTeacherAiSettings(tws.aiSettings);
+      const cfg = nextSettings.providers[provider] || { model: getDefaultModelForProvider(provider) };
+      cfg.lastTestStatus = result.code;
+      cfg.lastTestMessage = result.message;
+      cfg.lastTestAt = new Date().toISOString();
+      nextSettings.providers[provider] = cfg;
+      nextSettings.updatedAt = new Date().toISOString();
+      tws.aiSettings = nextSettings;
+      persistIfReal(req.session!.mode);
+    }
+    res.json(result);
+  });
+
   app.post('/api/teacher-ai-tool/prompt-preview', requirePerm('ai_tool'), (req: AuthedRequest, res) => {
     const body = req.body as AiExamGenerateRequest;
     const grade: GradeLevel = [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12;
@@ -2290,8 +2539,7 @@ export async function createApiApp(): Promise<Express> {
         return;
       }
       const ownerKey = resolveSessionOwnerKey(req.session!);
-      const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
-      const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const aiOptions = resolveTeacherAiCallOptions(req);
       let pageTexts: any[] | undefined;
       let renderedPageImages: any[] | undefined;
       try {
@@ -2308,18 +2556,14 @@ export async function createApiApp(): Promise<Express> {
         pageTexts,
         renderedPageImages,
         runOcr,
-        geminiOptions: {
-          apiKey: headerKey,
-          model: headerModel,
-          allowEnvFallback: isAdminSession(req.session!),
-        },
+        geminiOptions: aiOptions,
       });
       if (mediaBlobs.length > 0) {
         await saveMediaBatch(req.session!.mode, mediaBlobs, ownerKey);
       }
       res.status(200).json({ sourceFile });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Không thể đọc tệp nguồn.';
+      const msg = redactSecretText(err instanceof Error ? err.message : 'Không thể đọc tệp nguồn.');
       console.error('Source ingest error:', msg);
       res.status(400).json({ error: msg });
     }
@@ -2329,8 +2573,7 @@ export async function createApiApp(): Promise<Express> {
   app.post('/api/teacher-ai-tool/source/recognize', requirePerm('ai_tool'), async (req: AuthedRequest, res) => {
     try {
       const ownerKey = resolveSessionOwnerKey(req.session!);
-      const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
-      const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const aiOptions = resolveTeacherAiCallOptions(req);
       const body = req.body || {};
       const images: Array<{ base64: string; mimeType: string; pageNumber: number; previewMediaId?: string }> =
         Array.isArray(body.images) ? body.images.slice(0, 12) : [];
@@ -2362,11 +2605,11 @@ export async function createApiApp(): Promise<Express> {
         String(body.sourceFileId || generateId('src')),
         String(body.sourceFileName || 'anh-nguon'),
         body.sourceKind === 'pdf' ? 'pdf' : 'image',
-        { apiKey: headerKey, model: headerModel, allowEnvFallback: isAdminSession(req.session!) },
+        aiOptions,
       );
       res.json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Lỗi nhận diện nội dung nguồn.';
+      const msg = redactSecretText(err instanceof Error ? err.message : 'Lỗi nhận diện nội dung nguồn.');
       res.status(502).json({ error: msg });
     }
   });
@@ -2424,8 +2667,7 @@ export async function createApiApp(): Promise<Express> {
     try {
       const body = req.body as AiExamGenerateRequest;
       const ownerKey = resolveSessionOwnerKey(req.session!);
-      const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
-      const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const aiOptions = resolveTeacherAiCallOptions(req);
       const grade: GradeLevel = [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12;
 
       // Server-side canonical validation of KNTT knowledgeScope (never trust browser labels!)
@@ -2498,7 +2740,7 @@ export async function createApiApp(): Promise<Express> {
           restrictToSourceKnowledge: Boolean(body.restrictToSourceKnowledge),
           sourceTitle: body.sourceTitle,
         },
-        { apiKey: headerKey, model: headerModel, allowEnvFallback: isAdminSession(req.session!) },
+        aiOptions,
       );
 
       if (result.mediaBlobs.length > 0) {
@@ -2508,7 +2750,7 @@ export async function createApiApp(): Promise<Express> {
       const { mediaBlobs: _omit, ...publicPayload } = result;
       res.json(publicPayload);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Lỗi khi gọi công cụ AI soạn đề.';
+      const msg = redactSecretText(err instanceof Error ? err.message : 'Lỗi khi gọi công cụ AI soạn đề.');
       console.error('AI exam generate error:', msg);
       res.status(502).json({ error: msg });
     }
@@ -2519,8 +2761,7 @@ export async function createApiApp(): Promise<Express> {
     try {
       const body = req.body || {};
       const ownerKey = resolveSessionOwnerKey(req.session!);
-      const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
-      const headerModel = String(req.headers['x-gemini-model'] || '').trim();
+      const aiOptions = resolveTeacherAiCallOptions(req);
       const grade: GradeLevel = [10, 11, 12].includes(Number(body.grade)) ? (Number(body.grade) as GradeLevel) : 12;
       let knowledgeScope = body.knowledgeScope;
       if (knowledgeScope) {
@@ -2540,14 +2781,14 @@ export async function createApiApp(): Promise<Express> {
         difficulty: body.difficulty || 'Thông hiểu',
         autoFigures: body.autoFigures !== false,
         extraInstruction: String(body.extraInstruction || ''),
-        options: { apiKey: headerKey, model: headerModel, allowEnvFallback: isAdminSession(req.session!) },
+        options: aiOptions,
       });
       if (out.mediaBlobs.length > 0) {
         await saveMediaBatch(req.session!.mode, out.mediaBlobs, ownerKey);
       }
       res.json({ question: out.question, mediaMap: out.mediaMap, warnings: out.warnings });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Không thể thay câu hỏi.';
+      const msg = redactSecretText(err instanceof Error ? err.message : 'Không thể thay câu hỏi.');
       res.status(400).json({ error: msg });
     }
   });

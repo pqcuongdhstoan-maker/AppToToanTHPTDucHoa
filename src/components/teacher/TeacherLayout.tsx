@@ -3,7 +3,7 @@ import { AlertTriangle, Menu, X } from 'lucide-react';
 import { hasTeacherPermission, type AuthSession, type TeacherPermission } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { ApiKeyHeaderButton, ApiKeyModal, OPEN_GEMINI_SETTINGS_EVENT } from '../ApiKeySettings';
-import { getGeminiApiKey } from '../../lib/geminiSettings';
+import { hasConfiguredAiKey, refreshAiSettingsFromServer } from '../../lib/geminiSettings';
 import { isVeHinhEnabled } from '../../features/ve-hinh/featureFlag';
 import { VeHinhNavIcon } from '../../features/ve-hinh/icons/ToolIcons';
 import { FounderFooter } from '../common/FounderFooter';
@@ -71,19 +71,25 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   });
 
   const openKeyModal = (missingNotice: boolean) => {
-    setKeyModalMissingNotice(missingNotice && !getGeminiApiKey());
+    setKeyModalMissingNotice(missingNotice && !hasConfiguredAiKey());
     setKeyModalOpen(true);
   };
 
   useEffect(() => {
     if (!canUseAi) return;
-    // No key yet -> prompt once when a teacher with AI access enters the app.
-    if (!getGeminiApiKey()) {
-      openKeyModal(true);
-    }
+    let cancelled = false;
+    // Sync masked server-side AI settings first before deciding to prompt the teacher.
+    refreshAiSettingsFromServer(true).then((settings) => {
+      if (!cancelled && settings && !hasConfiguredAiKey()) {
+        openKeyModal(true);
+      }
+    });
     const onOpenRequest = () => openKeyModal(true);
     window.addEventListener(OPEN_GEMINI_SETTINGS_EVENT, onOpenRequest);
-    return () => window.removeEventListener(OPEN_GEMINI_SETTINGS_EVENT, onOpenRequest);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(OPEN_GEMINI_SETTINGS_EVENT, onOpenRequest);
+    };
   }, [canUseAi]);
 
   useEffect(() => {

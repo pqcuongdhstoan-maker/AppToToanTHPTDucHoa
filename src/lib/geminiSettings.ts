@@ -1,50 +1,60 @@
-// Gemini API key & model preference — stored ONLY in this browser's localStorage.
-// The key is sent to our server solely on AI exam-generation requests
-// (headers X-Gemini-Api-Key / X-Gemini-Model) and is never persisted server-side.
+// Client-side AI provider settings store (Google Gemini & ShopAIKey).
+// API keys are encrypted and stored strictly SERVER-SIDE per authenticated teacher.
+// This module caches ONLY masked public metadata (hasKey, keyHint, model, active models) in memory
+// and NEVER writes plaintext API keys to localStorage or attaches keys to URLs/headers.
 
-export interface GeminiModelOption {
-  id: string;
-  label: string;
-  description: string;
-  isDefault?: boolean;
-}
+import { apiFetch } from './api';
+import {
+  DEFAULT_AI_PROVIDER,
+  DEFAULT_MODELS_BY_PROVIDER,
+  GEMINI_KEY_URL,
+  getDefaultModelForProvider,
+  isValidAiApiKeyFormat,
+  normalizeAiApiKey,
+  type AiConnectionTestResult,
+  type AiModelsFetchResult,
+  type AiProviderId,
+  type TeacherAiSettingsPublic,
+} from './aiProviders';
 
-// Display order required by AI_INSTRUCTIONS.md
-export const GEMINI_MODELS: GeminiModelOption[] = [
-  {
-    id: 'gemini-3-flash-preview',
-    label: 'Gemini 3 Flash',
-    description: 'Nhanh, tiết kiệm quota (mặc định)',
-    isDefault: true,
-  },
-  {
-    id: 'gemini-3-pro-preview',
-    label: 'Gemini 3 Pro',
-    description: 'Suy luận mạnh, phù hợp đề khó',
-  },
-  {
-    id: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash',
-    description: 'Ổn định, dự phòng khi model mới quá tải',
-  },
-];
-
-export const DEFAULT_GEMINI_MODEL = GEMINI_MODELS[0].id;
-export const GEMINI_KEY_URL = 'https://aistudio.google.com/api-keys';
+export { GEMINI_KEY_URL };
+export const GEMINI_MODELS = DEFAULT_MODELS_BY_PROVIDER.gemini;
+export const DEFAULT_GEMINI_MODEL = getDefaultModelForProvider('gemini');
 
 const LEGACY_KEY_STORAGE = 'gemini_api_key';
 const LEGACY_MODEL_STORAGE = 'gemini_model';
 export const GEMINI_SETTINGS_EVENT = 'gemini-settings-changed';
 
-// Active authenticated user scope in memory (e.g. 'real:owner_admin', 'real:staff_tch_xxx').
-// Never falls back to legacy unscoped keys for non-admin staff teachers!
-let activeUserScope: string | null = null;
+function buildDefaultPublicSettings(): TeacherAiSettingsPublic {
+  return {
+    activeProvider: DEFAULT_AI_PROVIDER,
+    providers: {
+      gemini: {
+        hasKey: false,
+        keyHint: '',
+        model: getDefaultModelForProvider('gemini'),
+        models: DEFAULT_MODELS_BY_PROVIDER.gemini,
+      },
+      shopaikey: {
+        hasKey: false,
+        keyHint: '',
+        model: getDefaultModelForProvider('shopaikey'),
+        models: DEFAULT_MODELS_BY_PROVIDER.shopaikey,
+      },
+    },
+    envFallbackAvailableForGemini: false,
+  };
+}
 
-function safeGet(name: string): string {
-  try {
-    return localStorage.getItem(name) || '';
-  } catch {
-    return '';
+let activeUserScope: string | null = null;
+let scopeGeneration = 0;
+let currentSettings: TeacherAiSettingsPublic = buildDefaultPublicSettings();
+let settingsLoaded = false;
+let loadingPromise: Promise<TeacherAiSettingsPublic | null> | null = null;
+
+function notifyChanged(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(GEMINI_SETTINGS_EVENT));
   }
 }
 
@@ -59,81 +69,207 @@ export function getActiveStorageScope(): string | null {
 
 export function setGeminiSettingsScope(scope: string | null): void {
   activeUserScope = scope ? scope.trim() : null;
-  // One-time safe migration of pre-multitenant browser API key ONLY for primary Admin account
-  // so Admin never loses their saved key while Staff Teachers NEVER inherit Admin's key.
-  if (activeUserScope === 'real:owner_admin' || activeUserScope === 'demo:owner_admin') {
-    try {
-      const legacyKey = localStorage.getItem(LEGACY_KEY_STORAGE);
-      const legacyModel = localStorage.getItem(LEGACY_MODEL_STORAGE);
-      const adminKeyName = `${LEGACY_KEY_STORAGE}::real:owner_admin`;
-      const adminModelName = `${LEGACY_MODEL_STORAGE}::real:owner_admin`;
-      if (legacyKey && !localStorage.getItem(adminKeyName)) {
-        localStorage.setItem(adminKeyName, normalizeGeminiApiKey(legacyKey));
-      }
-      if (legacyModel && !localStorage.getItem(adminModelName)) {
-        localStorage.setItem(adminModelName, legacyModel);
-      }
-      if (legacyKey !== null) localStorage.removeItem(LEGACY_KEY_STORAGE);
-      if (legacyModel !== null) localStorage.removeItem(LEGACY_MODEL_STORAGE);
-    } catch {
-      // ignore storage errors
-    }
-  }
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new Event(GEMINI_SETTINGS_EVENT));
-  }
+  scopeGeneration += 1;
+  currentSettings = buildDefaultPublicSettings();
+  settingsLoaded = false;
+  loadingPromise = null;
+  notifyChanged();
 }
 
 export function normalizeGeminiApiKey(raw: string): string {
-  let k = raw
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .trim();
-  k = k.replace(/^(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY)\s*=\s*/i, '').trim();
-  if ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'"))) {
-    k = k.slice(1, -1).trim();
-  }
-  return k;
-}
-
-export function getGeminiApiKey(): string {
-  const keyName = getScopedStorageKey(LEGACY_KEY_STORAGE);
-  if (!keyName) return '';
-  return normalizeGeminiApiKey(safeGet(keyName));
-}
-
-export function getGeminiModel(): string {
-  const modelName = getScopedStorageKey(LEGACY_MODEL_STORAGE);
-  if (!modelName) return DEFAULT_GEMINI_MODEL;
-  const stored = safeGet(modelName);
-  return GEMINI_MODELS.some((m) => m.id === stored) ? stored : DEFAULT_GEMINI_MODEL;
-}
-
-export function saveGeminiSettings(apiKey: string, model: string): void {
-  const keyName = getScopedStorageKey(LEGACY_KEY_STORAGE);
-  const modelName = getScopedStorageKey(LEGACY_MODEL_STORAGE);
-  if (!keyName || !modelName) return;
-  try {
-    localStorage.setItem(keyName, normalizeGeminiApiKey(apiKey));
-    localStorage.setItem(modelName, model);
-  } catch {
-    // storage unavailable (private mode) — ignore
-  }
-  window.dispatchEvent(new Event(GEMINI_SETTINGS_EVENT));
-}
-
-export function clearGeminiApiKey(): void {
-  const keyName = getScopedStorageKey(LEGACY_KEY_STORAGE);
-  if (!keyName) return;
-  try {
-    localStorage.removeItem(keyName);
-  } catch {
-    // ignore
-  }
-  window.dispatchEvent(new Event(GEMINI_SETTINGS_EVENT));
+  return normalizeAiApiKey(raw);
 }
 
 export function isValidGeminiKeyFormat(key: string): boolean {
-  const cleaned = normalizeGeminiApiKey(key);
-  // Supports both classic AIza... keys and newer Google AQ.... keys (which contain dots)
-  return /^[!-~]{16,}$/.test(cleaned);
+  return isValidAiApiKeyFormat(key);
+}
+
+export function getAiSettingsPublic(): TeacherAiSettingsPublic {
+  return currentSettings;
+}
+
+export function hasLoadedAiSettings(): boolean {
+  return settingsLoaded;
+}
+
+export function getActiveAiProvider(): AiProviderId {
+  return currentSettings.activeProvider || DEFAULT_AI_PROVIDER;
+}
+
+export function getActiveAiModel(provider?: AiProviderId): string {
+  const target = provider || getActiveAiProvider();
+  return currentSettings.providers[target]?.model || getDefaultModelForProvider(target);
+}
+
+export function getGeminiModel(): string {
+  return getActiveAiModel(getActiveAiProvider());
+}
+
+export function hasConfiguredAiKey(provider?: AiProviderId): boolean {
+  const target = provider || getActiveAiProvider();
+  const status = currentSettings.providers[target];
+  if (status?.hasKey) return true;
+  if (target === 'gemini' && currentSettings.envFallbackAvailableForGemini) return true;
+  return false;
+}
+
+/**
+ * Deprecated compatibility shim: plaintext API keys are no longer stored in the browser
+ * or exposed to frontend code. Use hasConfiguredAiKey() to check availability.
+ */
+export function getGeminiApiKey(): string {
+  return hasConfiguredAiKey() ? '__SERVER_VAULT__' : '';
+}
+
+export async function refreshAiSettingsFromServer(
+  force = false,
+): Promise<TeacherAiSettingsPublic | null> {
+  if (!activeUserScope || (!activeUserScope.includes('owner_admin') && !activeUserScope.includes('staff_'))) {
+    return null;
+  }
+  if (!force && settingsLoaded) {
+    return currentSettings;
+  }
+  if (!force && loadingPromise) {
+    return loadingPromise;
+  }
+
+  const capturedGen = scopeGeneration;
+  const p = apiFetch<{ settings: TeacherAiSettingsPublic }>('/api/teacher/ai-settings')
+    .then((res) => {
+      if (capturedGen !== scopeGeneration) return null;
+      if (res?.settings) {
+        currentSettings = res.settings;
+        settingsLoaded = true;
+        notifyChanged();
+      }
+      return currentSettings;
+    })
+    .catch(() => {
+      if (capturedGen === scopeGeneration) {
+        settingsLoaded = true;
+      }
+      return null;
+    })
+    .finally(() => {
+      if (capturedGen === scopeGeneration) {
+        loadingPromise = null;
+      }
+    });
+
+  loadingPromise = p;
+  return p;
+}
+
+export async function saveAiSettingsToServer(payload: {
+  activeProvider: AiProviderId;
+  model: string;
+  apiKey?: string;
+  clearKey?: boolean;
+}): Promise<TeacherAiSettingsPublic> {
+  const capturedGen = scopeGeneration;
+  const res = await apiFetch<{ settings: TeacherAiSettingsPublic }>('/api/teacher/ai-settings', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  if (capturedGen === scopeGeneration && res?.settings) {
+    currentSettings = res.settings;
+    settingsLoaded = true;
+    notifyChanged();
+  }
+  return res.settings;
+}
+
+export async function deleteAiProviderKeyOnServer(
+  provider: AiProviderId,
+): Promise<TeacherAiSettingsPublic> {
+  const capturedGen = scopeGeneration;
+  const res = await apiFetch<{ settings: TeacherAiSettingsPublic }>(
+    `/api/teacher/ai-settings/${encodeURIComponent(provider)}`,
+    { method: 'DELETE' },
+  );
+  if (capturedGen === scopeGeneration && res?.settings) {
+    currentSettings = res.settings;
+    settingsLoaded = true;
+    notifyChanged();
+  }
+  return res.settings;
+}
+
+export async function fetchAiModelsFromServer(
+  provider: AiProviderId,
+  apiKey?: string,
+): Promise<AiModelsFetchResult & { settings?: TeacherAiSettingsPublic }> {
+  const capturedGen = scopeGeneration;
+  const res = await apiFetch<AiModelsFetchResult & { settings?: TeacherAiSettingsPublic }>(
+    '/api/teacher/ai-settings/models',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        provider,
+        ...(apiKey ? { apiKey: normalizeAiApiKey(apiKey) } : {}),
+      }),
+    },
+  );
+  if (capturedGen === scopeGeneration && res?.settings) {
+    currentSettings = res.settings;
+    settingsLoaded = true;
+    notifyChanged();
+  }
+  return res;
+}
+
+export async function testAiConnectionOnServer(payload: {
+  provider: AiProviderId;
+  model: string;
+  apiKey?: string;
+}): Promise<AiConnectionTestResult> {
+  const res = await apiFetch<AiConnectionTestResult>('/api/teacher/ai-settings/test', {
+    method: 'POST',
+    body: JSON.stringify({
+      provider: payload.provider,
+      model: payload.model,
+      ...(payload.apiKey ? { apiKey: normalizeAiApiKey(payload.apiKey) } : {}),
+    }),
+  });
+  // Refresh public masked metadata if we tested the server-saved key
+  if (!payload.apiKey) {
+    void refreshAiSettingsFromServer(true);
+  }
+  return res;
+}
+
+/**
+ * Checks whether an older version of the app left a plaintext Gemini key in this browser's localStorage,
+ * strictly scoped to the currently signed-in teacher (Staff teachers NEVER read Admin's legacy key).
+ */
+export function getLegacyLocalApiKeyForMigration(): string {
+  try {
+    const scopedName = getScopedStorageKey(LEGACY_KEY_STORAGE);
+    if (!scopedName) return '';
+    const scopedVal = localStorage.getItem(scopedName) || '';
+    if (scopedVal) return normalizeAiApiKey(scopedVal);
+    if (activeUserScope === 'real:owner_admin' || activeUserScope === 'demo:owner_admin') {
+      const legacyVal = localStorage.getItem(LEGACY_KEY_STORAGE) || '';
+      if (legacyVal) return normalizeAiApiKey(legacyVal);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return '';
+}
+
+export function clearLegacyLocalApiKey(): void {
+  try {
+    const scopedKey = getScopedStorageKey(LEGACY_KEY_STORAGE);
+    const scopedModel = getScopedStorageKey(LEGACY_MODEL_STORAGE);
+    if (scopedKey) localStorage.removeItem(scopedKey);
+    if (scopedModel) localStorage.removeItem(LEGACY_MODEL_STORAGE);
+    if (activeUserScope === 'real:owner_admin' || activeUserScope === 'demo:owner_admin') {
+      localStorage.removeItem(LEGACY_KEY_STORAGE);
+      localStorage.removeItem(LEGACY_MODEL_STORAGE);
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
