@@ -8,6 +8,7 @@ interface StudentWithClass extends StudentRecord {
   className: string;
   hasStoredStudentPin?: boolean;
   hasStoredParentPin?: boolean;
+  pinChangedByStudent?: boolean;
 }
 
 interface ExportAccountRow {
@@ -27,6 +28,7 @@ interface ExportAccountRow {
   parentLocked: boolean;
   studentPinReset?: boolean;
   parentPinReset?: boolean;
+  pinChangedByStudent?: boolean;
 }
 
 interface ExportAccountsResponse {
@@ -94,7 +96,11 @@ function buildAccountsWorkbookAndDownload(options: {
         header: 'Mật khẩu HS (PIN)',
         width: 20,
         forceText: true,
-        getValue: (r) => r.studentPin || '(Chưa lưu - cần cấp mới)',
+        getValue: (r) =>
+          r.studentPin ||
+          (r.pinChangedByStudent
+            ? '(HS đã tự đổi - GV không xem được)'
+            : '(Chưa lưu - cần cấp mới)'),
       },
     );
   }
@@ -804,6 +810,11 @@ export const StudentsPage: React.FC<StudentsPageProps> = ({ onDataChanged }) => 
                     <td className="py-4 px-5 text-slate-600">{s.parentName || '—'}</td>
                     <td className="py-4 px-5">
                       <div className="font-mono text-xs font-semibold text-slate-800">{s.studentUsername}</div>
+                      {s.pinChangedByStudent && (
+                        <div className="text-[10px] font-semibold text-indigo-600">
+                          HS đã tự đổi mật khẩu
+                        </div>
+                      )}
                       <div className="font-mono text-xs text-slate-500 mt-0.5">PH: {s.parentUsername}</div>
                     </td>
                     <td className="py-4 px-5">

@@ -64,9 +64,13 @@ import {
   canStudentSeeAnswers,
   canStudentSeeScore,
   canStudentSeeSolutions,
+  closeActiveCameraTracking,
   collectStudentAllowedMediaIds,
   computeDashboardStats,
+  computeSectionBreakdown,
   createStoredCredentials,
+  deleteMediaItem,
+  deriveVnSemesterLabel,
   ensureTeacherTenantSpace,
   enterRealWorkspaceContext,
   findStudentOrParentForLogin,
@@ -85,11 +89,13 @@ import {
   loadRealWorkspaceContext,
   OWNER_ADMIN_KEY,
   persistIfReal,
+  purgeExpiredCameraSnapshots,
   resetDemoWorkspace,
   resolveAssignmentExam,
   resolveSessionOwnerKey,
   round2,
   sanitizeExamForStudent,
+  sanitizeSubmissionForStudent,
   saveMediaBatch,
   saveMediaBytes,
   savePdfBytes,
@@ -98,6 +104,8 @@ import {
   validateExamPublishable,
   type TenantDataSlice,
 } from './server/store.ts';
+import { sanitizeUploadedImageMetadata } from './server/imageSanitizer.ts';
+import type { StudentGradeItem, StudentHistoryItem } from './src/types.ts';
 
 interface AuthedRequest extends Request {
   session?: TokenPayload;
@@ -122,6 +130,25 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   if (!payload) {
     res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại.' });
     return;
+  }
+  if (payload.role === 'student' && payload.studentId) {
+    const ownerKey = resolveSessionOwnerKey(payload);
+    const tws = getTenantWorkspace(payload.mode, ownerKey);
+    const stu = tws.students.find((s) => s.id === payload.studentId);
+    if (!stu) {
+      res.status(401).json({ error: 'Tài khoản học sinh không còn tồn tại. Vui lòng đăng nhập lại.' });
+      return;
+    }
+    if (stu.studentLocked) {
+      res.status(403).json({ error: 'Tài khoản học sinh này đang bị giáo viên tạm khóa.' });
+      return;
+    }
+    const currentTv = tws.credentials[stu.id]?.tokenVersion || 0;
+    const tokenTv = payload.tv || 0;
+    if (tokenTv !== currentTv) {
+      res.status(401).json({ error: 'Mật khẩu đã được thay đổi. Vui lòng đăng nhập lại bằng mật khẩu mới.' });
+      return;
+    }
   }
   req.session = payload;
   next();
@@ -553,6 +580,7 @@ export async function createApiApp(): Promise<Express> {
               username: student.studentUsername,
               ownerKey,
               studentId: student.id,
+              tv: cred?.tokenVersion || 0,
             });
             res.json({
               token,
@@ -636,6 +664,7 @@ export async function createApiApp(): Promise<Express> {
         username: primaryStudent.studentUsername,
         ownerKey: OWNER_ADMIN_KEY,
         studentId: primaryStudent.id,
+        tv: demoWs.credentials[primaryStudent.id]?.tokenVersion || 0,
       });
       res.json({
         token,
@@ -1027,6 +1056,7 @@ export async function createApiApp(): Promise<Express> {
         className: ws.classrooms.find((c) => c.id === s.classId)?.name || 'Chưa xếp lớp',
         hasStoredStudentPin: Boolean(decryptPinForTeacher(cred?.studentPinEnc)),
         hasStoredParentPin: Boolean(decryptPinForTeacher(cred?.parentPinEnc)),
+        pinChangedByStudent: Boolean(cred?.studentPinSelfChangedAt),
       };
     });
 
@@ -1373,6 +1403,7 @@ export async function createApiApp(): Promise<Express> {
         parentLocked: Boolean(s.parentLocked),
         studentPinReset,
         parentPinReset,
+        pinChangedByStudent: Boolean(ws.credentials[s.id]?.studentPinSelfChangedAt),
       };
     });
 
@@ -2108,6 +2139,11 @@ export async function createApiApp(): Promise<Express> {
       const ownerKey = resolveSessionOwnerKey(session);
       const tws = getTenantWorkspace(session.mode, ownerKey);
       const mediaId = String(req.params.mediaId || '');
+      // Camera confirmation snapshots MUST NEVER be served from generic media endpoints (single audited endpoint only!)
+      if (mediaId.startsWith('cam_')) {
+        res.status(403).json({ error: 'Ảnh xác nhận camera chỉ được xem qua mục Giám sát của giáo viên được phân quyền.' });
+        return;
+      }
 
       if (session.role === 'teacher') {
         const resolved = resolveActiveTeacher(req, res);
@@ -2162,7 +2198,7 @@ export async function createApiApp(): Promise<Express> {
       const ownerKey = resolveSessionOwnerKey(session);
       const tws = getTenantWorkspace(session.mode, ownerKey);
       const rawIds: string[] = Array.isArray(req.body?.ids)
-        ? req.body.ids.map(String).slice(0, 220)
+        ? req.body.ids.map(String).filter((id: string) => !id.startsWith('cam_')).slice(0, 220)
         : [];
       if (rawIds.length === 0) {
         res.json({ items: {} });
@@ -2895,6 +2931,15 @@ export async function createApiApp(): Promise<Express> {
         ? formatKnttLessonsDisplay(asgGrade, asgLessonIds, exam.topic)
         : exam.topic;
 
+    const rawRetention = Number(body.cameraRetentionDays);
+    const cameraRetentionDays = Number.isFinite(rawRetention)
+      ? Math.max(1, Math.min(365, Math.round(rawRetention)))
+      : 30;
+    const cameraSupportContact =
+      typeof body.cameraSupportContact === 'string' && body.cameraSupportContact.trim()
+        ? body.cameraSupportContact.trim().slice(0, 200)
+        : undefined;
+
     const assignment: Assignment = {
       id: generateId('asg'),
       title: String(body.title || exam.title).trim(),
@@ -2917,6 +2962,11 @@ export async function createApiApp(): Promise<Express> {
       examSnapshot: snapshotExam,
       closedManually: false,
       createdAt: new Date().toISOString(),
+      requireCamera: Boolean(body.requireCamera),
+      cameraRetentionDays,
+      cameraSupportContact,
+      cameraExemptStudentIds: [],
+      cameraExemptionLogs: [],
     };
 
     ws.assignments.unshift(assignment);
@@ -2960,6 +3010,7 @@ export async function createApiApp(): Promise<Express> {
         ? formatKnttLessonsDisplay(nextGrade, nextLessonIds, existing.examTopic)
         : existing.examTopic;
 
+    const rawRetention = body.cameraRetentionDays !== undefined ? Number(body.cameraRetentionDays) : NaN;
     const updated: Assignment = {
       ...existing,
       title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : existing.title,
@@ -2968,6 +3019,15 @@ export async function createApiApp(): Promise<Express> {
       examLessonIds: nextLessonIds,
       examTopic: nextTopic,
       examDifficulty: body.examDifficulty || existing.examDifficulty,
+      // Camera toggle only applies to NEW attempts; pre-existing in-progress attempts preserve their cameraRequired snapshot!
+      requireCamera: body.requireCamera !== undefined ? Boolean(body.requireCamera) : existing.requireCamera,
+      cameraRetentionDays: Number.isFinite(rawRetention)
+        ? Math.max(1, Math.min(365, Math.round(rawRetention)))
+        : existing.cameraRetentionDays,
+      cameraSupportContact:
+        body.cameraSupportContact !== undefined
+          ? (String(body.cameraSupportContact || '').trim().slice(0, 200) || undefined)
+          : existing.cameraSupportContact,
       // Strictly never reopen a closed assignment or alter recipients/submissions/original exam!
       closedManually: existing.closedManually,
     };
@@ -2976,13 +3036,29 @@ export async function createApiApp(): Promise<Express> {
     res.json({ ...updated, examSnapshot: undefined });
   });
 
-  app.get('/api/teacher/assignments/:id/progress', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+  app.get('/api/teacher/assignments/:id/progress', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const asg = ws.assignments.find((a) => a.id === req.params.id);
     if (!asg) {
       res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
       return;
     }
+    const purged = await purgeExpiredCameraSnapshots(req.session!.mode, ownerKey, ws);
+    if (purged > 0) {
+      persistIfReal(req.session!.mode);
+    }
+
+    const toTeacherSubView = (sub: Submission) => ({
+      ...sub,
+      // Never leak raw mediaId directly in bulk progress payload — teacher fetches one-by-one via audited endpoint
+      cameraSnapshotMediaId: undefined,
+      cameraStartRequestId: undefined,
+      hasCameraSnapshot: Boolean(sub.cameraSnapshotMediaId),
+      cameraSnapshotExpired: sub.cameraSnapshotDeletedReason === 'retention_expired',
+      cameraSnapshotDeletedByTeacher: sub.cameraSnapshotDeletedReason === 'teacher_deleted',
+    });
+
+    const exemptSet = new Set(asg.cameraExemptStudentIds || []);
     const exam = resolveAssignmentExam(ws, asg);
     const rows = asg.recipientIds.map((sid) => {
       const stu = ws.students.find((s) => s.id === sid);
@@ -2999,11 +3075,176 @@ export async function createApiApp(): Promise<Express> {
         className: cls?.name || '—',
         status: latest ? latest.status : 'not_started',
         attemptCount: subs.length,
-        submission: latest || null,
+        cameraExemptForAssignment: exemptSet.has(sid),
+        submission: latest ? toTeacherSubView(latest) : null,
+        attempts: subs.map(toTeacherSubView),
       };
     });
 
     res.json({ assignment: asg, exam: exam || null, rows });
+  });
+
+  app.post('/api/teacher/assignments/:id/camera-exemption', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const studentId = String(req.body?.studentId || '').trim();
+    const approved = Boolean(req.body?.approved);
+    const reason = String(req.body?.reason || '').trim().slice(0, 300);
+    if (!studentId || !asg.recipientIds.includes(studentId)) {
+      res.status(404).json({ error: 'Học sinh không thuộc đợt giao bài này.' });
+      return;
+    }
+    const resolved = resolveActiveTeacher(req, res);
+    if (!resolved) return;
+    const nowIso = new Date().toISOString();
+    const current = new Set(asg.cameraExemptStudentIds || []);
+    if (approved) {
+      current.add(studentId);
+    } else {
+      current.delete(studentId);
+    }
+    asg.cameraExemptStudentIds = Array.from(current);
+    asg.cameraExemptionLogs = [
+      ...(asg.cameraExemptionLogs || []),
+      {
+        studentId,
+        approved,
+        reason: reason || undefined,
+        actorUsername: req.session!.username,
+        at: nowIso,
+      },
+    ];
+
+    const actorDisplayName = resolved.isAdmin ? 'Quản trị viên' : (resolved.staff?.displayName || req.session!.username);
+    // Update active in-progress submission if one exists for this student
+    for (const sub of ws.submissions) {
+      if (sub.assignmentId === asg.id && sub.studentId === studentId && sub.status === 'in_progress') {
+        if (approved) {
+          closeActiveCameraTracking(sub, nowIso);
+          sub.cameraExempt = true;
+          sub.cameraStatus = 'exempt';
+        } else if (sub.cameraRequired) {
+          sub.cameraExempt = false;
+          if (sub.cameraStatus === 'exempt') sub.cameraStatus = 'interrupted';
+        }
+        sub.cameraAccessLogs = [
+          ...(sub.cameraAccessLogs || []),
+          {
+            id: generateId('clog'),
+            actorRole: resolved.isAdmin ? 'admin' : 'teacher',
+            actorUsername: req.session!.username,
+            actorDisplayName,
+            action: approved ? 'grant_exemption' : 'revoke_exemption',
+            at: nowIso,
+          },
+        ];
+      }
+    }
+
+    persistIfReal(req.session!.mode);
+    res.json({
+      ok: true,
+      studentId,
+      approved,
+      cameraExemptStudentIds: asg.cameraExemptStudentIds,
+    });
+  });
+
+  app.get('/api/teacher/submissions/:id/camera-snapshot', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const sub = ws.submissions.find((s) => s.id === req.params.id);
+      if (!sub) {
+        res.status(404).json({ error: 'Không tìm thấy lượt làm bài trong phạm vi tài khoản của bạn.' });
+        return;
+      }
+      const purged = await purgeExpiredCameraSnapshots(req.session!.mode, ownerKey, ws);
+      if (purged > 0) {
+        persistIfReal(req.session!.mode);
+      }
+      if (!sub.cameraSnapshotMediaId) {
+        const msg =
+          sub.cameraSnapshotDeletedReason === 'retention_expired'
+            ? 'Ảnh xác nhận đã tự động xóa theo thời hạn lưu trữ.'
+            : sub.cameraSnapshotDeletedReason === 'teacher_deleted'
+              ? 'Ảnh xác nhận đã được giáo viên xóa trước đó.'
+              : 'Lượt làm bài này không có ảnh xác nhận camera.';
+        res.status(404).json({ error: msg });
+        return;
+      }
+      const rec = await loadMediaItem(req.session!.mode, sub.cameraSnapshotMediaId);
+      if (!rec || rec.ownerKey !== ownerKey) {
+        res.status(404).json({ error: 'Không tìm thấy tệp ảnh xác nhận.' });
+        return;
+      }
+
+      const resolved = resolveActiveTeacher(req, res);
+      if (!resolved) return;
+      const nowIso = new Date().toISOString();
+      sub.cameraAccessLogs = [
+        ...(sub.cameraAccessLogs || []),
+        {
+          id: generateId('clog'),
+          actorRole: resolved.isAdmin ? 'admin' : 'teacher',
+          actorUsername: req.session!.username,
+          actorDisplayName: resolved.isAdmin ? 'Quản trị viên' : (resolved.staff?.displayName || req.session!.username),
+          action: 'view_snapshot',
+          at: nowIso,
+        },
+      ];
+      persistIfReal(req.session!.mode);
+
+      res.setHeader('Content-Type', rec.mimeType);
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
+      res.send(rec.buffer);
+    } catch (err) {
+      console.error('Camera snapshot delivery error:', err);
+      res.status(500).json({ error: 'Không thể tải ảnh xác nhận lúc này.' });
+    }
+  });
+
+  app.delete('/api/teacher/submissions/:id/camera-snapshot', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const sub = ws.submissions.find((s) => s.id === req.params.id);
+      if (!sub) {
+        res.status(404).json({ error: 'Không tìm thấy lượt làm bài trong phạm vi tài khoản của bạn.' });
+        return;
+      }
+      const resolved = resolveActiveTeacher(req, res);
+      if (!resolved) return;
+      const mediaId = sub.cameraSnapshotMediaId;
+      if (mediaId) {
+        await deleteMediaItem(req.session!.mode, mediaId, ownerKey);
+      }
+      const nowIso = new Date().toISOString();
+      sub.cameraSnapshotMediaId = undefined;
+      sub.cameraSnapshotDeletedAt = nowIso;
+      sub.cameraSnapshotDeletedReason = 'teacher_deleted';
+      sub.cameraAccessLogs = [
+        ...(sub.cameraAccessLogs || []),
+        {
+          id: generateId('clog'),
+          actorRole: resolved.isAdmin ? 'admin' : 'teacher',
+          actorUsername: req.session!.username,
+          actorDisplayName: resolved.isAdmin ? 'Quản trị viên' : (resolved.staff?.displayName || req.session!.username),
+          action: 'delete_snapshot',
+          at: nowIso,
+        },
+      ];
+      persistIfReal(req.session!.mode);
+      res.json({ ok: true, deletedAt: nowIso });
+    } catch (err) {
+      console.error('Camera snapshot delete error:', err);
+      res.status(500).json({ error: 'Không thể xóa ảnh xác nhận lúc này.' });
+    }
   });
 
   app.post('/api/teacher/assignments/:id/close', requirePerm('assignments'), (req: AuthedRequest, res) => {
@@ -3023,6 +3264,7 @@ export async function createApiApp(): Promise<Express> {
         sub.status = 'submitted';
         sub.submittedAt = now;
         sub.submitReason = 'teacher_closed';
+        closeActiveCameraTracking(sub, now);
         if (exam) {
           const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
           sub.autoScore = graded.autoScore;
@@ -3479,6 +3721,99 @@ export async function createApiApp(): Promise<Express> {
   // =========================================================================
   // STUDENT ROUTES (Strictly isolated to req.session.ownerKey + req.session.studentId)
   // =========================================================================
+  app.post('/api/student/change-password', requireRole('student'), (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
+    const sid = req.session!.studentId!;
+    const stu = ws.students.find((s) => s.id === sid);
+    if (!stu) {
+      res.status(404).json({ error: 'Không tìm thấy hồ sơ học sinh.' });
+      return;
+    }
+    if (stu.studentLocked) {
+      res.status(403).json({ error: 'Tài khoản đang bị tạm khóa, không thể đổi mật khẩu.' });
+      return;
+    }
+
+    // Block changing password mid-exam so active attempts are never disrupted
+    const nowMs = Date.now();
+    const hasActiveAttempt = ws.submissions.some((sub) => {
+      if (sub.studentId !== sid || sub.status !== 'in_progress') return false;
+      const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
+      if (asg?.closedManually) return false;
+      return nowMs < new Date(sub.deadlineAt).getTime();
+    });
+    if (hasActiveAttempt) {
+      res.status(409).json({
+        error: 'Em đang có bài làm chưa nộp. Vui lòng hoàn thành và nộp bài trước khi đổi mật khẩu.',
+      });
+      return;
+    }
+
+    const rateKey = `pwchange:${req.session!.mode}:${ownerKey}:${sid}`;
+    const rate = checkLoginRateLimit(rateKey);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Em đã thử sai quá nhiều lần. Vui lòng đợi ${rate.retryAfterSec} giây rồi thử lại.`,
+      });
+      return;
+    }
+
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+
+    if (!currentPassword || !newPassword || !confirmPassword) {
+      res.status(400).json({ error: 'Vui lòng nhập đầy đủ cả 3 ô mật khẩu.' });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      res.status(400).json({ error: 'Mật khẩu mới và ô nhập lại không khớp.' });
+      return;
+    }
+    if (newPassword.trim().length < 6 || newPassword.length > 32) {
+      res.status(400).json({ error: 'Mật khẩu mới phải dài từ 6 đến 32 ký tự và không chỉ chứa khoảng trắng.' });
+      return;
+    }
+    if (newPassword !== newPassword.trim()) {
+      res.status(400).json({ error: 'Mật khẩu mới không được bắt đầu hoặc kết thúc bằng khoảng trắng.' });
+      return;
+    }
+    if (newPassword === currentPassword) {
+      res.status(400).json({ error: 'Mật khẩu mới phải khác mật khẩu hiện tại.' });
+      return;
+    }
+
+    const cred = ws.credentials[sid];
+    if (!cred || !verifySecret(currentPassword, cred.studentHash)) {
+      recordFailedLogin(rateKey);
+      res.status(400).json({ error: 'Mật khẩu hiện tại không chính xác.' });
+      return;
+    }
+
+    clearFailedLogin(rateKey);
+    // Store ONLY salted scrypt hash; DELETE encrypted teacher-visible PIN so teacher can NEVER read student's new password!
+    ws.credentials[sid] = {
+      ...cred,
+      studentHash: hashSecret(newPassword),
+      studentPinEnc: undefined,
+      studentPinSelfChangedAt: new Date().toISOString(),
+      tokenVersion: (cred.tokenVersion || 0) + 1,
+    };
+
+    const rawToken = extractBearer(req);
+    if (rawToken) {
+      revokeSessionToken(rawToken);
+    }
+
+    persistIfReal(req.session!.mode);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      requireRelogin: true,
+      message: 'Đổi mật khẩu thành công. Em vui lòng đăng nhập lại bằng mật khẩu mới.',
+    });
+  });
+
   app.get('/api/student/assignments', requireRole('student'), (req: AuthedRequest, res) => {
     const { tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
@@ -3495,9 +3830,11 @@ export async function createApiApp(): Promise<Express> {
         // Auto-close any expired in_progress submission
         for (const sub of mySubs) {
           if (sub.status === 'in_progress' && (nowMs >= new Date(sub.deadlineAt).getTime() || asg.closedManually)) {
+            const nowIso = new Date().toISOString();
             sub.status = 'submitted';
-            sub.submittedAt = new Date().toISOString();
+            sub.submittedAt = nowIso;
             sub.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
+            closeActiveCameraTracking(sub, nowIso);
             if (exam) {
               const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
               sub.autoScore = graded.autoScore;
@@ -3517,6 +3854,10 @@ export async function createApiApp(): Promise<Express> {
           !asg.closedManually &&
           nowMs >= new Date(asg.openAt).getTime() &&
           nowMs <= new Date(asg.closeAt).getTime();
+        const isExemptForAsg = Boolean((asg.cameraExemptStudentIds || []).includes(sid));
+        const activeNeedsCamera = activeAttempt
+          ? Boolean(activeAttempt.cameraRequired && !activeAttempt.cameraExempt && !isExemptForAsg)
+          : false;
 
         return {
           id: asg.id,
@@ -3534,9 +3875,15 @@ export async function createApiApp(): Promise<Express> {
           attemptsRemaining,
           isOpen,
           closedManually: asg.closedManually,
+          requireCamera: Boolean(asg.requireCamera),
+          cameraExempt: isExemptForAsg,
+          cameraRetentionDays: asg.cameraRetentionDays || 30,
+          cameraSupportContact: asg.cameraSupportContact || '',
           activeSubmissionId: activeAttempt?.id || null,
           activeStartedAt: activeAttempt?.startedAt || null,
           activeDeadlineAt: activeAttempt?.deadlineAt || null,
+          activeCameraRequired: activeNeedsCamera,
+          activeHasSnapshot: Boolean(activeAttempt?.cameraSnapshotMediaId),
           latestSubmission: latestSubmitted
             ? {
                 id: latestSubmitted.id,
@@ -3569,93 +3916,473 @@ export async function createApiApp(): Promise<Express> {
     res.json({ assignments: myAssignments, serverTime: new Date().toISOString() });
   });
 
-  app.post('/api/student/assignments/:id/start', requireRole('student'), (req: AuthedRequest, res) => {
+  app.get('/api/student/history', requireRole('student'), (req: AuthedRequest, res) => {
     const { tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
-    const asg = ws.assignments.find((a) => a.id === req.params.id && a.recipientIds.includes(sid));
-    if (!asg) {
-      res.status(403).json({ error: 'Bạn không được giao bài tập này.' });
-      return;
-    }
-    const exam = resolveAssignmentExam(ws, asg);
-    if (!exam) {
-      res.status(404).json({ error: 'Đề bài không còn tồn tại.' });
-      return;
-    }
-
+    const stu = ws.students.find((s) => s.id === sid);
+    const cls = stu ? ws.classrooms.find((c) => c.id === stu.classId) : undefined;
     const nowMs = Date.now();
-    const mySubs = ws.submissions.filter((s) => s.assignmentId === asg.id && s.studentId === sid);
+    let mutated = false;
 
-    // Resume existing in-progress attempt if valid
-    const existingActive = mySubs.find((s) => s.status === 'in_progress');
-    if (existingActive) {
-      if (nowMs >= new Date(existingActive.deadlineAt).getTime() || asg.closedManually) {
-        existingActive.status = 'submitted';
-        existingActive.submittedAt = new Date().toISOString();
-        existingActive.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
-        const graded = gradeSubmission(exam, existingActive.answers, existingActive.essayScore, existingActive.essayQuestionScores);
-        existingActive.autoScore = graded.autoScore;
-        existingActive.totalScore = graded.totalScore;
-        existingActive.pendingEssayGrading = graded.pendingEssayGrading;
-        existingActive.questionScores = graded.questionScores;
-        persistIfReal(req.session!.mode);
-        res.status(409).json({ error: 'Lượt làm bài trước đã hết giờ và được hệ thống tự động nộp.', expired: true });
-        return;
+    const mySubs = ws.submissions
+      .filter((s) => s.studentId === sid)
+      .sort((a, b) => {
+        const ta = new Date(a.submittedAt || a.startedAt || 0).getTime();
+        const tb = new Date(b.submittedAt || b.startedAt || 0).getTime();
+        return tb - ta || b.attemptNumber - a.attemptNumber;
+      });
+
+    const items: StudentHistoryItem[] = [];
+    for (const sub of mySubs) {
+      const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
+      const exam = resolveAssignmentExam(ws, asg) || ws.exams.find((e) => e.id === sub.examId);
+
+      // Auto-close expired in_progress submission safely
+      if (sub.status === 'in_progress' && asg && (nowMs >= new Date(sub.deadlineAt).getTime() || asg.closedManually)) {
+        const nowIso = new Date().toISOString();
+        sub.status = 'submitted';
+        sub.submittedAt = nowIso;
+        sub.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
+        closeActiveCameraTracking(sub, nowIso);
+        if (exam) {
+          const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
+          sub.autoScore = graded.autoScore;
+          sub.totalScore = graded.totalScore;
+          sub.pendingEssayGrading = graded.pendingEssayGrading;
+          sub.questionScores = graded.questionScores;
+        }
+        mutated = true;
       }
-      res.json({
-        submission: existingActive,
-        exam: sanitizeExamForStudent(exam, false, false),
-        assignment: { ...asg, examSnapshot: undefined },
-        serverTime: new Date().toISOString(),
+
+      const assignmentClosed = Boolean(
+        !asg || asg.closedManually || nowMs > new Date(asg.closeAt).getTime(),
+      );
+      const canContinue = Boolean(
+        sub.status === 'in_progress' &&
+        asg &&
+        !asg.closedManually &&
+        nowMs < new Date(sub.deadlineAt).getTime() &&
+        asg.recipientIds.includes(sid),
+      );
+      const showScore = asg ? canStudentSeeScore(asg, sub) : false;
+      const showAns = asg ? canStudentSeeAnswers(asg, sub) : false;
+      const showSol = asg ? canStudentSeeSolutions(asg, sub) : false;
+      const pendingEssay = Boolean(sub.pendingEssayGrading);
+      const isAuto =
+        sub.status === 'submitted' &&
+        (sub.submitReason === 'timeout' || sub.submitReason === 'tab_switch' || sub.submitReason === 'teacher_closed');
+
+      let statusCode: StudentHistoryItem['statusCode'] = 'submitted';
+      let statusLabel = 'Đã nộp';
+      if (sub.status === 'in_progress') {
+        statusCode = 'in_progress';
+        statusLabel = 'Đang làm';
+      } else if (pendingEssay) {
+        statusCode = 'pending_essay';
+        statusLabel = 'Chờ chấm';
+      } else if (!showScore) {
+        statusCode = 'unpublished';
+        statusLabel = 'Chưa công bố';
+      } else if (isAuto) {
+        statusCode = 'auto_submitted';
+        statusLabel = 'Tự động nộp';
+      } else if (typeof sub.totalScore === 'number') {
+        statusCode = 'graded';
+        statusLabel = 'Đã chấm';
+      }
+
+      const startedAt = sub.startedAt || null;
+      const submittedAt = sub.submittedAt || null;
+      const timeSpentSeconds =
+        startedAt && submittedAt && Number.isFinite(new Date(startedAt).getTime()) && Number.isFinite(new Date(submittedAt).getTime())
+          ? Math.max(0, Math.round((new Date(submittedAt).getTime() - new Date(startedAt).getTime()) / 1000))
+          : null;
+
+      items.push({
+        submissionId: sub.id,
+        assignmentId: sub.assignmentId,
+        assignmentTitle: asg?.title || exam?.title || 'Đợt giao bài đã xóa',
+        examTitle: exam?.title || asg?.title || 'Chưa có dữ liệu',
+        category: asg?.examCategory || exam?.category || '',
+        className: cls?.name || '',
+        semester: deriveVnSemesterLabel(submittedAt || startedAt || asg?.openAt),
+        attemptNumber: sub.attemptNumber || 1,
+        status: sub.status,
+        statusCode,
+        statusLabel,
+        startedAt,
+        submittedAt,
+        timeSpentSeconds,
+        durationMinutes: asg?.durationMinutes ?? exam?.durationMinutes ?? null,
+        submitReason: sub.submitReason || null,
+        assignmentClosed,
+        canContinue,
+        canSeeScore: showScore,
+        canSeeAnswers: showAns,
+        canSeeSolutions: showSol,
+        pendingEssayGrading: pendingEssay,
+        cameraRequired: Boolean(sub.cameraRequired),
+        cameraExempt: Boolean(sub.cameraExempt),
+      });
+    }
+
+    if (mutated) {
+      persistIfReal(req.session!.mode);
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ items, serverTime: new Date().toISOString() });
+  });
+
+  app.get('/api/student/grades', requireRole('student'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const sid = req.session!.studentId!;
+    const stu = ws.students.find((s) => s.id === sid);
+    const cls = stu ? ws.classrooms.find((c) => c.id === stu.classId) : undefined;
+
+    const mySubmitted = ws.submissions
+      .filter((s) => s.studentId === sid && s.status === 'submitted')
+      .sort((a, b) => {
+        const ta = new Date(a.submittedAt || a.startedAt || 0).getTime();
+        const tb = new Date(b.submittedAt || b.startedAt || 0).getTime();
+        return tb - ta || b.attemptNumber - a.attemptNumber;
+      });
+
+    const items: StudentGradeItem[] = mySubmitted.map((sub) => {
+      const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
+      const exam = resolveAssignmentExam(ws, asg) || ws.exams.find((e) => e.id === sub.examId);
+      const showScore = asg ? canStudentSeeScore(asg, sub) : false;
+      const showAns = asg ? canStudentSeeAnswers(asg, sub) : false;
+      const showSol = asg ? canStudentSeeSolutions(asg, sub) : false;
+      const pendingEssay = Boolean(sub.pendingEssayGrading);
+
+      let statusCode: StudentGradeItem['statusCode'] = 'unpublished';
+      let statusLabel = 'Chưa công bố';
+      if (pendingEssay) {
+        statusCode = 'pending_essay';
+        statusLabel = 'Chờ chấm';
+      } else if (showScore) {
+        statusCode = 'graded';
+        statusLabel = 'Đã chấm';
+      }
+
+      const item: StudentGradeItem = {
+        submissionId: sub.id,
+        assignmentId: sub.assignmentId,
+        assignmentTitle: asg?.title || exam?.title || 'Đợt giao bài đã xóa',
+        examTitle: exam?.title || asg?.title || 'Chưa có dữ liệu',
+        category: asg?.examCategory || exam?.category || '',
+        className: cls?.name || '',
+        semester: deriveVnSemesterLabel(sub.submittedAt || sub.startedAt || asg?.openAt),
+        attemptNumber: sub.attemptNumber || 1,
+        submittedAt: sub.submittedAt || null,
+        maxScore: sub.maxScore || 10,
+        canSeeScore: showScore,
+        canSeeAnswers: showAns,
+        canSeeSolutions: showSol,
+        pendingEssayGrading: pendingEssay,
+        statusCode,
+        statusLabel,
+      };
+
+      // Strictly OMIT all hidden score/feedback/breakdown fields from JSON payload when !showScore!
+      if (showScore) {
+        item.score = pendingEssay ? null : (typeof sub.totalScore === 'number' ? sub.totalScore : null);
+        item.autoScore = typeof sub.autoScore === 'number' ? sub.autoScore : null;
+        item.essayScore = typeof sub.essayScore === 'number' ? sub.essayScore : null;
+        item.teacherFeedback = sub.teacherFeedback || '';
+        const sections = computeSectionBreakdown(exam, sub);
+        if (sections) {
+          item.sectionScores = sections;
+        }
+      }
+
+      return item;
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ items, serverTime: new Date().toISOString() });
+  });
+
+  // Serialize concurrent /start requests per student+assignment to prevent duplicate camera snapshots/attempts
+  const activeStartLocks = new Set<string>();
+
+  app.post('/api/student/assignments/:id/start', requireRole('student'), async (req: AuthedRequest, res) => {
+    const startLockKey = `${req.session!.mode}:${resolveSessionOwnerKey(req.session!)}:${req.params.id}:${req.session!.studentId!}`;
+    if (activeStartLocks.has(startLockKey)) {
+      res.status(409).json({
+        error: 'Hệ thống đang xử lý yêu cầu bắt đầu trước đó. Em vui lòng chờ giây lát, không bấm lặp lại.',
+        busy: true,
       });
       return;
     }
+    activeStartLocks.add(startLockKey);
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const sid = req.session!.studentId!;
+      const asg = ws.assignments.find((a) => a.id === req.params.id && a.recipientIds.includes(sid));
+      if (!asg) {
+        res.status(403).json({ error: 'Bạn không được giao bài tập này.' });
+        return;
+      }
+      const exam = resolveAssignmentExam(ws, asg);
+      if (!exam) {
+        res.status(404).json({ error: 'Đề bài không còn tồn tại.' });
+        return;
+      }
 
-    if (asg.closedManually || nowMs > new Date(asg.closeAt).getTime()) {
-      res.status(400).json({ error: 'Đợt giao bài này đã đóng.' });
+      const body = req.body || {};
+      const requestId = typeof body.requestId === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(body.requestId)
+        ? body.requestId
+        : '';
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const mySubs = ws.submissions.filter((s) => s.assignmentId === asg.id && s.studentId === sid);
+      const isExemptForAsg = Boolean((asg.cameraExemptStudentIds || []).includes(sid));
+
+      // Idempotency check: duplicate click or network retry with same requestId returns exact same attempt (NO duplicate image/attempt!)
+      if (requestId) {
+        const matchedReqSub = mySubs.find((s) => s.cameraStartRequestId === requestId);
+        if (matchedReqSub && matchedReqSub.status === 'in_progress') {
+          res.json({
+            submission: sanitizeSubmissionForStudent(matchedReqSub, false),
+            exam: sanitizeExamForStudent(exam, false, false),
+            assignment: { ...asg, examSnapshot: undefined, cameraExemptionLogs: undefined },
+            serverTime: nowIso,
+            idempotentHit: true,
+          });
+          return;
+        }
+      }
+
+      // Resume existing in-progress attempt if valid (NEVER retroactively require camera for legacy pre-camera attempts!)
+      const existingActive = mySubs.find((s) => s.status === 'in_progress');
+      if (existingActive) {
+        if (nowMs >= new Date(existingActive.deadlineAt).getTime() || asg.closedManually) {
+          existingActive.status = 'submitted';
+          existingActive.submittedAt = nowIso;
+          existingActive.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
+          closeActiveCameraTracking(existingActive, nowIso);
+          const graded = gradeSubmission(exam, existingActive.answers, existingActive.essayScore, existingActive.essayQuestionScores);
+          existingActive.autoScore = graded.autoScore;
+          existingActive.totalScore = graded.totalScore;
+          existingActive.pendingEssayGrading = graded.pendingEssayGrading;
+          existingActive.questionScores = graded.questionScores;
+          persistIfReal(req.session!.mode);
+          res.status(409).json({ error: 'Lượt làm bài trước đã hết giờ và được hệ thống tự động nộp.', expired: true });
+          return;
+        }
+        // If this active attempt genuinely required camera and isn't exempted, verify client has live camera ready
+        if (existingActive.cameraRequired && !existingActive.cameraExempt && !isExemptForAsg) {
+          if (body.cameraLiveConfirmed !== true) {
+            res.status(428).json({
+              error: 'Lượt làm bài này yêu cầu bật lại camera trước khi tiếp tục. Không cần chụp lại ảnh xác nhận.',
+              requireCameraResume: true,
+              hasSnapshot: Boolean(existingActive.cameraSnapshotMediaId),
+            });
+            return;
+          }
+          existingActive.cameraStatus = 'active';
+          existingActive.cameraLastHeartbeatAt = nowIso;
+          if (Array.isArray(existingActive.cameraInterruptions)) {
+            for (const intr of existingActive.cameraInterruptions) {
+              if (!intr.endedAt) {
+                intr.endedAt = nowIso;
+                intr.durationSeconds = Math.max(0, Math.round((nowMs - new Date(intr.startedAt).getTime()) / 1000));
+              }
+            }
+          }
+          persistIfReal(req.session!.mode);
+        }
+        res.json({
+          submission: sanitizeSubmissionForStudent(existingActive, false),
+          exam: sanitizeExamForStudent(exam, false, false),
+          assignment: { ...asg, examSnapshot: undefined, cameraExemptionLogs: undefined },
+          serverTime: nowIso,
+        });
+        return;
+      }
+
+      if (asg.closedManually || nowMs > new Date(asg.closeAt).getTime()) {
+        res.status(400).json({ error: 'Đợt giao bài này đã đóng.' });
+        return;
+      }
+      if (nowMs < new Date(asg.openAt).getTime()) {
+        res.status(400).json({ error: 'Chưa đến giờ mở bài.' });
+        return;
+      }
+      const submittedCount = mySubs.filter((s) => s.status === 'submitted').length;
+      if (submittedCount >= asg.maxAttempts) {
+        res.status(400).json({ error: 'Bạn đã hết lượt làm bài cho đợt giao này.' });
+        return;
+      }
+
+      const requiresCamera = Boolean(asg.requireCamera && !isExemptForAsg);
+      let cameraSnapshotMediaId: string | undefined;
+      let cameraSnapshotCapturedAt: string | undefined;
+      let cameraSnapshotExpiresAt: string | undefined;
+      let cameraConsentAcceptedAt: string | undefined;
+
+      if (requiresCamera) {
+        if (body.cameraConsentAccepted !== true) {
+          res.status(400).json({
+            error: 'Em cần đọc thông báo quyền riêng tư và xác nhận đồng ý trước khi bắt đầu bài kiểm tra có giám sát camera.',
+            requireCameraConsent: true,
+          });
+          return;
+        }
+        const rawDataUrl = typeof body.cameraSnapshotBase64 === 'string' ? body.cameraSnapshotBase64.trim() : '';
+        if (!rawDataUrl) {
+          res.status(400).json({
+            error: 'Chưa nhận được ảnh xác nhận camera đầu bài. Em vui lòng kiểm tra camera và thử lại.',
+            requireCameraSnapshot: true,
+          });
+          return;
+        }
+        const b64Part = rawDataUrl.includes(',') ? rawDataUrl.split(',')[1] : rawDataUrl;
+        const rawBuf = Buffer.from(b64Part, 'base64');
+        const cleaned = sanitizeUploadedImageMetadata(rawBuf, 2 * 1024 * 1024);
+        if (!cleaned) {
+          res.status(400).json({
+            error: 'Ảnh xác nhận không hợp lệ hoặc vượt quá dung lượng 2MB (chỉ hỗ trợ JPEG, PNG, WEBP).',
+          });
+          return;
+        }
+        const mediaId = generateId('cam');
+        const saved = await saveMediaBytes(
+          req.session!.mode,
+          mediaId,
+          cleaned.mimeType,
+          `xac-nhan.${cleaned.ext}`,
+          cleaned.buffer,
+          ownerKey,
+        );
+        if (!saved) {
+          res.status(500).json({ error: 'Không thể lưu ảnh xác nhận lúc này. Vui lòng thử lại.' });
+          return;
+        }
+        const retentionDays = Math.max(1, Math.min(365, asg.cameraRetentionDays || 30));
+        cameraSnapshotMediaId = mediaId;
+        cameraSnapshotCapturedAt = nowIso;
+        cameraSnapshotExpiresAt = new Date(nowMs + retentionDays * 24 * 60 * 60 * 1000).toISOString();
+        cameraConsentAcceptedAt = nowIso;
+      }
+
+      // Server-authoritative deadline = min(now + durationMinutes, assignment.closeAt)
+      const durationDeadline = nowMs + asg.durationMinutes * 60 * 1000;
+      const closeDeadline = new Date(asg.closeAt).getTime();
+      const finalDeadlineMs = Math.min(durationDeadline, closeDeadline);
+
+      const sub: Submission = {
+        id: generateId('sub'),
+        assignmentId: asg.id,
+        examId: exam.id,
+        studentId: sid,
+        attemptNumber: submittedCount + 1,
+        status: 'in_progress',
+        startedAt: nowIso,
+        deadlineAt: new Date(finalDeadlineMs).toISOString(),
+        answers: {},
+        flaggedQuestionIds: [],
+        autoScore: 0,
+        essayScore: null,
+        totalScore: null,
+        maxScore: exam.maxScore || 10,
+        publishedToParent: false,
+        cameraRequired: Boolean(asg.requireCamera),
+        cameraExempt: Boolean(asg.requireCamera && isExemptForAsg),
+        cameraSnapshotMediaId,
+        cameraSnapshotCapturedAt,
+        cameraSnapshotExpiresAt,
+        cameraStartRequestId: requestId || undefined,
+        cameraConsentAcceptedAt,
+        cameraStatus: asg.requireCamera ? (isExemptForAsg ? 'exempt' : 'active') : 'legacy',
+        cameraLastHeartbeatAt: asg.requireCamera ? nowIso : undefined,
+        cameraInterruptions: asg.requireCamera ? [] : undefined,
+        cameraAccessLogs: asg.requireCamera ? [] : undefined,
+      };
+
+      ws.submissions.push(sub);
+      persistIfReal(req.session!.mode);
+
+      res.status(201).json({
+        submission: sanitizeSubmissionForStudent(sub, false),
+        exam: sanitizeExamForStudent(exam, false, false),
+        assignment: { ...asg, examSnapshot: undefined, cameraExemptionLogs: undefined },
+        serverTime: nowIso,
+      });
+    } catch (err) {
+      console.error('Start assignment error:', err);
+      res.status(500).json({ error: 'Không thể bắt đầu làm bài lúc này. Vui lòng thử lại.' });
+    } finally {
+      activeStartLocks.delete(startLockKey);
+    }
+  });
+
+  app.post('/api/student/submissions/:id/camera-heartbeat', requireRole('student'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const sid = req.session!.studentId!;
+    const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
+    if (!sub) {
+      res.status(403).json({ error: 'Không tìm thấy lượt làm bài hợp lệ.' });
       return;
     }
-    if (nowMs < new Date(asg.openAt).getTime()) {
-      res.status(400).json({ error: 'Chưa đến giờ mở bài.' });
+    if (sub.status === 'submitted') {
+      res.json({ ok: true, ended: true });
       return;
     }
-    const submittedCount = mySubs.filter((s) => s.status === 'submitted').length;
-    if (submittedCount >= asg.maxAttempts) {
-      res.status(400).json({ error: 'Bạn đã hết lượt làm bài cho đợt giao này.' });
+    if (!sub.cameraRequired || sub.cameraExempt) {
+      res.json({ ok: true, exempt: true });
       return;
     }
 
-    // Server-authoritative deadline = min(now + durationMinutes, assignment.closeAt)
-    const durationDeadline = nowMs + asg.durationMinutes * 60 * 1000;
-    const closeDeadline = new Date(asg.closeAt).getTime();
-    const finalDeadlineMs = Math.min(durationDeadline, closeDeadline);
+    const allowedStatuses = new Set(['active', 'reconnecting', 'interrupted', 'network_offline', 'tab_hidden', 'unknown']);
+    const rawStatus = String(req.body?.status || 'active');
+    const nextStatus = allowedStatuses.has(rawStatus)
+      ? (rawStatus as 'active' | 'reconnecting' | 'interrupted' | 'network_offline' | 'tab_hidden' | 'unknown')
+      : 'unknown';
+    const rawKind = String(req.body?.kind || 'camera_lost');
+    const kind = ['camera_lost', 'network_offline', 'tab_hidden', 'unknown'].includes(rawKind)
+      ? (rawKind as 'camera_lost' | 'network_offline' | 'tab_hidden' | 'unknown')
+      : 'camera_lost';
+    const reason = String(req.body?.reason || '').trim().slice(0, 180) ||
+      (nextStatus === 'interrupted' ? 'Camera mất tín hiệu hình ảnh' :
+        nextStatus === 'network_offline' ? 'Mất kết nối mạng' :
+          nextStatus === 'tab_hidden' ? 'Trình duyệt tạm ngưng nền' : 'Đang kiểm tra tín hiệu');
 
-    const sub: Submission = {
-      id: generateId('sub'),
-      assignmentId: asg.id,
-      examId: exam.id,
-      studentId: sid,
-      attemptNumber: submittedCount + 1,
-      status: 'in_progress',
-      startedAt: new Date(nowMs).toISOString(),
-      deadlineAt: new Date(finalDeadlineMs).toISOString(),
-      answers: {},
-      flaggedQuestionIds: [],
-      autoScore: 0,
-      essayScore: null,
-      totalScore: null,
-      maxScore: exam.maxScore || 10,
-      publishedToParent: false,
-    };
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    sub.cameraInterruptions = Array.isArray(sub.cameraInterruptions) ? sub.cameraInterruptions : [];
 
-    ws.submissions.push(sub);
+    if (nextStatus === 'active') {
+      for (const intr of sub.cameraInterruptions) {
+        if (!intr.endedAt) {
+          intr.endedAt = nowIso;
+          const sMs = new Date(intr.startedAt).getTime();
+          intr.durationSeconds = Number.isFinite(sMs) ? Math.max(0, Math.round((nowMs - sMs) / 1000)) : 0;
+        }
+      }
+    } else if (nextStatus === 'interrupted' || nextStatus === 'network_offline' || nextStatus === 'tab_hidden') {
+      const openIntr = sub.cameraInterruptions.find((intr) => !intr.endedAt);
+      if (!openIntr) {
+        sub.cameraInterruptions.push({
+          id: generateId('cint'),
+          startedAt: nowIso,
+          reason,
+          kind,
+        });
+      }
+    }
+
+    sub.cameraStatus = nextStatus;
+    sub.cameraLastHeartbeatAt = nowIso;
     persistIfReal(req.session!.mode);
 
-    res.status(201).json({
-      submission: sub,
-      exam: sanitizeExamForStudent(exam, false, false),
-      assignment: { ...asg, examSnapshot: undefined },
-      serverTime: new Date().toISOString(),
+    res.json({
+      ok: true,
+      cameraStatus: sub.cameraStatus,
+      interruptionCount: sub.cameraInterruptions.length,
+      serverTime: nowIso,
     });
   });
 
@@ -3676,9 +4403,11 @@ export async function createApiApp(): Promise<Express> {
     const nowMs = Date.now();
 
     if (nowMs > new Date(sub.deadlineAt).getTime() + 3000 || asg?.closedManually) {
+      const nowIso = new Date().toISOString();
       sub.status = 'submitted';
-      sub.submittedAt = new Date().toISOString();
+      sub.submittedAt = nowIso;
       sub.submitReason = asg?.closedManually ? 'teacher_closed' : 'timeout';
+      closeActiveCameraTracking(sub, nowIso);
       if (exam) {
         const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
         sub.autoScore = graded.autoScore;
@@ -3689,6 +4418,24 @@ export async function createApiApp(): Promise<Express> {
       persistIfReal(req.session!.mode);
       res.status(409).json({ error: 'Đã hết thời gian làm bài. Hệ thống đã tự động nộp bài.', autoSubmitted: true });
       return;
+    }
+
+    // Server-side enforcement: block saving new edits while camera is genuinely interrupted (allow 1 brief pre-lock flush!)
+    if (sub.cameraRequired && !sub.cameraExempt && sub.cameraStatus === 'interrupted') {
+      const allowPreLockFlush =
+        req.body?.cameraPreLockFlush === true &&
+        (() => {
+          const openIntr = (sub.cameraInterruptions || []).find((i) => !i.endedAt);
+          if (!openIntr) return false;
+          return nowMs - new Date(openIntr.startedAt).getTime() <= 5000;
+        })();
+      if (!allowPreLockFlush) {
+        res.status(423).json({
+          error: 'Camera đang bị gián đoạn. Em vui lòng kết nối lại camera để tiếp tục làm bài (đáp án đã lưu vẫn được giữ nguyên).',
+          cameraLocked: true,
+        });
+        return;
+      }
     }
 
     if (req.body?.answers && typeof req.body.answers === 'object') {
@@ -3720,15 +4467,12 @@ export async function createApiApp(): Promise<Express> {
       const showSol = canStudentSeeSolutions(asg, sub);
       res.json({
         alreadySubmitted: true,
-        submission: {
-          ...sub,
-          totalScore: showScore ? sub.totalScore : null,
-          autoScore: showScore ? sub.autoScore : null,
-        },
+        submission: sanitizeSubmissionForStudent(sub, showScore),
         canSeeScore: showScore,
         canSeeAnswers: showAns,
         canSeeSolutions: showSol,
         durationMinutes: asg.durationMinutes,
+        sectionScores: showScore ? computeSectionBreakdown(exam, sub) : undefined,
         exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
       });
       return;
@@ -3741,10 +4485,12 @@ export async function createApiApp(): Promise<Express> {
     const validReasons: SubmitReason[] = ['manual', 'timeout', 'tab_switch', 'teacher_closed'];
     const reqReason = validReasons.includes(req.body?.reason) ? (req.body.reason as SubmitReason) : 'manual';
     const isPastDeadline = Date.now() > new Date(sub.deadlineAt).getTime() + 2000;
+    const nowIso = new Date().toISOString();
 
     sub.status = 'submitted';
-    sub.submittedAt = new Date().toISOString();
+    sub.submittedAt = nowIso;
     sub.submitReason = isPastDeadline && reqReason === 'manual' ? 'timeout' : reqReason;
+    closeActiveCameraTracking(sub, nowIso);
 
     const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
     sub.autoScore = graded.autoScore;
@@ -3759,15 +4505,12 @@ export async function createApiApp(): Promise<Express> {
     const showSol = canStudentSeeSolutions(asg, sub);
     res.json({
       ok: true,
-      submission: {
-        ...sub,
-        totalScore: showScore ? sub.totalScore : null,
-        autoScore: showScore ? sub.autoScore : null,
-      },
+      submission: sanitizeSubmissionForStudent(sub, showScore),
       canSeeScore: showScore,
       canSeeAnswers: showAns,
       canSeeSolutions: showSol,
       durationMinutes: asg.durationMinutes,
+      sectionScores: showScore ? computeSectionBreakdown(exam, sub) : undefined,
       exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
     });
   });
@@ -3789,18 +4532,24 @@ export async function createApiApp(): Promise<Express> {
     const showScore = canStudentSeeScore(asg, sub);
     const showAns = canStudentSeeAnswers(asg, sub);
     const showSol = canStudentSeeSolutions(asg, sub);
+    const cls = ws.classrooms.find((c) => c.id === ws.students.find((s) => s.id === sid)?.classId);
+
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
-      submission: {
-        ...sub,
-        totalScore: showScore ? sub.totalScore : null,
-        autoScore: showScore ? sub.autoScore : null,
-      },
+      submission: sanitizeSubmissionForStudent(sub, showScore),
       canSeeScore: showScore,
       canSeeAnswers: showAns,
       canSeeSolutions: showSol,
-      exam: sanitizeExamForStudent(exam, showAns, showSol),
+      // Strictly do NOT send exam questions/answers/solutions if teacher hasn't unlocked review!
+      exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
       assignmentTitle: asg.title,
+      examTitle: exam.title,
+      category: asg.examCategory || exam.category,
+      className: cls?.name || '',
+      semester: deriveVnSemesterLabel(sub.submittedAt || sub.startedAt || asg.openAt),
+      attemptNumber: sub.attemptNumber,
       durationMinutes: asg.durationMinutes,
+      sectionScores: showScore ? computeSectionBreakdown(exam, sub) : undefined,
     });
   });
 

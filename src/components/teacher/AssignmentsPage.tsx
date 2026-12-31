@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Download, Pencil, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
+import { Camera, Download, Pencil, Plus, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import {
   DIFFICULTY_LEVELS,
   EXAM_CATEGORIES,
@@ -15,7 +15,7 @@ import {
   type StudentRecord,
   type Submission,
 } from '../../types';
-import { apiFetch, formatVnDateTime, removeDiacritics, toLocalDateTimeInputValue } from '../../lib/api';
+import { apiFetch, formatVnDateTime, getAuthToken, removeDiacritics, toLocalDateTimeInputValue } from '../../lib/api';
 import {
   canonicalizeCategoryLabel,
   filterValidLessonIdsForGrade,
@@ -40,6 +40,12 @@ interface EnrichedAssignment extends Assignment {
   completionStatus: 'closed' | 'no_submission' | 'in_progress' | 'completed';
 }
 
+interface TeacherSubmissionView extends Submission {
+  hasCameraSnapshot?: boolean;
+  cameraSnapshotExpired?: boolean;
+  cameraSnapshotDeletedByTeacher?: boolean;
+}
+
 interface ProgressRow {
   studentId: string;
   studentCode: string;
@@ -47,7 +53,9 @@ interface ProgressRow {
   className: string;
   status: 'not_started' | 'in_progress' | 'submitted';
   attemptCount: number;
-  submission: Submission | null;
+  cameraExemptForAssignment?: boolean;
+  submission: TeacherSubmissionView | null;
+  attempts?: TeacherSubmissionView[];
 }
 
 interface AssignmentsPageProps {
@@ -94,6 +102,9 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const [formScorePolicy, setFormScorePolicy] = useState<ScoreVisibilityPolicy>('after_submit');
   const [formAnswerPolicy, setFormAnswerPolicy] = useState<AnswerVisibilityPolicy>('after_close');
   const [formSolutionPolicy, setFormSolutionPolicy] = useState<AnswerVisibilityPolicy>('after_close');
+  const [formRequireCamera, setFormRequireCamera] = useState(false);
+  const [formCameraRetentionDays, setFormCameraRetentionDays] = useState(30);
+  const [formCameraSupportContact, setFormCameraSupportContact] = useState('');
 
   // Edit Assignment Metadata Modal (never edits source exam or reopens closed assignment!)
   const [editingAsg, setEditingAsg] = useState<EnrichedAssignment | null>(null);
@@ -102,6 +113,18 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const [editCategory, setEditCategory] = useState<ExamCategory>('Bài tập về nhà');
   const [editLessonIds, setEditLessonIds] = useState<string[]>([]);
   const [editDifficulty, setEditDifficulty] = useState<DifficultyLevel>('Thông hiểu');
+  const [editRequireCamera, setEditRequireCamera] = useState(false);
+  const [editCameraRetentionDays, setEditCameraRetentionDays] = useState(30);
+  const [editCameraSupportContact, setEditCameraSupportContact] = useState('');
+
+  // Single-student Camera Monitoring Modal
+  const [cameraModal, setCameraModal] = useState<{
+    row: ProgressRow;
+    sub: TeacherSubmissionView;
+    blobUrl: string | null;
+    loading: boolean;
+    error: string;
+  } | null>(null);
 
   // Progress Modal
   const [progressData, setProgressData] = useState<{
@@ -198,6 +221,9 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     setFormScorePolicy('after_submit');
     setFormAnswerPolicy('after_close');
     setFormSolutionPolicy('after_close');
+    setFormRequireCamera(false);
+    setFormCameraRetentionDays(30);
+    setFormCameraSupportContact('');
     setShowCreate(true);
     setError('');
   };
@@ -225,6 +251,9 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     setEditCategory(canonicalizeCategoryLabel(asg.examCategory));
     setEditLessonIds(filterValidLessonIdsForGrade(asg.examGrade, asg.examLessonIds || []));
     setEditDifficulty(asg.examDifficulty);
+    setEditRequireCamera(Boolean(asg.requireCamera));
+    setEditCameraRetentionDays(asg.cameraRetentionDays || 30);
+    setEditCameraSupportContact(asg.cameraSupportContact || '');
     setError('');
   };
 
@@ -241,6 +270,9 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           examCategory: editCategory,
           examLessonIds: editLessonIds,
           examDifficulty: editDifficulty,
+          requireCamera: editRequireCamera,
+          cameraRetentionDays: editCameraRetentionDays,
+          cameraSupportContact: editCameraSupportContact.trim(),
         }),
       });
       setEditingAsg(null);
@@ -282,6 +314,9 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           examCategory: formCategory,
           examLessonIds: formLessonIds,
           examDifficulty: formDifficulty,
+          requireCamera: formRequireCamera,
+          cameraRetentionDays: formCameraRetentionDays,
+          cameraSupportContact: formCameraSupportContact.trim(),
         }),
       });
       setShowCreate(false);
@@ -301,6 +336,117 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
       setProgressData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể tải tiến độ làm bài.');
+    }
+  };
+
+  const closeCameraModal = () => {
+    setCameraModal((prev) => {
+      if (prev?.blobUrl) {
+        URL.revokeObjectURL(prev.blobUrl);
+      }
+      return null;
+    });
+  };
+
+  const openCameraMonitorModal = async (row: ProgressRow, sub: TeacherSubmissionView) => {
+    if (cameraModal?.blobUrl) URL.revokeObjectURL(cameraModal.blobUrl);
+    if (!sub.hasCameraSnapshot) {
+      setCameraModal({ row, sub, blobUrl: null, loading: false, error: '' });
+      return;
+    }
+    setCameraModal({ row, sub, blobUrl: null, loading: true, error: '' });
+    try {
+      const token = getAuthToken();
+      const resp = await fetch(`/api/teacher/submissions/${encodeURIComponent(sub.id)}/camera-snapshot`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) {
+        let msg = 'Không thể tải ảnh xác nhận.';
+        try {
+          const j = await resp.json();
+          if (j?.error) msg = j.error;
+        } catch {
+          // ignore
+        }
+        setCameraModal({ row, sub, blobUrl: null, loading: false, error: msg });
+        return;
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      setCameraModal({ row, sub, blobUrl: url, loading: false, error: '' });
+      if (progressData) {
+        openProgress(progressData.assignment.id);
+      }
+    } catch {
+      setCameraModal({ row, sub, blobUrl: null, loading: false, error: 'Lỗi mạng khi tải ảnh xác nhận.' });
+    }
+  };
+
+  const handleDeleteCameraSnapshot = async (subId: string) => {
+    if (!window.confirm('Xác nhận xóa sớm ảnh xác nhận đầu bài? Bài làm, điểm và lịch sử của học sinh vẫn được giữ nguyên.')) {
+      return;
+    }
+    try {
+      await apiFetch(`/api/teacher/submissions/${encodeURIComponent(subId)}/camera-snapshot`, {
+        method: 'DELETE',
+      });
+      setCameraModal((prev) => {
+        if (!prev) return null;
+        if (prev.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+        return {
+          ...prev,
+          blobUrl: null,
+          sub: {
+            ...prev.sub,
+            hasCameraSnapshot: false,
+            cameraSnapshotDeletedByTeacher: true,
+          },
+        };
+      });
+      if (progressData) await openProgress(progressData.assignment.id);
+    } catch (err) {
+      setCameraModal((prev) =>
+        prev ? { ...prev, error: err instanceof Error ? err.message : 'Không thể xóa ảnh.' } : null,
+      );
+    }
+  };
+
+  const handleToggleCameraExemption = async (row: ProgressRow, approve: boolean) => {
+    if (!progressData) return;
+    const reason = approve
+      ? window.prompt(`Lý do duyệt miễn trừ camera cho ${row.studentName} (tùy chọn):`, 'Thiết bị không có camera / sự cố kỹ thuật') ?? null
+      : '';
+    if (approve && reason === null) return;
+    try {
+      await apiFetch(`/api/teacher/assignments/${encodeURIComponent(progressData.assignment.id)}/camera-exemption`, {
+        method: 'POST',
+        body: JSON.stringify({ studentId: row.studentId, approved: approve, reason }),
+      });
+      await openProgress(progressData.assignment.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thể cập nhật miễn trừ camera.');
+    }
+  };
+
+  const cameraStatusBadge = (sub: TeacherSubmissionView | null, exemptForAsg?: boolean) => {
+    if (exemptForAsg || sub?.cameraExempt) {
+      return <span className="inline-flex rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-700">Miễn trừ</span>;
+    }
+    if (!sub) return <span className="text-xs text-slate-400">Chưa bắt đầu</span>;
+    if (!sub.cameraRequired) return <span className="text-xs text-slate-400">Bài cũ / Tắt</span>;
+    switch (sub.cameraStatus) {
+      case 'active':
+        return <span className="inline-flex rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">Đang bật</span>;
+      case 'reconnecting':
+        return <span className="inline-flex rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">Đang kết nối lại</span>;
+      case 'interrupted':
+        return <span className="inline-flex rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-800">Bị gián đoạn</span>;
+      case 'network_offline':
+        return <span className="inline-flex rounded-full bg-orange-100 px-2 py-0.5 text-[11px] font-bold text-orange-800">Mất mạng</span>;
+      case 'ended':
+        return <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-700">Đã kết thúc</span>;
+      default:
+        return <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600">Chưa xác định</span>;
     }
   };
 
@@ -576,6 +722,12 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                           {a.examCategory && (
                             <span className="inline-flex items-center rounded-full bg-teal-50 border border-teal-200 px-2 py-0.5 text-[11px] font-bold text-teal-800 whitespace-nowrap">
                               {a.examCategory}
+                            </span>
+                          )}
+                          {a.requireCamera && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-bold text-indigo-700 whitespace-nowrap">
+                              <Camera className="w-3 h-3" />
+                              Camera suốt bài
                             </span>
                           )}
                         </div>
@@ -918,6 +1070,57 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 </div>
               </div>
 
+              {/* Camera Proctoring Option */}
+              <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4 space-y-3">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formRequireCamera}
+                    onChange={(e) => setFormRequireCamera(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 rounded accent-indigo-600"
+                  />
+                  <div className="text-xs sm:text-sm">
+                    <div className="font-extrabold text-indigo-950 flex items-center gap-1.5">
+                      <Camera className="w-4 h-4 text-indigo-600" />
+                      Yêu cầu mở camera suốt bài kiểm tra
+                    </div>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Học sinh giữ camera bật liên tục từ lúc bắt đầu đến khi nộp bài và lưu 01 ảnh xác nhận đầu bài (không thu âm, không ghi video, không gửi ảnh cho AI).
+                    </p>
+                  </div>
+                </label>
+
+                {formRequireCamera && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Tự động xóa ảnh sau (ngày)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        value={formCameraRetentionDays}
+                        onChange={(e) => setFormCameraRetentionDays(Math.max(1, Math.min(365, Number(e.target.value) || 30)))}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Đầu mối hỗ trợ khi lỗi camera
+                      </label>
+                      <input
+                        type="text"
+                        value={formCameraSupportContact}
+                        onChange={(e) => setFormCameraSupportContact(e.target.value)}
+                        placeholder="Ví dụ: Thầy Cường · 0981931093"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
@@ -986,11 +1189,19 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                     <th className="py-3.5 px-4">ĐIỂM</th>
                     <th className="py-3.5 px-4">THỜI ĐIỂM NỘP</th>
                     <th className="py-3.5 px-4">LÝ DO NỘP</th>
+                    {(progressData.assignment.requireCamera || progressData.rows.some((x) => x.submission?.cameraRequired)) && (
+                      <th className="py-3.5 px-4">CAMERA GIÁM SÁT</th>
+                    )}
                     <th className="py-3.5 px-4 text-right">CHẤM / PHỤ HUYNH</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {progressData.rows.map((r) => (
+                  {progressData.rows.map((r) => {
+                    const showCamCol = Boolean(
+                      progressData.assignment.requireCamera || progressData.rows.some((x) => x.submission?.cameraRequired),
+                    );
+                    const intrCount = r.submission?.cameraInterruptions?.length || 0;
+                    return (
                     <tr key={r.studentId} className="hover:bg-slate-50/70">
                       <td className="py-3.5 px-4">
                         <div className="font-bold text-slate-900">{r.studentName}</div>
@@ -1028,6 +1239,51 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                       <td className="py-3.5 px-4 text-xs text-slate-600">
                         {formatReason(r.submission?.submitReason)}
                       </td>
+                      {showCamCol && (
+                        <td className="py-3.5 px-4">
+                          <div className="space-y-1">
+                            {cameraStatusBadge(r.submission, r.cameraExemptForAssignment)}
+                            {intrCount > 0 && (
+                              <div className="text-[11px] text-rose-600 font-semibold">
+                                {intrCount} lần gián đoạn
+                              </div>
+                            )}
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {r.submission?.cameraRequired && !r.submission?.cameraExempt && (
+                                <button
+                                  type="button"
+                                  onClick={() => openCameraMonitorModal(r, r.submission!)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 px-2 py-1 text-[11px] font-bold text-indigo-700 cursor-pointer"
+                                >
+                                  <Camera className="w-3 h-3" />
+                                  Xem giám sát
+                                </button>
+                              )}
+                              {progressData.assignment.requireCamera && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleCameraExemption(r, !r.cameraExemptForAssignment)}
+                                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold cursor-pointer ${
+                                    r.cameraExemptForAssignment
+                                      ? 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                                      : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700'
+                                  }`}
+                                >
+                                  {r.cameraExemptForAssignment ? (
+                                    <>
+                                      <ShieldAlert className="w-3 h-3" /> Hủy miễn trừ
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ShieldCheck className="w-3 h-3" /> Miễn trừ
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      )}
                       <td className="py-3.5 px-4 text-right">
                         {r.submission?.status === 'submitted' && (
                           <button
@@ -1056,7 +1312,8 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                         )}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1349,6 +1606,41 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 label="Chương và bài học của đợt giao"
               />
 
+              <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4 space-y-2.5">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editRequireCamera}
+                    onChange={(e) => setEditRequireCamera(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 rounded accent-indigo-600"
+                  />
+                  <div className="text-xs">
+                    <div className="font-extrabold text-indigo-950">Yêu cầu mở camera suốt bài kiểm tra (chỉ áp dụng lượt mới)</div>
+                    <p className="text-slate-600 mt-0.5">Các lượt đang làm trước đó giữ nguyên cấu hình cũ, không bắt bật camera đột ngột.</p>
+                  </div>
+                </label>
+                {editRequireCamera && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={editCameraRetentionDays}
+                      onChange={(e) => setEditCameraRetentionDays(Math.max(1, Math.min(365, Number(e.target.value) || 30)))}
+                      placeholder="Số ngày lưu ảnh"
+                      className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={editCameraSupportContact}
+                      onChange={(e) => setEditCameraSupportContact(e.target.value)}
+                      placeholder="Đầu mối hỗ trợ"
+                      className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
@@ -1365,6 +1657,127 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Single-Student Camera Monitor Modal (Strictly authorized, non-bulk, audited!) */}
+      {cameraModal && (
+        <div className="fixed inset-0 z-[70] bg-slate-950/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-[26px] bg-white shadow-2xl overflow-hidden">
+            <div className="rainbow-top-bar h-1 w-full shrink-0" />
+            <div className="p-5 border-b border-slate-100 flex items-center justify-between shrink-0">
+              <div>
+                <h3 className="text-lg font-extrabold text-slate-900">
+                  Giám sát camera: {cameraModal.row.studentName}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Lớp {cameraModal.row.className} · Lần làm {cameraModal.sub.attemptNumber} · Cập nhật cuối:{' '}
+                  {formatVnDateTime(cameraModal.sub.cameraLastHeartbeatAt)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeCameraModal}
+                className="p-2 rounded-xl text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
+                  <span>Trạng thái hiện tại:</span>
+                  {cameraStatusBadge(cameraModal.sub, cameraModal.row.cameraExemptForAssignment)}
+                </div>
+                {cameraModal.sub.hasCameraSnapshot && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteCameraSnapshot(cameraModal.sub.id)}
+                    className="inline-flex items-center gap-1 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3 py-1.5 text-xs font-bold text-rose-700 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Xóa ảnh ngay
+                  </button>
+                )}
+              </div>
+
+              {cameraModal.error && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
+                  {cameraModal.error}
+                </div>
+              )}
+
+              <div className="rounded-2xl bg-slate-100 border border-slate-200 p-3 flex items-center justify-center min-h-[180px]">
+                {cameraModal.loading ? (
+                  <span className="text-xs font-semibold text-slate-500">Đang tải ảnh xác nhận bảo mật...</span>
+                ) : cameraModal.blobUrl ? (
+                  <img
+                    src={cameraModal.blobUrl}
+                    alt={`Ảnh xác nhận đầu bài của ${cameraModal.row.studentName}`}
+                    className="max-h-[280px] rounded-xl object-contain"
+                  />
+                ) : (
+                  <span className="text-xs text-slate-500 text-center">
+                    {cameraModal.sub.cameraSnapshotExpired
+                      ? 'Ảnh xác nhận đã tự động xóa đúng thời hạn lưu trữ.'
+                      : cameraModal.sub.cameraSnapshotDeletedByTeacher
+                        ? 'Ảnh xác nhận đã được giáo viên xóa trước đó (bài làm & điểm giữ nguyên).'
+                        : 'Không có ảnh xác nhận đầu bài cho lượt làm này.'}
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
+                  Các khoảng gián đoạn ({cameraModal.sub.cameraInterruptions?.length || 0})
+                </div>
+                {(!cameraModal.sub.cameraInterruptions || cameraModal.sub.cameraInterruptions.length === 0) ? (
+                  <div className="text-xs text-slate-500 rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5">
+                    Không ghi nhận khoảng gián đoạn nào.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {cameraModal.sub.cameraInterruptions.map((intr) => (
+                      <div key={intr.id} className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-950">
+                        <div className="font-bold">{intr.reason}</div>
+                        <div className="text-[11px] text-amber-900/90 tabular-nums">
+                          Từ {formatVnDateTime(intr.startedAt)} đến {intr.endedAt ? formatVnDateTime(intr.endedAt) : 'Chưa khôi phục'}
+                          {intr.durationSeconds !== undefined ? ` (${intr.durationSeconds} giây)` : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
+                  Nhật ký truy cập ảnh ({cameraModal.sub.cameraAccessLogs?.length || 0})
+                </div>
+                {(!cameraModal.sub.cameraAccessLogs || cameraModal.sub.cameraAccessLogs.length === 0) ? (
+                  <div className="text-xs text-slate-500 rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2">
+                    Chưa có lượt truy cập nào.
+                  </div>
+                ) : (
+                  <div className="max-h-32 overflow-y-auto space-y-1 text-[11px] text-slate-600">
+                    {cameraModal.sub.cameraAccessLogs.map((log) => (
+                      <div key={log.id} className="rounded-lg bg-slate-50 border border-slate-100 px-3 py-1.5 flex justify-between gap-2">
+                        <span>
+                          <strong>{log.actorDisplayName}</strong> ({log.actorUsername}) · {log.action}
+                        </span>
+                        <span className="tabular-nums shrink-0">{formatVnDateTime(log.at)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2 text-[11px] text-slate-600">
+                Lưu ý bảo mật: Không có liên kết công khai hoặc xem hàng loạt. <strong>Trạng thái camera không chứng minh danh tính hay hành vi gian lận.</strong>
+              </div>
+            </div>
           </div>
         </div>
       )}

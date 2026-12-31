@@ -359,6 +359,52 @@ export interface StudentRecord {
 export type ScoreVisibilityPolicy = 'after_submit' | 'after_close' | 'teacher_publish';
 export type AnswerVisibilityPolicy = 'never' | 'after_submit' | 'after_close' | 'teacher_publish';
 
+export interface CameraExemptionLog {
+  studentId: string;
+  approved: boolean;
+  reason?: string;
+  actorUsername: string;
+  at: string;
+}
+
+export interface CameraInterruption {
+  id: string;
+  startedAt: string;
+  endedAt?: string;
+  durationSeconds?: number;
+  reason: string;
+  kind: 'camera_lost' | 'network_offline' | 'tab_hidden' | 'unknown';
+}
+
+export interface CameraAccessLog {
+  id: string;
+  actorRole: 'teacher' | 'admin' | 'system';
+  actorUsername: string;
+  actorDisplayName: string;
+  action: 'view_snapshot' | 'delete_snapshot' | 'grant_exemption' | 'revoke_exemption' | 'retention_purge';
+  at: string;
+}
+
+export type CameraStatus =
+  | 'active'
+  | 'reconnecting'
+  | 'interrupted'
+  | 'network_offline'
+  | 'tab_hidden'
+  | 'unknown'
+  | 'ended'
+  | 'exempt'
+  | 'legacy';
+
+export interface SectionScoreBreakdown {
+  part: 'I' | 'II' | 'III' | 'IV';
+  label: string;
+  score: number | null;
+  maxScore: number;
+  questionCount: number;
+  pending?: boolean;
+}
+
 export interface Assignment {
   id: string;
   title: string;
@@ -381,6 +427,11 @@ export interface Assignment {
   examSnapshot?: Exam;
   closedManually: boolean;
   createdAt: string;
+  requireCamera?: boolean;
+  cameraRetentionDays?: number;
+  cameraSupportContact?: string;
+  cameraExemptStudentIds?: string[];
+  cameraExemptionLogs?: CameraExemptionLog[];
 }
 
 export interface StudentAttachmentRef {
@@ -423,6 +474,70 @@ export interface Submission {
   questionScores?: Record<string, number>;
   teacherFeedback?: string;
   publishedToParent: boolean;
+  cameraRequired?: boolean;
+  cameraExempt?: boolean;
+  cameraSnapshotMediaId?: string;
+  cameraSnapshotCapturedAt?: string;
+  cameraSnapshotExpiresAt?: string;
+  cameraSnapshotDeletedAt?: string;
+  cameraSnapshotDeletedReason?: 'retention_expired' | 'teacher_deleted';
+  cameraStartRequestId?: string;
+  cameraConsentAcceptedAt?: string;
+  cameraStatus?: CameraStatus;
+  cameraLastHeartbeatAt?: string;
+  cameraInterruptions?: CameraInterruption[];
+  cameraAccessLogs?: CameraAccessLog[];
+}
+
+export interface StudentHistoryItem {
+  submissionId: string;
+  assignmentId: string;
+  assignmentTitle: string;
+  examTitle: string;
+  category: string;
+  className: string;
+  semester: string;
+  attemptNumber: number;
+  status: 'in_progress' | 'submitted';
+  statusCode: 'in_progress' | 'submitted' | 'auto_submitted' | 'pending_essay' | 'graded' | 'unpublished';
+  statusLabel: string;
+  startedAt: string | null;
+  submittedAt: string | null;
+  timeSpentSeconds: number | null;
+  durationMinutes: number | null;
+  submitReason: SubmitReason | null;
+  assignmentClosed: boolean;
+  canContinue: boolean;
+  canSeeScore: boolean;
+  canSeeAnswers: boolean;
+  canSeeSolutions: boolean;
+  pendingEssayGrading: boolean;
+  cameraRequired: boolean;
+  cameraExempt: boolean;
+}
+
+export interface StudentGradeItem {
+  submissionId: string;
+  assignmentId: string;
+  assignmentTitle: string;
+  examTitle: string;
+  category: string;
+  className: string;
+  semester: string;
+  attemptNumber: number;
+  submittedAt: string | null;
+  maxScore: number;
+  canSeeScore: boolean;
+  canSeeAnswers: boolean;
+  canSeeSolutions: boolean;
+  pendingEssayGrading: boolean;
+  statusCode: 'pending_essay' | 'graded' | 'unpublished';
+  statusLabel: string;
+  score?: number | null;
+  autoScore?: number | null;
+  essayScore?: number | null;
+  teacherFeedback?: string;
+  sectionScores?: SectionScoreBreakdown[];
 }
 
 export interface ParentReport {

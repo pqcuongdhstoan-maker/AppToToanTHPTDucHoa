@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   Camera,
   CheckCircle2,
+  ClipboardList,
   Clock,
   Eye,
   FileText,
   Flag,
+  History,
   ImagePlus,
+  KeyRound,
   Keyboard,
   Loader2,
   Maximize2,
@@ -23,7 +27,10 @@ import type {
   Exam,
   ExamMediaItem,
   Question,
+  SectionScoreBreakdown,
   StudentAttachmentRef,
+  StudentGradeItem,
+  StudentHistoryItem,
   Submission,
   SubmissionAnswerValue,
   SubmitReason,
@@ -39,6 +46,11 @@ import { RichMathContent } from '../RichMathContent';
 import { QuestionCardView } from '../QuestionCardView';
 import { FounderFooter } from '../common/FounderFooter';
 import { PdfViewerCanvas } from '../exams/PdfViewerCanvas';
+import { ChangePasswordModal } from './ChangePasswordModal';
+import { StudentHistoryTab } from './StudentHistoryTab';
+import { StudentGradesTab } from './StudentGradesTab';
+import { useCameraProctor } from './useCameraProctor';
+import { CameraProctorOverlay } from './CameraProctorOverlay';
 
 const STUDENT_MATH_SNIPPETS: { label: string; tex: string }[] = [
   { label: 'a/b', tex: '$\\frac{a}{b}$' },
@@ -73,9 +85,15 @@ interface StudentAssignmentItem {
   attemptsRemaining: number;
   isOpen: boolean;
   closedManually: boolean;
+  requireCamera?: boolean;
+  cameraExempt?: boolean;
+  cameraRetentionDays?: number;
+  cameraSupportContact?: string;
   activeSubmissionId: string | null;
   activeStartedAt?: string | null;
   activeDeadlineAt: string | null;
+  activeCameraRequired?: boolean;
+  activeHasSnapshot?: boolean;
   latestSubmission: {
     id: string;
     startedAt?: string;
@@ -112,13 +130,31 @@ interface StudentPortalProps {
   onLogout: () => void;
 }
 
+type StudentTab = 'assignments' | 'history' | 'grades';
+
+const LEGACY_REMOVED_PATH_RE = /^\/?(thu-vien|library|da-luu|saved|bang-tin|news)(\/|$)/i;
+
 export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout }) => {
+  const [activeTab, setActiveTab] = useState<StudentTab>('assignments');
+  const [showChangePassword, setShowChangePassword] = useState(false);
+
   const [assignments, setAssignments] = useState<StudentAssignmentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
+  // History & Grades states (isolated so errors never break exam taking!)
+  const [historyItems, setHistoryItems] = useState<StudentHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const [gradesItems, setGradesItems] = useState<StudentGradeItem[]>([]);
+  const [gradesLoading, setGradesLoading] = useState(false);
+  const [gradesError, setGradesError] = useState('');
+
   // Pre-start rules confirmation modal
   const [confirmStartAsg, setConfirmStartAsg] = useState<StudentAssignmentItem | null>(null);
+  const [cameraTargetAsg, setCameraTargetAsg] = useState<StudentAssignmentItem | null>(null);
+  const [cameraStartingBusy, setCameraStartingBusy] = useState(false);
+  const [cameraExamLocked, setCameraExamLocked] = useState(false);
 
   // Active exam session state
   const [activeSession, setActiveSession] = useState<{
@@ -184,6 +220,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   const [reviewData, setReviewData] = useState<{
     assignmentTitle: string;
     durationMinutes?: number;
+    attemptNumber?: number;
+    semester?: string;
+    className?: string;
+    sectionScores?: SectionScoreBreakdown[];
     submission: Submission;
     canSeeScore: boolean;
     canSeeAnswers: boolean;
@@ -191,8 +231,58 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     exam?: Exam;
   } | null>(null);
 
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
   answersRef.current = answers;
   flaggedRef.current = flaggedIds;
+
+  // Redirect legacy removed paths/hashes (/thu-vien, /da-luu, /bang-tin) cleanly back to Giao bài
+  useEffect(() => {
+    try {
+      const pathClean = window.location.pathname || '';
+      const hashClean = (window.location.hash || '').replace(/^#/, '');
+      if (LEGACY_REMOVED_PATH_RE.test(pathClean) || LEGACY_REMOVED_PATH_RE.test(hashClean)) {
+        window.history.replaceState(null, '', '/');
+        setActiveTab('assignments');
+      }
+    } catch {
+      // ignore history API errors
+    }
+  }, []);
+
+  const camera = useCameraProctor({
+    onBeforePermissionPrompt: beginSafeFilePicker,
+    onAfterPermissionPrompt: endSafeFilePicker,
+    onCameraLostDuringExam: async () => {
+      setCameraExamLocked(true);
+      const cur = activeSessionRef.current;
+      if (cur && navigator.onLine) {
+        try {
+          await apiFetch(`/api/student/submissions/${cur.submission.id}/save-answer`, {
+            method: 'POST',
+            body: JSON.stringify({
+              answers: answersRef.current,
+              flaggedQuestionIds: flaggedRef.current,
+              cameraPreLockFlush: true,
+            }),
+          });
+          pendingSaveRef.current = false;
+          setSyncState('saved');
+        } catch {
+          pendingSaveRef.current = true;
+          setSyncState('pending_offline');
+        }
+      }
+    },
+    onCameraRestoredDuringExam: () => {
+      setCameraExamLocked(false);
+    },
+  });
+
+  const handleLogoutSafe = useCallback(() => {
+    camera.stopCamera();
+    onLogout();
+  }, [camera, onLogout]);
 
   useEffect(() => {
     return subscribeMediaCache(() => setReviewCacheTick((n) => n + 1));
@@ -215,9 +305,43 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     }
   }, []);
 
+  const loadHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    setHistoryError('');
+    try {
+      const res = await apiFetch<{ items: StudentHistoryItem[] }>('/api/student/history');
+      setHistoryItems(Array.isArray(res.items) ? res.items : []);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : 'Không thể tải lịch sử làm bài.');
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  const loadGrades = useCallback(async () => {
+    setGradesLoading(true);
+    setGradesError('');
+    try {
+      const res = await apiFetch<{ items: StudentGradeItem[] }>('/api/student/grades');
+      setGradesItems(Array.isArray(res.items) ? res.items : []);
+    } catch (err) {
+      setGradesError(err instanceof Error ? err.message : 'Không thể tải bảng điểm.');
+    } finally {
+      setGradesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadAssignments();
   }, [loadAssignments]);
+
+  useEffect(() => {
+    if (activeTab === 'history') {
+      loadHistory();
+    } else if (activeTab === 'grades') {
+      loadGrades();
+    }
+  }, [activeTab, loadGrades, loadHistory]);
 
   // Live 1-second tick on student dashboard whenever any assignment is currently in progress
   const hasAnyActiveOnDashboard = useMemo(
@@ -267,15 +391,23 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     } catch (err: any) {
       if (err?.status === 409) {
         // Auto-submitted on server (timeout or teacher closed)
+        camera.stopCamera();
+        setCameraExamLocked(false);
+        setCameraTargetAsg(null);
         setActiveSession(null);
         await loadAssignments();
         setError(err.message || 'Bài làm đã được hệ thống tự động nộp.');
+      } else if (err?.status === 423) {
+        setCameraExamLocked(true);
+        pendingSaveRef.current = true;
+        setSyncState('pending_offline');
+        setError(err.message || 'Camera đang bị gián đoạn. Vui lòng kết nối lại camera để tiếp tục.');
       } else {
         pendingSaveRef.current = true;
         setSyncState('pending_offline');
       }
     }
-  }, [loadAssignments]);
+  }, [camera, loadAssignments]);
 
   // Retry offline unsaved answers every 5 seconds
   useEffect(() => {
@@ -298,6 +430,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
       submittingRef.current = true;
       setShowSubmitConfirm(false);
       setError('');
+      // Immediately stop camera when locking submission (never keep recording during sync!)
+      camera.stopCamera();
+      setCameraExamLocked(false);
+      setCameraTargetAsg(null);
       try {
         const res = await apiFetch<{
           submission: Submission;
@@ -305,6 +441,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           canSeeAnswers: boolean;
           canSeeSolutions?: boolean;
           durationMinutes?: number;
+          sectionScores?: SectionScoreBreakdown[];
           exam?: Exam;
         }>(`/api/student/submissions/${activeSession.submission.id}/submit`, {
           method: 'POST',
@@ -324,6 +461,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
         setReviewData({
           assignmentTitle: title,
           durationMinutes: durMin,
+          attemptNumber: res.submission.attemptNumber,
+          sectionScores: res.sectionScores,
           submission: res.submission,
           canSeeScore: res.canSeeScore,
           canSeeAnswers: res.canSeeAnswers,
@@ -331,13 +470,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           exam: res.exam,
         });
         await loadAssignments();
+        if (activeTab === 'history') loadHistory();
+        if (activeTab === 'grades') loadGrades();
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Chưa thể xác nhận nộp bài. Vui lòng thử lại.');
       } finally {
         submittingRef.current = false;
       }
     },
-    [activeSession, loadAssignments],
+    [activeSession, activeTab, camera, loadAssignments, loadGrades, loadHistory],
   );
 
   // Server-authoritative countdown & elapsed time tracker
@@ -393,9 +534,29 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     if (ids.length > 0) preloadMediaIds(ids);
   }, [activeSession?.exam.id, reviewData?.submission.id]);
 
-  const startOrResumeExam = async (asg: StudentAssignmentItem) => {
+  const startOrResumeExam = async (asg: StudentAssignmentItem, withCameraPayload = false) => {
     setConfirmStartAsg(null);
     setError('');
+    const needsCamera = Boolean(
+      asg.activeSubmissionId
+        ? asg.activeCameraRequired
+        : asg.requireCamera && !asg.cameraExempt,
+    );
+
+    if (needsCamera && !withCameraPayload) {
+      setCameraTargetAsg(asg);
+      camera.beginFlow({
+        isResume: Boolean(asg.activeSubmissionId),
+        hasSnapshot: Boolean(asg.activeHasSnapshot),
+      });
+      return;
+    }
+
+    if (withCameraPayload) {
+      setCameraStartingBusy(true);
+      camera.setPhase('starting');
+    }
+
     try {
       // Request fullscreen non-blocking (never await: some browsers/webviews hang requestFullscreen() forever!)
       try {
@@ -406,27 +567,49 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
         // Ignore if iframe or device blocks fullscreen
       }
 
+      const bodyPayload = withCameraPayload ? camera.getStartPayload() : {};
       const res = await apiFetch<{
         submission: Submission;
         exam: Exam;
         assignment: Assignment;
         serverTime: string;
-      }>(`/api/student/assignments/${asg.id}/start`, { method: 'POST' });
+      }>(`/api/student/assignments/${asg.id}/start`, {
+        method: 'POST',
+        body: JSON.stringify(bodyPayload),
+      });
 
       const offsetMs = new Date(res.serverTime).getTime() - Date.now();
       setAnswers(res.submission.answers || {});
       setFlaggedIds(res.submission.flaggedQuestionIds || []);
       setSyncState('saved');
       setMobilePane('exam');
+      setCameraExamLocked(false);
       setActiveSession({
         submission: res.submission,
         exam: res.exam,
         assignment: res.assignment,
         serverOffsetMs: offsetMs,
       });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Không thể bắt đầu làm bài.');
+
+      if (withCameraPayload) {
+        // IMPORTANT: transitions to exam monitoring WITHOUT stopping stream or unmounting <video>!
+        camera.enterExamMode(res.submission.id);
+      } else if (camera.phase !== 'idle') {
+        camera.stopCamera();
+        setCameraTargetAsg(null);
+      }
+    } catch (err: any) {
+      if (withCameraPayload) {
+        camera.setErrorMsg(err instanceof Error ? err.message : 'Không thể bắt đầu làm bài.');
+        camera.setPhase(camera.isResumeFlow && camera.hasExistingSnapshot ? 'align' : 'review');
+      } else {
+        setError(err instanceof Error ? err.message : 'Không thể bắt đầu làm bài.');
+      }
       await loadAssignments();
+    } finally {
+      if (withCameraPayload) {
+        setCameraStartingBusy(false);
+      }
     }
   };
 
@@ -436,11 +619,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
       const res = await apiFetch<{
         assignmentTitle: string;
         durationMinutes?: number;
+        attemptNumber?: number;
+        semester?: string;
+        className?: string;
+        sectionScores?: SectionScoreBreakdown[];
         submission: Submission;
         canSeeScore: boolean;
         canSeeAnswers: boolean;
         canSeeSolutions?: boolean;
-        exam: Exam;
+        exam?: Exam;
       }>(`/api/student/submissions/${submissionId}/review`);
       setReviewData({
         ...res,
@@ -449,6 +636,17 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể mở kết quả bài làm.');
     }
+  };
+
+  const handleContinueFromHistory = async (assignmentId: string) => {
+    let target = assignments.find((a) => a.id === assignmentId);
+    if (!target) {
+      await loadAssignments();
+      setActiveTab('assignments');
+      return;
+    }
+    setActiveTab('assignments');
+    await startOrResumeExam(target);
   };
 
   const updateAnswer = (qId: string, value: SubmissionAnswerValue) => {
@@ -513,25 +711,42 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   };
 
   // =========================================================================
-  // ACTIVE EXAM TAKING SCREEN
+  // UNIFIED RETURN TREE (keeps CameraProctorOverlay & <video> continuously mounted across prep -> exam!)
   // =========================================================================
-  if (activeSession) {
-    const { exam, assignment } = activeSession;
-    const isPdfExam = exam.source === 'pdf' && Boolean(exam.pdfStudentFileId);
+  const totalDurationSec = activeSession ? Math.max(60, (activeSession.assignment.durationMinutes || 45) * 60) : 60;
+  const remainRatio = activeSession ? Math.max(0, Math.min(100, (secondsLeft / totalDurationSec) * 100)) : 100;
+  const timerToneCls =
+    secondsLeft <= 120
+      ? 'bg-rose-100 text-rose-700 border border-rose-300 animate-pulse'
+      : secondsLeft <= 300
+        ? 'bg-amber-100 text-amber-900 border border-amber-300'
+        : 'bg-indigo-50 text-indigo-800 border border-indigo-200';
+  const progressBarCls =
+    secondsLeft <= 120 ? 'bg-rose-500' : secondsLeft <= 300 ? 'bg-amber-500' : 'bg-indigo-600';
 
-    const totalDurationSec = Math.max(60, (assignment.durationMinutes || 45) * 60);
-    const remainRatio = Math.max(0, Math.min(100, (secondsLeft / totalDurationSec) * 100));
-    const timerToneCls =
-      secondsLeft <= 120
-        ? 'bg-rose-100 text-rose-700 border border-rose-300 animate-pulse'
-        : secondsLeft <= 300
-          ? 'bg-amber-100 text-amber-900 border border-amber-300'
-          : 'bg-indigo-50 text-indigo-800 border border-indigo-200';
-    const progressBarCls =
-      secondsLeft <= 120 ? 'bg-rose-500' : secondsLeft <= 300 ? 'bg-amber-500' : 'bg-indigo-600';
+  const tabItems: Array<{ key: StudentTab; label: string; icon: React.ReactNode }> = [
+    { key: 'assignments', label: 'Giao bài', icon: <ClipboardList className="w-4 h-4 shrink-0" /> },
+    { key: 'history', label: 'Lịch sử làm bài', icon: <History className="w-4 h-4 shrink-0" /> },
+    { key: 'grades', label: 'Xem điểm', icon: <Award className="w-4 h-4 shrink-0" /> },
+  ];
 
-    return (
-      <div className="min-h-screen flex flex-col bg-[#F5F5FC]">
+  const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setActiveTab(tabItems[(idx + 1) % tabItems.length].key);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setActiveTab(tabItems[(idx - 1 + tabItems.length) % tabItems.length].key);
+    }
+  };
+
+  return (
+    <>
+      {activeSession ? (() => {
+        const { exam, assignment } = activeSession;
+        const isPdfExam = exam.source === 'pdf' && Boolean(exam.pdfStudentFileId);
+        return (
+          <div className="min-h-screen flex flex-col bg-[#F5F5FC]">
         <div className="rainbow-top-bar h-1 w-full sticky top-0 z-30" />
 
         {/* Sticky Exam Top Bar with Always-Visible Duration, Elapsed & Countdown Timer */}
@@ -629,8 +844,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           </button>
         </div>
 
-        {/* Main 2-Column Exam Workspace */}
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 p-4 sm:p-6 max-w-[1680px] w-full mx-auto">
+        {/* Main 2-Column Exam Workspace (locked visually if camera interrupted while server also enforces 423!) */}
+        <div
+          className={`flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 p-4 sm:p-6 max-w-[1680px] w-full mx-auto ${
+            cameraExamLocked ? 'pointer-events-none select-none blur-sm opacity-40' : ''
+          }`}
+        >
           {/* Left Column: Exam Content (PDF.js original student pages OR Manual/AI/Word cards) */}
           <div
             className={`${isPdfExam ? 'lg:col-span-7' : 'lg:col-span-8'} ${
@@ -877,169 +1096,267 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           </div>
         )}
       </div>
-    );
-  }
-
-  // =========================================================================
-  // STUDENT ASSIGNMENTS LIST DASHBOARD
-  // =========================================================================
-  return (
+        );
+      })() : (
     <div className="min-h-screen bg-[#f4f6fd] flex flex-col">
       <div className="rainbow-top-bar h-1 w-full" />
-      <header className="bg-white border-b border-slate-100 px-4 sm:px-8 h-[72px] flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="brand-icon-gradient w-10 h-10 rounded-xl flex items-center justify-center text-white text-xl font-bold">
+      <header className="bg-white border-b border-slate-100 px-4 sm:px-8 h-[72px] flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="brand-icon-gradient w-10 h-10 rounded-xl flex items-center justify-center text-white text-xl font-bold shrink-0">
             ∑
           </div>
-          <div>
-            <div className="font-extrabold text-slate-900 leading-tight text-sm max-w-[260px]">HỆ THỐNG QUẢN LÝ LỚP HỌC &amp; ÔN LUYỆN TOÁN THPT</div>
-            <div className="text-xs font-bold text-[#00a8cc]">
+          <div className="min-w-0">
+            <div className="font-extrabold text-slate-900 leading-tight text-xs sm:text-sm max-w-[260px]">
+              HỆ THỐNG QUẢN LÝ LỚP HỌC &amp; ÔN LUYỆN TOÁN THPT
+            </div>
+            <div className="text-[11px] sm:text-xs font-bold text-[#00a8cc]">
               Cổng Học sinh{session.mode === 'demo' ? ' (Dùng thử)' : ''}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          <span className="hidden sm:inline text-sm font-bold text-slate-700">{session.displayName}</span>
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <span className="hidden md:inline text-sm font-bold text-slate-700">{session.displayName}</span>
           <button
             type="button"
-            onClick={onLogout}
-            className="rounded-2xl bg-[#f3f5f9] hover:bg-[#e7ebf3] border border-slate-200 px-4 py-2 text-xs sm:text-sm font-extrabold text-slate-800 cursor-pointer"
+            onClick={() => setShowChangePassword(true)}
+            className="inline-flex items-center gap-1.5 rounded-2xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-bold text-indigo-800 cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="hidden sm:inline">Đổi mật khẩu</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleLogoutSafe}
+            className="rounded-2xl bg-[#f3f5f9] hover:bg-[#e7ebf3] border border-slate-200 px-3 sm:px-4 py-2 text-xs sm:text-sm font-extrabold text-slate-800 cursor-pointer"
           >
             Đăng xuất
           </button>
         </div>
       </header>
 
-      <main className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-8 space-y-6">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900">Bài tập được giao cho em</h1>
-          <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4]" />
-          <p className="text-sm text-slate-500 mt-2">
-            Học sinh: <strong>{session.displayName}</strong> · Tài khoản:{' '}
-            <span className="font-mono">{session.username}</span>
-          </p>
+      {/* Navigation bar: EXACTLY 3 equal-width tabs (Giao bài, Lịch sử làm bài, Xem điểm) */}
+      <nav
+        aria-label="Điều hướng Cổng Học sinh"
+        className="bg-white border-b border-slate-200/80 shadow-[0_2px_10px_rgba(30,41,59,0.03)]"
+      >
+        <div
+          role="tablist"
+          className="max-w-5xl mx-auto px-3 sm:px-8 grid grid-cols-3 gap-1.5 sm:gap-3 py-2"
+        >
+          {tabItems.map((tab, idx) => {
+            const active = activeTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-current={active ? 'page' : undefined}
+                tabIndex={active ? 0 : -1}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                onClick={() => setActiveTab(tab.key)}
+                className={`inline-flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 rounded-xl px-1.5 sm:px-4 py-2 sm:py-2.5 text-[11px] sm:text-sm leading-tight text-center font-extrabold transition cursor-pointer ${
+                  active
+                    ? 'bg-gradient-to-r from-[#4f46e5] to-[#06b6d4] text-white shadow-sm'
+                    : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                {tab.icon}
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
         </div>
+      </nav>
 
-        {error && (
-          <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-sm font-medium text-rose-700">
-            {error}
+      <main className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-8 space-y-6">
+        {activeTab === 'assignments' && (
+          <>
+            <div>
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900">Bài tập được giao cho em</h1>
+              <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4]" />
+              <p className="text-sm text-slate-500 mt-2">
+                Học sinh: <strong>{session.displayName}</strong> · Tài khoản:{' '}
+                <span className="font-mono">{session.username}</span>
+              </p>
+            </div>
+
+            {error && (
+              <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-sm font-medium text-rose-700">
+                {error}
+              </div>
+            )}
+
+            {loading ? (
+              <div className="rounded-[22px] bg-white p-10 text-center text-slate-400">
+                Đang tải danh sách bài tập...
+              </div>
+            ) : assignments.length === 0 ? (
+              <div className="rounded-[22px] bg-white p-10 text-center text-slate-400">
+                Hiện tại chưa có bài tập nào được giao cho em.
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {assignments.map((asg) => {
+                  const hasActive = Boolean(asg.activeSubmissionId);
+                  const canStart = asg.isOpen && (hasActive || asg.attemptsRemaining > 0);
+                  const showCameraBadge = hasActive
+                    ? Boolean(asg.activeCameraRequired)
+                    : Boolean(asg.requireCamera && !asg.cameraExempt);
+                  return (
+                    <div
+                      key={asg.id}
+                      className="rounded-[22px] bg-white p-5 sm:p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-lg font-extrabold text-slate-900">{asg.title}</h2>
+                          <span className="text-xs font-bold text-indigo-700">· Khối {asg.grade}</span>
+                          <span className="text-xs text-slate-500">· {asg.category}</span>
+                          {showCameraBadge && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-[11px] font-extrabold text-indigo-700">
+                              <Camera className="w-3.5 h-3.5" />
+                              Camera suốt bài
+                            </span>
+                          )}
+                          {asg.requireCamera && asg.cameraExempt && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
+                              Đã miễn trừ camera
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-600 tabular-nums">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 font-extrabold text-indigo-800">
+                            <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                            Thời gian làm bài: {asg.durationMinutes} phút
+                          </span>
+                          {hasActive && asg.activeDeadlineAt && (() => {
+                            const remSec = Math.max(
+                              0,
+                              Math.floor(
+                                (new Date(asg.activeDeadlineAt).getTime() - (dashboardNowMs + dashboardOffsetMs)) / 1000,
+                              ),
+                            );
+                            return (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2.5 py-0.5 font-extrabold text-amber-900 font-mono">
+                                Đang làm · Còn {formatTimer(remSec)}
+                              </span>
+                            );
+                          })()}
+                          <span>Hạn nộp: <strong>{formatVnDateTime(asg.closeAt)}</strong></span>
+                          <span>
+                            Lượt còn lại: <strong>{asg.attemptsRemaining}/{asg.maxAttempts}</strong>
+                          </span>
+                        </div>
+                        {asg.latestSubmission && (
+                          <div className="text-xs font-bold text-emerald-700 pt-1 flex flex-wrap items-center gap-2">
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>
+                              Đã nộp lúc {formatVnDateTime(asg.latestSubmission.submittedAt)} (
+                              {reasonLabel(asg.latestSubmission.submitReason)})
+                            </span>
+                            {asg.latestSubmission.timeSpentSeconds !== null &&
+                              asg.latestSubmission.timeSpentSeconds !== undefined && (
+                                <span className="text-slate-600">
+                                  · Thời gian đã làm: <strong className="text-slate-800">{formatDurationVi(asg.latestSubmission.timeSpentSeconds)}</strong>
+                                </span>
+                              )}
+                            {asg.latestSubmission.pendingEssayGrading ? (
+                              <span className="text-amber-700">
+                                · Chờ chấm tự luận
+                                {asg.latestSubmission.canSeeScore && asg.latestSubmission.autoScore !== null && asg.latestSubmission.autoScore !== undefined
+                                  ? ` (Điểm TN tạm tính: ${asg.latestSubmission.autoScore})`
+                                  : ''}
+                              </span>
+                            ) : (
+                              asg.latestSubmission.canSeeScore &&
+                              asg.latestSubmission.score !== null && (
+                                <span className="text-indigo-700">
+                                  · Điểm: {asg.latestSubmission.score}/{asg.latestSubmission.maxScore}
+                                </span>
+                              )
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {asg.latestSubmission && (
+                          <button
+                            type="button"
+                            onClick={() => openReview(asg.latestSubmission!.id)}
+                            className="inline-flex items-center gap-1.5 rounded-2xl bg-[#f1f3f9] hover:bg-[#e2e6f0] px-4 py-2.5 text-xs font-bold text-slate-800 cursor-pointer"
+                          >
+                            <Eye className="w-4 h-4" />
+                            Xem kết quả
+                          </button>
+                        )}
+
+                        {canStart ? (
+                          <button
+                            type="button"
+                            onClick={() => (hasActive ? startOrResumeExam(asg) : setConfirmStartAsg(asg))}
+                            className="btn-primary-gradient inline-flex items-center gap-1.5 rounded-2xl px-5 py-3 text-sm font-bold text-white shadow-md cursor-pointer whitespace-nowrap"
+                          >
+                            <FileText className="w-4 h-4" />
+                            {hasActive ? 'Tiếp tục làm bài' : 'Bắt đầu làm bài'}
+                          </button>
+                        ) : (
+                          <span className="text-xs font-bold text-slate-400 px-3 py-2">
+                            {asg.closedManually
+                              ? 'Đợt bài đã đóng'
+                              : asg.attemptsRemaining === 0
+                                ? 'Đã hoàn thành'
+                                : 'Ngoài thời gian mở'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+
+        {activeTab === 'history' && (
+          <div className="space-y-4">
+            <div>
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900">Lịch sử làm bài</h1>
+              <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4]" />
+              <p className="text-sm text-slate-500 mt-2">
+                Tất cả các lượt làm bài của <strong>{session.displayName}</strong> theo múi giờ Việt Nam.
+              </p>
+            </div>
+            <StudentHistoryTab
+              items={historyItems}
+              loading={historyLoading}
+              error={historyError}
+              onRefresh={loadHistory}
+              onOpenDetail={(it) => openReview(it.submissionId)}
+              onContinueAttempt={handleContinueFromHistory}
+              formatDurationVi={formatDurationVi}
+            />
           </div>
         )}
 
-        {loading ? (
-          <div className="rounded-[22px] bg-white p-10 text-center text-slate-400">
-            Đang tải danh sách bài tập...
-          </div>
-        ) : assignments.length === 0 ? (
-          <div className="rounded-[22px] bg-white p-10 text-center text-slate-400">
-            Hiện tại chưa có bài tập nào được giao cho em.
-          </div>
-        ) : (
+        {activeTab === 'grades' && (
           <div className="space-y-4">
-            {assignments.map((asg) => {
-              const hasActive = Boolean(asg.activeSubmissionId);
-              const canStart = asg.isOpen && (hasActive || asg.attemptsRemaining > 0);
-              return (
-                <div
-                  key={asg.id}
-                  className="rounded-[22px] bg-white p-5 sm:p-6 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-lg font-extrabold text-slate-900">{asg.title}</h2>
-                      <span className="text-xs font-bold text-indigo-700">· Khối {asg.grade}</span>
-                      <span className="text-xs text-slate-500">· {asg.category}</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-600 tabular-nums">
-                      <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 font-extrabold text-indigo-800">
-                        <Clock className="w-3.5 h-3.5 text-indigo-600" />
-                        Thời gian làm bài: {asg.durationMinutes} phút
-                      </span>
-                      {hasActive && asg.activeDeadlineAt && (() => {
-                        const remSec = Math.max(
-                          0,
-                          Math.floor(
-                            (new Date(asg.activeDeadlineAt).getTime() - (dashboardNowMs + dashboardOffsetMs)) / 1000,
-                          ),
-                        );
-                        return (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2.5 py-0.5 font-extrabold text-amber-900 font-mono">
-                            Đang làm · Còn {formatTimer(remSec)}
-                          </span>
-                        );
-                      })()}
-                      <span>Hạn nộp: <strong>{formatVnDateTime(asg.closeAt)}</strong></span>
-                      <span>
-                        Lượt còn lại: <strong>{asg.attemptsRemaining}/{asg.maxAttempts}</strong>
-                      </span>
-                    </div>
-                    {asg.latestSubmission && (
-                      <div className="text-xs font-bold text-emerald-700 pt-1 flex flex-wrap items-center gap-2">
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>
-                          Đã nộp lúc {formatVnDateTime(asg.latestSubmission.submittedAt)} (
-                          {reasonLabel(asg.latestSubmission.submitReason)})
-                        </span>
-                        {asg.latestSubmission.timeSpentSeconds !== null &&
-                          asg.latestSubmission.timeSpentSeconds !== undefined && (
-                            <span className="text-slate-600">
-                              · Thời gian đã làm: <strong className="text-slate-800">{formatDurationVi(asg.latestSubmission.timeSpentSeconds)}</strong>
-                            </span>
-                          )}
-                        {asg.latestSubmission.pendingEssayGrading ? (
-                          <span className="text-amber-700">
-                            · Chờ chấm tự luận
-                            {asg.latestSubmission.canSeeScore && asg.latestSubmission.autoScore !== null && asg.latestSubmission.autoScore !== undefined
-                              ? ` (Điểm TN tạm tính: ${asg.latestSubmission.autoScore})`
-                              : ''}
-                          </span>
-                        ) : (
-                          asg.latestSubmission.canSeeScore &&
-                          asg.latestSubmission.score !== null && (
-                            <span className="text-indigo-700">
-                              · Điểm: {asg.latestSubmission.score}/{asg.latestSubmission.maxScore}
-                            </span>
-                          )
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {asg.latestSubmission && (
-                      <button
-                        type="button"
-                        onClick={() => openReview(asg.latestSubmission!.id)}
-                        className="inline-flex items-center gap-1.5 rounded-2xl bg-[#f1f3f9] hover:bg-[#e2e6f0] px-4 py-2.5 text-xs font-bold text-slate-800 cursor-pointer"
-                      >
-                        <Eye className="w-4 h-4" />
-                        Xem kết quả
-                      </button>
-                    )}
-
-                    {canStart ? (
-                      <button
-                        type="button"
-                        onClick={() => (hasActive ? startOrResumeExam(asg) : setConfirmStartAsg(asg))}
-                        className="btn-primary-gradient inline-flex items-center gap-1.5 rounded-2xl px-5 py-3 text-sm font-bold text-white shadow-md cursor-pointer whitespace-nowrap"
-                      >
-                        <FileText className="w-4 h-4" />
-                        {hasActive ? 'Tiếp tục làm bài' : 'Bắt đầu làm bài'}
-                      </button>
-                    ) : (
-                      <span className="text-xs font-bold text-slate-400 px-3 py-2">
-                        {asg.closedManually
-                          ? 'Đợt bài đã đóng'
-                          : asg.attemptsRemaining === 0
-                            ? 'Đã hoàn thành'
-                            : 'Ngoài thời gian mở'}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+            <div>
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900">Xem điểm</h1>
+              <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4]" />
+              <p className="text-sm text-slate-500 mt-2">
+                Chỉ hiển thị điểm đã được giáo viên công bố cho tài khoản <strong>{session.username}</strong>.
+              </p>
+            </div>
+            <StudentGradesTab
+              items={gradesItems}
+              loading={gradesLoading}
+              error={gradesError}
+              onRefresh={loadGrades}
+              onOpenDetail={(it) => openReview(it.submissionId)}
+            />
           </div>
         )}
       </main>
@@ -1075,6 +1392,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                 <p>
                   <strong>3. Lưu tự động:</strong> Mỗi câu em chọn đều được lưu tức thời trên máy chủ. Nếu tải lại trang, bài làm và thời hạn còn lại vẫn được giữ nguyên.
                 </p>
+                {confirmStartAsg.requireCamera && !confirmStartAsg.cameraExempt && (
+                  <p className="text-indigo-900 font-semibold">
+                    <strong>4. Giám sát camera:</strong> Đợt kiểm tra này yêu cầu giữ camera bật suốt lượt thi và lưu 01 ảnh xác nhận đầu bài (không thu âm, không lưu video). Bước tiếp theo sẽ hướng dẫn em mở camera.
+                  </p>
+                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-1">
@@ -1179,6 +1501,18 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                     <p className="mt-2 text-sm text-slate-700">
                       Nhận xét của thầy: {reviewData.submission.teacherFeedback}
                     </p>
+                  )}
+                  {reviewData.sectionScores && reviewData.sectionScores.length > 0 && (
+                    <div className="flex flex-wrap justify-center gap-2 pt-3 tabular-nums">
+                      {reviewData.sectionScores.map((sec) => (
+                        <span
+                          key={sec.part}
+                          className="rounded-xl bg-white border border-indigo-200 px-3 py-1.5 text-xs font-bold text-indigo-900"
+                        >
+                          {sec.label}: {sec.pending ? 'Chờ chấm' : `${sec.score} / ${sec.maxScore}`}
+                        </span>
+                      ))}
+                    </div>
                   )}
                 </div>
               ) : (
@@ -1301,6 +1635,66 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
         </div>
       )}
     </div>
+      )}
+
+      {/* Self-service Change Password Modal */}
+      <ChangePasswordModal
+        open={showChangePassword}
+        onClose={() => setShowChangePassword(false)}
+        onSuccessRelogin={handleLogoutSafe}
+      />
+
+      {/* Persistent Camera Proctor Overlay (SINGLE <video> element across prep -> review -> exam -> interrupted!) */}
+      <CameraProctorOverlay
+        phase={camera.phase}
+        liveState={camera.liveState}
+        errorMsg={camera.errorMsg}
+        countdown={camera.countdown}
+        snapshotDataUrl={camera.snapshotDataUrl}
+        consentChecked={camera.consentChecked}
+        onConsentChange={camera.setConsentChecked}
+        isResumeFlow={camera.isResumeFlow}
+        hasExistingSnapshot={camera.hasExistingSnapshot}
+        minimized={camera.minimized}
+        onToggleMinimized={() => camera.setMinimized((v) => !v)}
+        showSupport={camera.showSupport}
+        onToggleSupport={() => camera.setShowSupport((v) => !v)}
+        retentionDays={
+          cameraTargetAsg?.cameraRetentionDays ||
+          activeSession?.assignment.cameraRetentionDays ||
+          30
+        }
+        supportContact={
+          cameraTargetAsg?.cameraSupportContact ||
+          activeSession?.assignment.cameraSupportContact ||
+          ''
+        }
+        assignmentTitle={
+          cameraTargetAsg?.title ||
+          activeSession?.assignment.title ||
+          'Bài kiểm tra có giám sát'
+        }
+        bindVideoRef={camera.bindVideoRef}
+        onOpenCamera={() => camera.openCamera({ isReconnect: false })}
+        onStartCountdown={camera.startCountdownAndCapture}
+        onRetake={camera.retakeSnapshot}
+        onConfirmStart={() => {
+          const target = cameraTargetAsg;
+          if (target) startOrResumeExam(target, true);
+        }}
+        onCancel={() => {
+          camera.stopCamera();
+          setCameraTargetAsg(null);
+        }}
+        onReconnect={() => camera.openCamera({ isReconnect: true })}
+        onSubmitDuringInterruption={() => {
+          camera.stopCamera();
+          setCameraExamLocked(false);
+          submitExam('manual');
+        }}
+        startingBusy={cameraStartingBusy}
+      />
+    </>
   );
 };
 

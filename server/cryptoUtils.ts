@@ -143,6 +143,7 @@ export interface TokenPayload {
   teacherId?: string;
   isAdmin?: boolean;
   studentId?: string;
+  tv?: number; // tokenVersion for invalidating old student tokens after password change/reset
   exp: number;
 }
 

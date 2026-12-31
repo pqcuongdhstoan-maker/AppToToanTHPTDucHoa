@@ -9,6 +9,7 @@ import type {
   Exam,
   GradeLevel,
   Question,
+  SectionScoreBreakdown,
   StudentRecord,
   Submission,
   SubmissionAnswerValue,
@@ -1045,6 +1046,246 @@ export async function loadMediaBatch(
     }
   }
   return out;
+}
+
+export async function deleteMediaItem(
+  mode: WorkspaceMode,
+  mediaId: string,
+  requiredOwnerKey?: string,
+): Promise<boolean> {
+  if (!FILE_ID_RE.test(mediaId)) return false;
+  const scopedOwner = requiredOwnerKey ? normalizeOwnerKey(requiredOwnerKey) : null;
+  let removed = false;
+  if (mode === 'demo') {
+    const existing = demoMediaMemory.get(mediaId);
+    if (existing && (!scopedOwner || normalizeOwnerKey(existing.ownerKey) === scopedOwner)) {
+      demoMediaMemory.delete(mediaId);
+      removed = true;
+    }
+  }
+  if (mode === 'real' && HAS_DATABASE) {
+    await initStorage();
+    const sql = getSql();
+    if (scopedOwner) {
+      await sql`DELETE FROM app_media WHERE media_id = ${mediaId} AND COALESCE(owner_key, 'owner_admin') = ${scopedOwner}`;
+    } else {
+      await sql`DELETE FROM app_media WHERE media_id = ${mediaId}`;
+    }
+    return true;
+  }
+  const mediaDir = getMediaDir(mode);
+  const binPath = path.join(mediaDir, `${mediaId}.bin`);
+  const metaPath = path.join(mediaDir, `${mediaId}.json`);
+  if (fs.existsSync(metaPath)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (scopedOwner && normalizeOwnerKey(m?.ownerKey) !== scopedOwner) {
+        return false;
+      }
+    } catch {
+      // ignore corrupted meta
+    }
+  }
+  if (fs.existsSync(binPath)) {
+    try {
+      fs.unlinkSync(binPath);
+      removed = true;
+    } catch {
+      // ignore
+    }
+  }
+  if (fs.existsSync(metaPath)) {
+    try {
+      fs.unlinkSync(metaPath);
+    } catch {
+      // ignore
+    }
+  }
+  return removed;
+}
+
+export async function purgeExpiredCameraSnapshots(
+  mode: WorkspaceMode,
+  ownerKey: string,
+  tws: TenantDataSlice,
+  nowMs: number = Date.now(),
+): Promise<number> {
+  let purgedCount = 0;
+  const nowIso = new Date(nowMs).toISOString();
+  for (const sub of tws.submissions) {
+    if (!sub.cameraSnapshotMediaId || !sub.cameraSnapshotExpiresAt) continue;
+    const expMs = new Date(sub.cameraSnapshotExpiresAt).getTime();
+    if (!Number.isFinite(expMs) || nowMs < expMs) continue;
+    const mediaId = sub.cameraSnapshotMediaId;
+    await deleteMediaItem(mode, mediaId, ownerKey);
+    sub.cameraSnapshotMediaId = undefined;
+    sub.cameraSnapshotDeletedAt = nowIso;
+    sub.cameraSnapshotDeletedReason = 'retention_expired';
+    sub.cameraAccessLogs = [
+      ...(sub.cameraAccessLogs || []),
+      {
+        id: `clog_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        actorRole: 'system',
+        actorUsername: 'system',
+        actorDisplayName: 'Hệ thống tự xóa đúng hạn',
+        action: 'retention_purge',
+        at: nowIso,
+      },
+    ];
+    purgedCount += 1;
+  }
+  return purgedCount;
+}
+
+export function deriveVnSemesterLabel(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(d);
+  const year = Number(parts.find((p) => p.type === 'year')?.value || 0);
+  const month = Number(parts.find((p) => p.type === 'month')?.value || 0);
+  if (!year || !month) return '';
+  if (month >= 8) {
+    return `HK1 (${year}-${year + 1})`;
+  }
+  if (month === 1) {
+    return `HK1 (${year - 1}-${year})`;
+  }
+  return `HK2 (${year - 1}-${year})`;
+}
+
+export function closeActiveCameraTracking(sub: Submission, nowIso: string): void {
+  if (!sub.cameraRequired || sub.cameraExempt) return;
+  if (Array.isArray(sub.cameraInterruptions)) {
+    for (const intr of sub.cameraInterruptions) {
+      if (!intr.endedAt) {
+        intr.endedAt = nowIso;
+        const startMs = new Date(intr.startedAt).getTime();
+        const endMs = new Date(nowIso).getTime();
+        intr.durationSeconds = Number.isFinite(startMs) && Number.isFinite(endMs)
+          ? Math.max(0, Math.round((endMs - startMs) / 1000))
+          : 0;
+      }
+    }
+  }
+  sub.cameraStatus = 'ended';
+  sub.cameraLastHeartbeatAt = nowIso;
+}
+
+export function computeSectionBreakdown(
+  exam: Exam | undefined,
+  sub: Submission,
+): SectionScoreBreakdown[] | undefined {
+  if (!exam || !Array.isArray(exam.questions) || exam.questions.length === 0) return undefined;
+  const qScores = sub.questionScores;
+  if (!qScores || typeof qScores !== 'object') return undefined;
+
+  const partOrder: Array<{ part: 'I' | 'II' | 'III' | 'IV'; label: string }> = [
+    { part: 'I', label: 'Phần I · Trắc nghiệm' },
+    { part: 'II', label: 'Phần II · Đúng / Sai' },
+    { part: 'III', label: 'Phần III · Trả lời ngắn' },
+    { part: 'IV', label: 'Phần IV · Tự luận' },
+  ];
+
+  const buckets: Record<'I' | 'II' | 'III' | 'IV', Question[]> = {
+    I: [],
+    II: [],
+    III: [],
+    IV: [],
+  };
+
+  for (const q of exam.questions) {
+    if (q.type === 'mcq') buckets.I.push(q);
+    else if (q.type === 'true_false') buckets.II.push(q);
+    else if (q.type === 'short_answer') buckets.III.push(q);
+    else if (q.type === 'essay') buckets.IV.push(q);
+  }
+
+  const out: SectionScoreBreakdown[] = [];
+  for (const meta of partOrder) {
+    const qs = buckets[meta.part];
+    if (qs.length === 0) continue;
+    const maxScore = round2(qs.reduce((acc, q) => acc + (Number(q.points) || 0), 0));
+
+    if (meta.part === 'IV' && sub.pendingEssayGrading) {
+      out.push({
+        part: meta.part,
+        label: meta.label,
+        score: null,
+        maxScore,
+        questionCount: qs.length,
+        pending: true,
+      });
+      continue;
+    }
+
+    // Only emit a real section score if we genuinely have stored per-question scores (never divide evenly!)
+    const hasAllQuestionScores = qs.every((q) => typeof qScores[q.id] === 'number' && Number.isFinite(qScores[q.id]));
+    if (hasAllQuestionScores) {
+      const sum = round2(qs.reduce((acc, q) => acc + (qScores[q.id] ?? 0), 0));
+      out.push({
+        part: meta.part,
+        label: meta.label,
+        score: sum,
+        maxScore,
+        questionCount: qs.length,
+      });
+    } else if (meta.part === 'IV' && typeof sub.essayScore === 'number' && Number.isFinite(sub.essayScore)) {
+      out.push({
+        part: meta.part,
+        label: meta.label,
+        score: round2(sub.essayScore),
+        maxScore,
+        questionCount: qs.length,
+      });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function sanitizeSubmissionForStudent(
+  sub: Submission,
+  showScore: boolean,
+): Record<string, any> {
+  const safe: Record<string, any> = {
+    id: sub.id,
+    assignmentId: sub.assignmentId,
+    examId: sub.examId,
+    studentId: sub.studentId,
+    attemptNumber: sub.attemptNumber,
+    status: sub.status,
+    startedAt: sub.startedAt,
+    deadlineAt: sub.deadlineAt,
+    submittedAt: sub.submittedAt,
+    submitReason: sub.submitReason,
+    answers: sub.answers,
+    flaggedQuestionIds: sub.flaggedQuestionIds,
+    pendingEssayGrading: Boolean(sub.pendingEssayGrading),
+    maxScore: sub.maxScore,
+    publishedToParent: Boolean(sub.publishedToParent),
+    cameraRequired: Boolean(sub.cameraRequired),
+    cameraExempt: Boolean(sub.cameraExempt),
+    cameraStatus: sub.cameraStatus,
+    cameraLastHeartbeatAt: sub.cameraLastHeartbeatAt,
+    cameraHasSnapshot: Boolean(sub.cameraSnapshotMediaId),
+  };
+  if (showScore) {
+    safe.autoScore = sub.autoScore;
+    safe.essayScore = sub.essayScore;
+    safe.totalScore = sub.totalScore;
+    safe.questionScores = sub.questionScores;
+    safe.teacherFeedback = sub.teacherFeedback;
+  } else {
+    // Strictly do NOT expose hidden scores, per-question scores, essay scores, or unpublished teacher feedback!
+    safe.autoScore = null;
+    safe.essayScore = null;
+    safe.totalScore = null;
+  }
+  return safe;
 }
 
 const STRICT_DECIMAL_RE = /^[+-]?\d+(?:[.,]\d+)?$/;

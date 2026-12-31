@@ -25,6 +25,8 @@ export interface StoredCredentials {
   parentHash: PasswordHash;
   studentPinEnc?: EncryptedPin;
   parentPinEnc?: EncryptedPin;
+  studentPinSelfChangedAt?: string;
+  tokenVersion?: number;
 }
 
 export function createStoredCredentials(studentPin: string, parentPin: string): StoredCredentials {
@@ -33,6 +35,7 @@ export function createStoredCredentials(studentPin: string, parentPin: string): 
     parentHash: hashSecret(parentPin),
     studentPinEnc: encryptPinForTeacher(studentPin),
     parentPinEnc: encryptPinForTeacher(parentPin),
+    tokenVersion: 0,
   };
 }
 
@@ -50,6 +53,8 @@ export function updateStoredCredentialPin(
   } else {
     base.studentHash = hashSecret(newPin);
     base.studentPinEnc = encryptPinForTeacher(newPin);
+    delete base.studentPinSelfChangedAt;
+    base.tokenVersion = (base.tokenVersion || 0) + 1;
   }
   return base;
 }
