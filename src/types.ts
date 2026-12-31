@@ -396,6 +396,94 @@ export type CameraStatus =
   | 'exempt'
   | 'legacy';
 
+export type LiveCameraParticipantStatus =
+  | 'waiting'
+  | 'connecting'
+  | 'live'
+  | 'reconnecting'
+  | 'interrupted'
+  | 'service_error'
+  | 'ended'
+  | 'exempt'
+  | 'unknown';
+
+export type LiveCameraErrorKind =
+  | 'camera_lost'
+  | 'permission_revoked'
+  | 'network_weak'
+  | 'network_offline'
+  | 'service_error'
+  | 'token_revoked'
+  | 'tab_hidden'
+  | 'stale_signal'
+  | 'unknown';
+
+export type LiveCameraLogEventType =
+  | 'attempt_entered'
+  | 'stream_started'
+  | 'stream_interrupted'
+  | 'stream_restored'
+  | 'stream_ended'
+  | 'teacher_view_opened'
+  | 'teacher_view_closed'
+  | 'token_revoked'
+  | 'service_error'
+  | 'exemption_changed'
+  | 'retention_purge';
+
+export interface LiveCameraReadiness {
+  featureEnabled: boolean;
+  schoolApproved: boolean;
+  policyConfigured: boolean;
+  policyVersion: string;
+  sfuConfigured: boolean;
+  sfuOriginValid: boolean;
+  turnConfigured: boolean;
+  webhookConfigured: boolean;
+  teacherAuthorized: boolean;
+  requiresHttps: boolean;
+  ready: boolean;
+  reasons: string[];
+  guidance: string[];
+  logRetentionDays: number;
+  maxGridTiles: number;
+  transportType: 'livekit_sfu' | 'none';
+  tokenTtlSeconds: number;
+}
+
+export interface LiveCameraStudentStateItem {
+  studentId: string;
+  studentCode: string;
+  studentName: string;
+  classId: string;
+  className: string;
+  submissionId: string | null;
+  attemptNumber: number | null;
+  attemptStatus: 'not_started' | 'in_progress' | 'submitted';
+  cameraExempt: boolean;
+  participantIdentity: string | null;
+  roomNameKey: string | null; // opaque server bucket key ('default' or classId), NEVER raw SFU room secret
+  liveStatus: LiveCameraParticipantStatus;
+  lastSignalAt: string | null;
+  lastErrorReason: string | null;
+  lastErrorKind: LiveCameraErrorKind | null;
+  submittedAt: string | null;
+  hasLegacySnapshot: boolean;
+}
+
+export interface LiveCameraAuditLogItem {
+  id: string;
+  submissionId: string | null;
+  studentId: string | null;
+  studentName: string | null;
+  studentCode: string | null;
+  actorRole: 'student' | 'teacher' | 'system' | 'webhook';
+  actorLabel: string;
+  eventType: LiveCameraLogEventType;
+  detail: string;
+  createdAt: string;
+}
+
 export interface SectionScoreBreakdown {
   part: 'I' | 'II' | 'III' | 'IV';
   label: string;
@@ -432,6 +520,15 @@ export interface Assignment {
   cameraSupportContact?: string;
   cameraExemptStudentIds?: string[];
   cameraExemptionLogs?: CameraExemptionLog[];
+  // Live streaming camera (strictly separate from legacy snapshot-only `requireCamera`)
+  liveCameraEnabled?: boolean;
+  liveCameraIncludeSnapshot?: boolean;
+  liveCameraPolicyVersion?: string;
+  liveCameraLogRetentionDays?: number;
+  liveCameraAssignedTeacherKey?: string;
+  liveCameraAssignedTeacherName?: string;
+  liveCameraRoomScope?: 'assignment' | 'per_class';
+  liveCameraRoomMap?: Record<string, string>;
 }
 
 export interface StudentAttachmentRef {
@@ -487,6 +584,19 @@ export interface Submission {
   cameraLastHeartbeatAt?: string;
   cameraInterruptions?: CameraInterruption[];
   cameraAccessLogs?: CameraAccessLog[];
+  // Live streaming camera snapshot per attempt (never retroactively enabled on legacy attempts!)
+  liveCameraRequired?: boolean;
+  liveCameraExempt?: boolean;
+  liveCameraIncludeSnapshot?: boolean;
+  liveCameraPolicyVersion?: string;
+  liveCameraPolicyAcceptedAt?: string;
+  liveCameraSessionVersion?: number;
+  liveCameraParticipantIdentity?: string;
+  liveCameraRoomName?: string;
+  liveCameraStatus?: LiveCameraParticipantStatus;
+  liveCameraLastSignalAt?: string;
+  liveCameraLastErrorReason?: string;
+  liveCameraAlternativeNote?: string;
 }
 
 export interface StudentHistoryItem {
@@ -514,6 +624,7 @@ export interface StudentHistoryItem {
   pendingEssayGrading: boolean;
   cameraRequired: boolean;
   cameraExempt: boolean;
+  liveCameraRequired?: boolean;
 }
 
 export interface StudentGradeItem {

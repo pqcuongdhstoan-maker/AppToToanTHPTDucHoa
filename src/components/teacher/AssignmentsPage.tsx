@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Camera, Download, Pencil, Plus, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { Camera, Download, Pencil, Plus, Radio, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import {
   DIFFICULTY_LEVELS,
   EXAM_CATEGORIES,
@@ -11,10 +11,12 @@ import {
   type Exam,
   type ExamCategory,
   type GradeLevel,
+  type LiveCameraReadiness,
   type ScoreVisibilityPolicy,
   type StudentRecord,
   type Submission,
 } from '../../types';
+import { LiveCameraRoomModal } from './LiveCameraRoomModal';
 import { apiFetch, formatVnDateTime, getAuthToken, removeDiacritics, toLocalDateTimeInputValue } from '../../lib/api';
 import {
   canonicalizeCategoryLabel,
@@ -38,6 +40,7 @@ interface EnrichedAssignment extends Assignment {
   submittedCount: number;
   inProgressCount: number;
   completionStatus: 'closed' | 'no_submission' | 'in_progress' | 'completed';
+  canViewLiveCamera?: boolean;
 }
 
 interface TeacherSubmissionView extends Submission {
@@ -105,6 +108,12 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const [formRequireCamera, setFormRequireCamera] = useState(false);
   const [formCameraRetentionDays, setFormCameraRetentionDays] = useState(30);
   const [formCameraSupportContact, setFormCameraSupportContact] = useState('');
+  const [formLiveCameraEnabled, setFormLiveCameraEnabled] = useState(false);
+  const [formLiveCameraIncludeSnapshot, setFormLiveCameraIncludeSnapshot] = useState(false);
+  const [formLiveCameraRoomScope, setFormLiveCameraRoomScope] = useState<'assignment' | 'per_class'>('assignment');
+  const [liveReadiness, setLiveReadiness] = useState<LiveCameraReadiness | null>(null);
+  const [liveReadinessLoading, setLiveReadinessLoading] = useState(false);
+  const [liveRoomAssignmentId, setLiveRoomAssignmentId] = useState<string | null>(null);
 
   // Edit Assignment Metadata Modal (never edits source exam or reopens closed assignment!)
   const [editingAsg, setEditingAsg] = useState<EnrichedAssignment | null>(null);
@@ -131,6 +140,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     assignment: Assignment;
     exam: Exam | null;
     rows: ProgressRow[];
+    canViewLiveCamera?: boolean;
   } | null>(null);
   const [gradingRow, setGradingRow] = useState<ProgressRow | null>(null);
   const [essayScoreInput, setEssayScoreInput] = useState('');
@@ -226,8 +236,16 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     setFormRequireCamera(false);
     setFormCameraRetentionDays(30);
     setFormCameraSupportContact('');
+    setFormLiveCameraEnabled(false);
+    setFormLiveCameraIncludeSnapshot(false);
+    setFormLiveCameraRoomScope('assignment');
     setShowCreate(true);
     setError('');
+    setLiveReadinessLoading(true);
+    apiFetch<LiveCameraReadiness>('/api/teacher/live-camera/readiness')
+      .then((res) => setLiveReadiness(res))
+      .catch(() => setLiveReadiness(null))
+      .finally(() => setLiveReadinessLoading(false));
   };
 
   const handleSelectExamInModal = (id: string) => {
@@ -316,9 +334,12 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
           examCategory: formCategory,
           examLessonIds: formLessonIds,
           examDifficulty: formDifficulty,
-          requireCamera: formRequireCamera,
+          requireCamera: formLiveCameraEnabled ? formLiveCameraIncludeSnapshot : formRequireCamera,
           cameraRetentionDays: formCameraRetentionDays,
           cameraSupportContact: formCameraSupportContact.trim(),
+          liveCameraEnabled: formLiveCameraEnabled,
+          liveCameraIncludeSnapshot: formLiveCameraEnabled ? formLiveCameraIncludeSnapshot : false,
+          liveCameraRoomScope: formLiveCameraRoomScope,
         }),
       });
       setShowCreate(false);
@@ -332,9 +353,12 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const openProgress = async (asgId: string) => {
     setError('');
     try {
-      const res = await apiFetch<{ assignment: Assignment; exam: Exam | null; rows: ProgressRow[] }>(
-        `/api/teacher/assignments/${asgId}/progress`,
-      );
+      const res = await apiFetch<{
+        assignment: Assignment;
+        exam: Exam | null;
+        rows: ProgressRow[];
+        canViewLiveCamera?: boolean;
+      }>(`/api/teacher/assignments/${asgId}/progress`);
       setProgressData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể tải tiến độ làm bài.');
@@ -431,10 +455,27 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   };
 
   const cameraStatusBadge = (sub: TeacherSubmissionView | null, exemptForAsg?: boolean) => {
-    if (exemptForAsg || sub?.cameraExempt) {
+    if (exemptForAsg || sub?.cameraExempt || sub?.liveCameraExempt) {
       return <span className="inline-flex rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-700">Miễn trừ</span>;
     }
     if (!sub) return <span className="text-xs text-slate-400">Chưa bắt đầu</span>;
+    if (sub.liveCameraRequired) {
+      switch (sub.liveCameraStatus) {
+        case 'live':
+          return <span className="inline-flex rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">Đang truyền</span>;
+        case 'connecting':
+        case 'reconnecting':
+          return <span className="inline-flex rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">Đang kết nối</span>;
+        case 'interrupted':
+          return <span className="inline-flex rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-800">Bị gián đoạn</span>;
+        case 'service_error':
+          return <span className="inline-flex rounded-full bg-orange-100 px-2 py-0.5 text-[11px] font-bold text-orange-800">Lỗi dịch vụ</span>;
+        case 'ended':
+          return <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-700">Đã kết thúc</span>;
+        default:
+          return <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600">Chưa xác định</span>;
+      }
+    }
     if (!sub.cameraRequired) return <span className="text-xs text-slate-400">Bài cũ / Tắt</span>;
     switch (sub.cameraStatus) {
       case 'active':
@@ -746,12 +787,17 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                               {a.examCategory}
                             </span>
                           )}
-                          {a.requireCamera && (
+                          {a.liveCameraEnabled ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-cyan-50 border border-cyan-200 px-2 py-0.5 text-[11px] font-bold text-cyan-800 whitespace-nowrap">
+                              <Radio className="w-3 h-3" />
+                              Camera trực tiếp
+                            </span>
+                          ) : a.requireCamera ? (
                             <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-bold text-indigo-700 whitespace-nowrap">
                               <Camera className="w-3 h-3" />
                               Camera suốt bài
                             </span>
-                          )}
+                          ) : null}
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
                           {a.examTitle} · Khối {a.examGrade} · {a.examDifficulty} · {a.examTopic}
@@ -1101,7 +1147,118 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 </div>
               </div>
 
-              {/* Camera Proctoring Option */}
+              {/* Live Streaming Camera Option (gated strictly by server readiness!) */}
+              <div className={`rounded-2xl border p-4 space-y-3 ${
+                liveReadiness?.ready ? 'border-cyan-200 bg-cyan-50/55' : 'border-slate-200 bg-slate-50/70'
+              }`}>
+                <label className={`flex items-start gap-2.5 ${liveReadiness?.ready ? 'cursor-pointer' : 'cursor-not-allowed opacity-80'}`}>
+                  <input
+                    type="checkbox"
+                    disabled={!liveReadiness?.ready}
+                    checked={formLiveCameraEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setFormLiveCameraEnabled(next);
+                      if (next) setFormRequireCamera(false);
+                    }}
+                    className="mt-0.5 w-4 h-4 rounded accent-cyan-600"
+                  />
+                  <div className="text-xs sm:text-sm">
+                    <div className="font-extrabold text-slate-900 flex flex-wrap items-center gap-1.5">
+                      <Radio className="w-4 h-4 text-cyan-700" />
+                      Yêu cầu mở camera và truyền hình trực tiếp cho giáo viên suốt bài kiểm tra
+                    </div>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Chỉ giáo viên phụ trách đợt này được xem trực tiếp từ khi học sinh bấm bắt đầu đến khi nộp bài hoặc hết giờ. <strong>Không thu âm, không lưu video, không tự chụp định kỳ, không AI nhận dạng khuôn mặt, không có đường dẫn công khai.</strong>
+                    </p>
+                  </div>
+                </label>
+
+                {liveReadinessLoading && (
+                  <div className="text-xs text-slate-500">Đang kiểm tra điều kiện hạ tầng &amp; phê duyệt phía máy chủ...</div>
+                )}
+
+                {!liveReadinessLoading && liveReadiness && !liveReadiness.ready && (
+                  <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-950 space-y-1.5">
+                    <div className="font-extrabold">Chưa thể bật truyền camera trực tiếp (bài thường vẫn giao bình thường):</div>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {liveReadiness.reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                    {liveReadiness.guidance.length > 0 && (
+                      <div className="pt-1 text-[11px] text-amber-900">
+                        <strong>Hướng xử lý:</strong> {liveReadiness.guidance[0]}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {formLiveCameraEnabled && liveReadiness?.ready && (
+                  <div className="space-y-2.5 pt-1 text-xs">
+                    <div className="rounded-xl bg-white border border-cyan-200 p-3 text-cyan-950 space-y-1">
+                      <div>• <strong>Người được xem:</strong> Chỉ tài khoản giáo viên tạo/phụ trách đợt này (các học sinh khác, phụ huynh và giáo viên khác bị chặn tại máy chủ truyền hình).</div>
+                      <div>• <strong>Thời điểm truyền:</strong> Từ lúc học sinh xác nhận bắt đầu đến khi nộp bài, hết giờ hoặc bị đóng lượt.</div>
+                      <div>• <strong>Nhật ký sự kiện kỹ thuật:</strong> Tự xóa sau <strong>{liveReadiness.logRetentionDays} ngày</strong> (không lưu ảnh/video/token).</div>
+                    </div>
+
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formLiveCameraIncludeSnapshot}
+                        onChange={(e) => setFormLiveCameraIncludeSnapshot(e.target.checked)}
+                        className="mt-0.5 rounded accent-indigo-600"
+                      />
+                      <span className="text-slate-700">
+                        Kèm lưu riêng 01 ảnh xác nhận đầu bài theo cơ chế cũ đã duyệt (không dùng ảnh giả làm video trực tiếp).
+                      </span>
+                    </label>
+
+                    {formClassIds.length > 1 && (
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Phạm vi phòng truyền hình</label>
+                        <select
+                          value={formLiveCameraRoomScope}
+                          onChange={(e) => setFormLiveCameraRoomScope(e.target.value as 'assignment' | 'per_class')}
+                          className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                        >
+                          <option value="assignment">Một phòng chung cho các lớp trong đợt giao</option>
+                          <option value="per_class">Tách phòng riêng theo từng lớp</option>
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {formLiveCameraIncludeSnapshot && (
+                        <div>
+                          <label className="block font-bold text-slate-700 mb-1">Tự xóa ảnh xác nhận sau (ngày)</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={365}
+                            value={formCameraRetentionDays}
+                            onChange={(e) => setFormCameraRetentionDays(Math.max(1, Math.min(365, Number(e.target.value) || 30)))}
+                            className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                          />
+                        </div>
+                      )}
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Đầu mối hỗ trợ khi lỗi camera</label>
+                        <input
+                          type="text"
+                          value={formCameraSupportContact}
+                          onChange={(e) => setFormCameraSupportContact(e.target.value)}
+                          placeholder="Ví dụ: Thầy Cường · 0981931093"
+                          className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Legacy Camera Proctoring Option (Snapshot-only — kept strictly separate from live stream!) */}
+              {!formLiveCameraEnabled && (
               <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4 space-y-3">
                 <label className="flex items-start gap-2.5 cursor-pointer">
                   <input
@@ -1113,10 +1270,10 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                   <div className="text-xs sm:text-sm">
                     <div className="font-extrabold text-indigo-950 flex items-center gap-1.5">
                       <Camera className="w-4 h-4 text-indigo-600" />
-                      Yêu cầu mở camera suốt bài kiểm tra
+                      Chỉ lưu 01 ảnh xác nhận đầu bài &amp; theo dõi mốc bật camera (cơ chế cũ)
                     </div>
                     <p className="text-xs text-slate-600 mt-0.5">
-                      Học sinh giữ camera bật liên tục từ lúc bắt đầu đến khi nộp bài và lưu 01 ảnh xác nhận đầu bài (không thu âm, không ghi video, không gửi ảnh cho AI).
+                      Không truyền hình trực tiếp. Không thu âm, không ghi video, không gửi ảnh cho AI.
                     </p>
                   </div>
                 </label>
@@ -1151,6 +1308,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                   </div>
                 )}
               </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
                 <button
@@ -1191,7 +1349,17 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {progressData.assignment.liveCameraEnabled && progressData.canViewLiveCamera && (
+                  <button
+                    type="button"
+                    onClick={() => setLiveRoomAssignmentId(progressData.assignment.id)}
+                    className="btn-primary-gradient inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
+                  >
+                    <Radio className="w-4 h-4" />
+                    Xem camera trực tiếp
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={exportGradebookExcel}
@@ -1220,7 +1388,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                     <th className="py-3.5 px-4">ĐIỂM</th>
                     <th className="py-3.5 px-4">THỜI ĐIỂM NỘP</th>
                     <th className="py-3.5 px-4">LÝ DO NỘP</th>
-                    {(progressData.assignment.requireCamera || progressData.rows.some((x) => x.submission?.cameraRequired)) && (
+                    {(progressData.assignment.requireCamera || progressData.assignment.liveCameraEnabled || progressData.rows.some((x) => x.submission?.cameraRequired || x.submission?.liveCameraRequired)) && (
                       <th className="py-3.5 px-4">CAMERA GIÁM SÁT</th>
                     )}
                     <th className="py-3.5 px-4 text-right">CHẤM / PHỤ HUYNH</th>
@@ -1229,7 +1397,9 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 <tbody className="divide-y divide-slate-100 text-sm">
                   {progressData.rows.map((r) => {
                     const showCamCol = Boolean(
-                      progressData.assignment.requireCamera || progressData.rows.some((x) => x.submission?.cameraRequired),
+                      progressData.assignment.requireCamera ||
+                        progressData.assignment.liveCameraEnabled ||
+                        progressData.rows.some((x) => x.submission?.cameraRequired || x.submission?.liveCameraRequired),
                     );
                     const intrCount = r.submission?.cameraInterruptions?.length || 0;
                     return (
@@ -1290,7 +1460,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                                   Xem giám sát
                                 </button>
                               )}
-                              {progressData.assignment.requireCamera && (
+                              {(progressData.assignment.requireCamera || progressData.assignment.liveCameraEnabled) && (
                                 <button
                                   type="button"
                                   onClick={() => handleToggleCameraExemption(r, !r.cameraExemptForAssignment)}
@@ -1637,40 +1807,57 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 label="Chương và bài học của đợt giao"
               />
 
-              <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4 space-y-2.5">
-                <label className="flex items-start gap-2.5 cursor-pointer">
+              {editingAsg.liveCameraEnabled ? (
+                <div className="rounded-2xl border border-cyan-200 bg-cyan-50/60 p-4 text-xs text-cyan-950 space-y-1.5">
+                  <div className="font-extrabold flex items-center gap-1.5">
+                    <Radio className="w-4 h-4 text-cyan-700" />
+                    Đợt giao này đang dùng chế độ truyền camera trực tiếp
+                  </div>
+                  <p className="text-slate-700">Không thay đổi hồi tố cấu hình camera giữa chừng. Giáo viên có thể cập nhật đầu mối hỗ trợ bên dưới hoặc vào Tiến độ để duyệt miễn trừ cho từng em.</p>
                   <input
-                    type="checkbox"
-                    checked={editRequireCamera}
-                    onChange={(e) => setEditRequireCamera(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 rounded accent-indigo-600"
+                    type="text"
+                    value={editCameraSupportContact}
+                    onChange={(e) => setEditCameraSupportContact(e.target.value)}
+                    placeholder="Đầu mối hỗ trợ khi lỗi camera"
+                    className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs mt-1"
                   />
-                  <div className="text-xs">
-                    <div className="font-extrabold text-indigo-950">Yêu cầu mở camera suốt bài kiểm tra (chỉ áp dụng lượt mới)</div>
-                    <p className="text-slate-600 mt-0.5">Các lượt đang làm trước đó giữ nguyên cấu hình cũ, không bắt bật camera đột ngột.</p>
-                  </div>
-                </label>
-                {editRequireCamera && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4 space-y-2.5">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
                     <input
-                      type="number"
-                      min={1}
-                      max={365}
-                      value={editCameraRetentionDays}
-                      onChange={(e) => setEditCameraRetentionDays(Math.max(1, Math.min(365, Number(e.target.value) || 30)))}
-                      placeholder="Số ngày lưu ảnh"
-                      className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                      type="checkbox"
+                      checked={editRequireCamera}
+                      onChange={(e) => setEditRequireCamera(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded accent-indigo-600"
                     />
-                    <input
-                      type="text"
-                      value={editCameraSupportContact}
-                      onChange={(e) => setEditCameraSupportContact(e.target.value)}
-                      placeholder="Đầu mối hỗ trợ"
-                      className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
-                    />
-                  </div>
-                )}
-              </div>
+                    <div className="text-xs">
+                      <div className="font-extrabold text-indigo-950">Yêu cầu mở camera suốt bài kiểm tra (cơ chế cũ · chỉ áp dụng lượt mới)</div>
+                      <p className="text-slate-600 mt-0.5">Không tự chuyển sang truyền hình trực tiếp. Để bật truyền trực tiếp, vui lòng tạo đợt giao bài mới.</p>
+                    </div>
+                  </label>
+                  {editRequireCamera && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        value={editCameraRetentionDays}
+                        onChange={(e) => setEditCameraRetentionDays(Math.max(1, Math.min(365, Number(e.target.value) || 30)))}
+                        placeholder="Số ngày lưu ảnh"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={editCameraSupportContact}
+                        onChange={(e) => setEditCameraSupportContact(e.target.value)}
+                        placeholder="Đầu mối hỗ trợ"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
@@ -1879,6 +2066,16 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {/* Live Camera Room Modal (Real WebRTC SFU subscribe-only viewer for assigned teacher) */}
+      {liveRoomAssignmentId && (
+        <LiveCameraRoomModal
+          assignmentId={liveRoomAssignmentId}
+          onClose={() => {
+            setLiveRoomAssignmentId(null);
+            if (progressData) openProgress(progressData.assignment.id);
+          }}
+        />
       )}
     </div>
   );

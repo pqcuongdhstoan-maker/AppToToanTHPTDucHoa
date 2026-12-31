@@ -104,8 +104,45 @@ import {
   validateExamPublishable,
   type TenantDataSlice,
 } from './server/store.ts';
+import {
+  deriveOpaqueRoomName,
+  deriveStudentParticipantIdentity,
+  deriveTeacherParticipantIdentity,
+  deleteLiveKitRoom,
+  evaluateLiveCameraReadiness,
+  getLiveCameraConfig,
+  isTeacherAuthorizedForLiveCameraAssignment,
+  mintStudentPublishToken,
+  mintTeacherViewToken,
+  normalizeWebhookEventTimeMs,
+  removeLiveKitParticipant,
+  verifyLiveKitWebhook,
+} from './server/liveCamera.ts';
+import {
+  appendLiveCameraLog,
+  claimWebhookEventId,
+  deleteLiveCameraDataForAssignment,
+  findLiveCameraRoom,
+  getLiveCameraSession,
+  getLiveCameraSessionByRoomIdentity,
+  initLiveCameraStorage,
+  listLiveCameraLogsForAssignment,
+  listLiveCameraSessionsForAssignment,
+  registerLiveCameraRoom,
+  revokeLiveCameraSession,
+  updateLiveCameraSessionStatus,
+  upsertLiveCameraSession,
+} from './server/liveCameraStore.ts';
 import { sanitizeUploadedImageMetadata } from './server/imageSanitizer.ts';
-import type { StudentGradeItem, StudentHistoryItem } from './src/types.ts';
+import type {
+  LiveCameraAuditLogItem,
+  LiveCameraErrorKind,
+  LiveCameraLogEventType,
+  LiveCameraParticipantStatus,
+  LiveCameraStudentStateItem,
+  StudentGradeItem,
+  StudentHistoryItem,
+} from './src/types.ts';
 
 interface AuthedRequest extends Request {
   session?: TokenPayload;
@@ -288,11 +325,284 @@ function getRequestTenant(req: AuthedRequest): { ownerKey: string; tws: TenantDa
   return { ownerKey, tws };
 }
 
+function getTeacherKey(session: TokenPayload): string {
+  return isAdminSession(session) ? OWNER_ADMIN_KEY : getStaffOwnerKey(session.teacherId!);
+}
+
+function sanitizeAssignmentForTeacher(asg: Assignment): Omit<Assignment, 'liveCameraRoomMap' | 'liveCameraAssignedTeacherKey'> {
+  const { liveCameraRoomMap: _rm, liveCameraAssignedTeacherKey: _tk, ...safe } = asg;
+  return safe;
+}
+
+function sanitizeAssignmentForStudent(asg: Assignment): Omit<Assignment, 'examSnapshot' | 'cameraExemptionLogs' | 'liveCameraRoomMap' | 'liveCameraAssignedTeacherKey'> {
+  const {
+    examSnapshot: _es,
+    cameraExemptionLogs: _cl,
+    liveCameraRoomMap: _rm,
+    liveCameraAssignedTeacherKey: _tk,
+    ...safe
+  } = asg;
+  return safe;
+}
+
+async function terminateLiveCameraAttempt(opts: {
+  mode: 'demo' | 'real';
+  ownerKey: string;
+  sub: Submission;
+  reason: string;
+  eventType: LiveCameraLogEventType;
+  actorRole: 'student' | 'teacher' | 'system' | 'webhook';
+  actorKey: string;
+  actorLabel: string;
+  nextStatus?: 'ended' | 'exempt' | 'interrupted';
+  retentionDays?: number;
+}): Promise<void> {
+  if (!opts.sub.liveCameraRequired) return;
+  const nowIso = new Date().toISOString();
+  const nextStatus = opts.nextStatus || 'ended';
+  const cfg = getLiveCameraConfig();
+  const retentionDays = opts.retentionDays || cfg.logRetentionDays;
+
+  opts.sub.liveCameraStatus = nextStatus;
+  opts.sub.liveCameraLastSignalAt = nowIso;
+  opts.sub.liveCameraLastErrorReason = opts.reason;
+  opts.sub.liveCameraSessionVersion = (opts.sub.liveCameraSessionVersion || 1) + 1;
+
+  if (nextStatus === 'ended' || nextStatus === 'exempt') {
+    await revokeLiveCameraSession({
+      mode: opts.mode,
+      ownerKey: opts.ownerKey,
+      submissionId: opts.sub.id,
+      nextStatus,
+      reason: opts.reason,
+      nowIso,
+    }).catch(() => {});
+  } else {
+    const existing = await getLiveCameraSession(opts.mode, opts.sub.id).catch(() => null);
+    if (existing) {
+      await upsertLiveCameraSession({
+        ...existing,
+        status: 'interrupted',
+        sessionVersion: existing.sessionVersion + 1,
+        lastSignalAt: nowIso,
+        lastErrorReason: opts.reason,
+        lastErrorKind: 'camera_lost',
+        updatedAt: nowIso,
+      }).catch(() => {});
+    }
+  }
+
+  // Immediately kick participant from SFU (best-effort; never block submit/logout!)
+  if (opts.sub.liveCameraRoomName && opts.sub.liveCameraParticipantIdentity) {
+    removeLiveKitParticipant(opts.sub.liveCameraRoomName, opts.sub.liveCameraParticipantIdentity).catch(() => {});
+  }
+
+  await appendLiveCameraLog({
+    mode: opts.mode,
+    ownerKey: opts.ownerKey,
+    assignmentId: opts.sub.assignmentId,
+    submissionId: opts.sub.id,
+    studentId: opts.sub.studentId,
+    actorRole: opts.actorRole,
+    actorKey: opts.actorKey,
+    actorLabel: opts.actorLabel,
+    eventType: opts.eventType,
+    detail: opts.reason,
+    retentionDays,
+  }).catch(() => {});
+}
+
 export async function createApiApp(): Promise<Express> {
   await initStorage();
+  await initLiveCameraStorage();
 
   const app = express();
   app.set('trust proxy', 1);
+
+  // LiveKit signed webhook MUST receive raw bytes for cryptographic SHA-256 body verification
+  app.post(
+    '/api/live-camera/webhook',
+    express.raw({ type: ['application/webhook+json', 'application/json'], limit: '1mb' }),
+    async (req, res) => {
+      try {
+        const rawBody = Buffer.isBuffer(req.body)
+          ? req.body
+          : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}), 'utf8');
+        const verified = verifyLiveKitWebhook(rawBody, req.headers.authorization);
+        if (!verified.ok) {
+          res.status(401).json({ error: 'Chữ ký webhook không hợp lệ.' });
+          return;
+        }
+        const ev = verified.event;
+        const roomName = String(ev.room?.name || '').trim();
+        const eventType = String(ev.event || '').trim();
+        const eventId = String(ev.id || '').trim();
+        if (!roomName || !eventType) {
+          res.status(200).json({ ok: true, ignored: true });
+          return;
+        }
+
+        // Ignore duplicate webhook deliveries
+        if (eventId) {
+          const isNew = await claimWebhookEventId(eventId, roomName, eventType);
+          if (!isNew) {
+            res.status(200).json({ ok: true, duplicate: true });
+            return;
+          }
+        }
+
+        const roomRec = await findLiveCameraRoom(roomName);
+        if (!roomRec) {
+          res.status(200).json({ ok: true, ignored: true });
+          return;
+        }
+
+        const identity = String(ev.participant?.identity || '').trim();
+        if (!identity || !identity.startsWith('stu_')) {
+          res.status(200).json({ ok: true, ignored: true });
+          return;
+        }
+
+        const sess = await getLiveCameraSessionByRoomIdentity(roomName, identity);
+        if (!sess) {
+          // Unknown participant identity in our isolated room — kick immediately!
+          removeLiveKitParticipant(roomName, identity).catch(() => {});
+          res.status(200).json({ ok: true, evicted: true });
+          return;
+        }
+
+        const evTs = normalizeWebhookEventTimeMs(ev.createdAt);
+        const nowIso = new Date().toISOString();
+        const cfg = getLiveCameraConfig();
+
+        // Parse non-PII session version from metadata
+        let metaSv = 0;
+        if (ev.participant?.metadata) {
+          try {
+            const parsedMeta = JSON.parse(ev.participant.metadata) as { sv?: number };
+            if (Number.isFinite(parsedMeta.sv)) metaSv = Number(parsedMeta.sv);
+          } catch {
+            // ignore
+          }
+        }
+
+        // If session is revoked/ended/exempt OR token carries stale session version, evict immediately!
+        if (
+          eventType === 'participant_joined' ||
+          eventType === 'track_published'
+        ) {
+          const isStaleVersion = metaSv > 0 && metaSv < sess.sessionVersion;
+          if (sess.revokedAt || sess.status === 'ended' || sess.status === 'exempt' || isStaleVersion || !cfg.featureEnabled) {
+            removeLiveKitParticipant(roomName, identity).catch(() => {});
+            await appendLiveCameraLog({
+              mode: sess.mode,
+              ownerKey: sess.ownerKey,
+              assignmentId: sess.assignmentId,
+              submissionId: sess.submissionId,
+              studentId: sess.studentId,
+              actorRole: 'webhook',
+              actorKey: 'livekit_webhook',
+              actorLabel: 'Máy chủ SFU',
+              eventType: 'token_revoked',
+              detail: 'Đã chặn và ngắt kết nối vé cũ/đã thu hồi khi cố tham gia lại phòng.',
+              retentionDays: cfg.logRetentionDays,
+            }).catch(() => {});
+            res.status(200).json({ ok: true, evicted: true });
+            return;
+          }
+        }
+
+        // Map LiveKit event strictly to server status (monotonic timestamp enforced inside store!)
+        if (eventType === 'track_published' && ev.track?.type === 'VIDEO' && ev.track?.source === 'CAMERA') {
+          const { updated } = await updateLiveCameraSessionStatus({
+            mode: sess.mode,
+            ownerKey: sess.ownerKey,
+            submissionId: sess.submissionId,
+            status: 'live',
+            reason: null,
+            errorKind: null,
+            nowIso,
+            webhookEventTs: evTs,
+          });
+          if (updated) {
+            const evKind: LiveCameraLogEventType = sess.status === 'interrupted' ? 'stream_restored' : 'stream_started';
+            await appendLiveCameraLog({
+              mode: sess.mode,
+              ownerKey: sess.ownerKey,
+              assignmentId: sess.assignmentId,
+              submissionId: sess.submissionId,
+              studentId: sess.studentId,
+              actorRole: 'webhook',
+              actorKey: 'livekit_webhook',
+              actorLabel: 'Máy chủ SFU',
+              eventType: evKind,
+              detail: evKind === 'stream_restored' ? 'Luồng camera đã phát lại qua SFU.' : 'Bắt đầu phát luồng camera qua SFU.',
+              retentionDays: cfg.logRetentionDays,
+            }).catch(() => {});
+          }
+        } else if (eventType === 'track_published' && (ev.track?.source === 'MICROPHONE' || ev.track?.source === 'SCREEN_SHARE' || ev.track?.type === 'AUDIO')) {
+          // Defense-in-depth: unexpected non-camera track must be kicked immediately!
+          removeLiveKitParticipant(roomName, identity).catch(() => {});
+          await appendLiveCameraLog({
+            mode: sess.mode,
+            ownerKey: sess.ownerKey,
+            assignmentId: sess.assignmentId,
+            submissionId: sess.submissionId,
+            studentId: sess.studentId,
+            actorRole: 'webhook',
+            actorKey: 'livekit_webhook',
+            actorLabel: 'Máy chủ SFU',
+            eventType: 'token_revoked',
+            detail: 'Đã ngắt kết nối vì phát hiện nguồn không được phép (chỉ cho phép video camera).',
+            retentionDays: cfg.logRetentionDays,
+          }).catch(() => {});
+        } else if (eventType === 'track_unpublished' || eventType === 'participant_left') {
+          const { updated } = await updateLiveCameraSessionStatus({
+            mode: sess.mode,
+            ownerKey: sess.ownerKey,
+            submissionId: sess.submissionId,
+            status: 'interrupted',
+            reason: eventType === 'participant_left' ? 'Học sinh đã rời phòng truyền hình.' : 'Luồng video camera tạm dừng phát.',
+            errorKind: 'camera_lost',
+            nowIso,
+            webhookEventTs: evTs,
+          });
+          if (updated) {
+            await appendLiveCameraLog({
+              mode: sess.mode,
+              ownerKey: sess.ownerKey,
+              assignmentId: sess.assignmentId,
+              submissionId: sess.submissionId,
+              studentId: sess.studentId,
+              actorRole: 'webhook',
+              actorKey: 'livekit_webhook',
+              actorLabel: 'Máy chủ SFU',
+              eventType: 'stream_interrupted',
+              detail: eventType === 'participant_left' ? 'Tín hiệu rời phòng truyền hình.' : 'Luồng video tạm ngừng.',
+              retentionDays: cfg.logRetentionDays,
+            }).catch(() => {});
+          }
+        } else if (eventType === 'participant_joined') {
+          await updateLiveCameraSessionStatus({
+            mode: sess.mode,
+            ownerKey: sess.ownerKey,
+            submissionId: sess.submissionId,
+            status: 'connecting',
+            reason: null,
+            errorKind: null,
+            nowIso,
+            webhookEventTs: evTs,
+          });
+        }
+
+        res.status(200).json({ ok: true });
+      } catch (err) {
+        console.error('Live camera webhook error:', err);
+        res.status(500).json({ error: 'Webhook processing error' });
+      }
+    },
+  );
+
   app.use(express.json({ limit: '20mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -318,6 +628,7 @@ export async function createApiApp(): Promise<Express> {
     if (
       !HAS_DATABASE ||
       req.path === '/health' ||
+      req.path === '/live-camera/webhook' ||
       req.path === '/auth/logout' ||
       req.path === '/teacher/demo/reset'
     ) {
@@ -701,9 +1012,55 @@ export async function createApiApp(): Promise<Express> {
     res.status(400).json({ error: 'Vai trò dùng thử không hợp lệ.' });
   });
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', async (req, res) => {
     const token = extractBearer(req);
-    if (token) revokeSessionToken(token);
+    if (token) {
+      const payload = verifySessionToken(token);
+      if (payload?.role === 'student' && payload.studentId) {
+        try {
+          const ownerKey = resolveSessionOwnerKey(payload);
+          if (HAS_DATABASE && payload.mode === 'real') {
+            const ctx = await loadRealWorkspaceContext(ownerKey);
+            const tws = ctx.ws.teacherWorkspaces?.[ownerKey] || ctx.ws;
+            for (const sub of tws.submissions) {
+              if (sub.studentId === payload.studentId && sub.status === 'in_progress' && sub.liveCameraRequired) {
+                await terminateLiveCameraAttempt({
+                  mode: payload.mode,
+                  ownerKey,
+                  sub,
+                  reason: 'Học sinh đã đăng xuất khỏi ứng dụng.',
+                  eventType: 'stream_interrupted',
+                  actorRole: 'student',
+                  actorKey: payload.studentId,
+                  actorLabel: payload.username,
+                  nextStatus: 'interrupted',
+                });
+              }
+            }
+          } else {
+            const tws = getTenantWorkspace(payload.mode, ownerKey);
+            for (const sub of tws.submissions) {
+              if (sub.studentId === payload.studentId && sub.status === 'in_progress' && sub.liveCameraRequired) {
+                await terminateLiveCameraAttempt({
+                  mode: payload.mode,
+                  ownerKey,
+                  sub,
+                  reason: 'Học sinh đã đăng xuất khỏi ứng dụng.',
+                  eventType: 'stream_interrupted',
+                  actorRole: 'student',
+                  actorKey: payload.studentId,
+                  actorLabel: payload.username,
+                  nextStatus: 'interrupted',
+                });
+              }
+            }
+          }
+        } catch {
+          // Best-effort revocation must never block logout
+        }
+      }
+      revokeSessionToken(token);
+    }
     res.json({ ok: true });
   });
 
@@ -1249,10 +1606,26 @@ export async function createApiApp(): Promise<Express> {
     res.json(target);
   });
 
-  app.delete('/api/teacher/students/:id', requirePerm('students'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
-    ws.students = ws.students.filter((s) => s.id !== req.params.id);
-    delete ws.credentials[req.params.id];
+  app.delete('/api/teacher/students/:id', requirePerm('students'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
+    const sid = req.params.id;
+    for (const sub of ws.submissions) {
+      if (sub.studentId === sid && sub.status === 'in_progress' && sub.liveCameraRequired) {
+        await terminateLiveCameraAttempt({
+          mode: req.session!.mode,
+          ownerKey,
+          sub,
+          reason: 'Tài khoản học sinh đã bị xóa khỏi danh sách.',
+          eventType: 'token_revoked',
+          actorRole: 'teacher',
+          actorKey: getTeacherKey(req.session!),
+          actorLabel: req.session!.username,
+          nextStatus: 'ended',
+        });
+      }
+    }
+    ws.students = ws.students.filter((s) => s.id !== sid);
+    delete ws.credentials[sid];
     persistIfReal(req.session!.mode);
     res.json({ ok: true });
   });
@@ -1281,8 +1654,8 @@ export async function createApiApp(): Promise<Express> {
     });
   });
 
-  app.post('/api/teacher/students/:id/toggle-lock', requirePerm('students'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+  app.post('/api/teacher/students/:id/toggle-lock', requirePerm('students'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const target = ws.students.find((s) => s.id === req.params.id);
     if (!target) {
       res.status(404).json({ error: 'Không tìm thấy học sinh.' });
@@ -1293,6 +1666,23 @@ export async function createApiApp(): Promise<Express> {
       target.parentLocked = !target.parentLocked;
     } else {
       target.studentLocked = !target.studentLocked;
+      if (target.studentLocked) {
+        for (const sub of ws.submissions) {
+          if (sub.studentId === target.id && sub.status === 'in_progress' && sub.liveCameraRequired) {
+            await terminateLiveCameraAttempt({
+              mode: req.session!.mode,
+              ownerKey,
+              sub,
+              reason: 'Tài khoản học sinh đã bị giáo viên tạm khóa.',
+              eventType: 'token_revoked',
+              actorRole: 'teacher',
+              actorKey: getTeacherKey(req.session!),
+              actorLabel: req.session!.username,
+              nextStatus: 'ended',
+            });
+          }
+        }
+      }
     }
     persistIfReal(req.session!.mode);
     res.json(target);
@@ -2796,8 +3186,22 @@ export async function createApiApp(): Promise<Express> {
   // =========================================================================
   // TEACHER: ASSIGNMENTS & PROGRESS & MANUAL GRADING (Strictly tenant-isolated)
   // =========================================================================
+  app.get('/api/teacher/live-camera/readiness', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const resolved = resolveActiveTeacher(req, res);
+    if (!resolved) return;
+    const teacherKey = getTeacherKey(req.session!);
+    const readiness = evaluateLiveCameraReadiness({
+      teacherKey,
+      username: req.session!.username,
+      hasAssignmentsPermission: true,
+      isLocked: false,
+    });
+    res.json(readiness);
+  });
+
   app.get('/api/teacher/assignments', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+    const { ownerKey, tws: ws } = getRequestTenant(req);
+    const teacherKey = getTeacherKey(req.session!);
     const items = ws.assignments.map((asg) => {
       const exam = resolveAssignmentExam(ws, asg);
       const classNames = asg.classIds
@@ -2836,7 +3240,7 @@ export async function createApiApp(): Promise<Express> {
           : asg.examTopic ?? exam?.topic ?? 'Tổng hợp ôn thi';
 
       return {
-        ...asg,
+        ...sanitizeAssignmentForTeacher(asg),
         examSnapshot: undefined,
         examTitle: exam?.title || 'Đề đã xóa',
         examGrade: resolvedGrade,
@@ -2850,13 +3254,25 @@ export async function createApiApp(): Promise<Express> {
         submittedCount,
         inProgressCount,
         completionStatus,
+        canViewLiveCamera: isTeacherAuthorizedForLiveCameraAssignment({
+          assignment: asg,
+          callerOwnerKey: ownerKey,
+          callerTeacherKey: teacherKey,
+          assignmentOwnerKey: ownerKey,
+        }),
       };
     });
     res.json({ assignments: items });
   });
 
-  app.post('/api/teacher/assignments', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+  app.post('/api/teacher/assignments', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
+    const resolved = resolveActiveTeacher(req, res);
+    if (!resolved) return;
+    const teacherKey = getTeacherKey(req.session!);
+    const teacherDisplayName = resolved.isAdmin
+      ? (getWorkspace(req.session!.mode).teacher?.displayName || req.session!.username)
+      : (resolved.staff?.displayName || req.session!.username);
     const body = req.body || {};
     const exam = ws.exams.find((e) => e.id === body.examId);
     if (!exam) {
@@ -2940,8 +3356,89 @@ export async function createApiApp(): Promise<Express> {
         ? body.cameraSupportContact.trim().slice(0, 200)
         : undefined;
 
+    const wantsLiveCamera = Boolean(body.liveCameraEnabled);
+    let liveCameraIncludeSnapshot = false;
+    let liveCameraPolicyVersion: string | undefined;
+    let liveCameraLogRetentionDays: number | undefined;
+    let liveCameraAssignedTeacherKey: string | undefined;
+    let liveCameraAssignedTeacherName: string | undefined;
+    let liveCameraRoomScope: 'assignment' | 'per_class' | undefined;
+    let liveCameraRoomMap: Record<string, string> | undefined;
+
+    const assignmentId = generateId('asg');
+
+    if (wantsLiveCamera) {
+      const readiness = evaluateLiveCameraReadiness({
+        teacherKey,
+        username: req.session!.username,
+        hasAssignmentsPermission: true,
+        isLocked: false,
+      });
+      if (!readiness.ready) {
+        res.status(readiness.teacherAuthorized ? 503 : 403).json({
+          error: readiness.reasons[0] || 'Hệ thống camera trực tiếp chưa sẵn sàng để giao đợt mới.',
+          reasons: readiness.reasons,
+          guidance: readiness.guidance,
+          liveCameraNotReady: true,
+        });
+        return;
+      }
+      liveCameraIncludeSnapshot = Boolean(body.liveCameraIncludeSnapshot);
+      liveCameraPolicyVersion = readiness.policyVersion;
+      liveCameraLogRetentionDays = readiness.logRetentionDays;
+      liveCameraAssignedTeacherKey = teacherKey;
+      liveCameraAssignedTeacherName = teacherDisplayName;
+      liveCameraRoomScope = body.liveCameraRoomScope === 'per_class' ? 'per_class' : 'assignment';
+      liveCameraRoomMap = {};
+      const nowIso = new Date().toISOString();
+
+      if (liveCameraRoomScope === 'per_class') {
+        const stuClassIds = new Set<string>();
+        for (const sid of recipientSet) {
+          const stu = ws.students.find((s) => s.id === sid);
+          if (stu?.classId) stuClassIds.add(stu.classId);
+        }
+        if (stuClassIds.size === 0) {
+          const defaultRoom = deriveOpaqueRoomName(req.session!.mode, ownerKey, assignmentId);
+          liveCameraRoomMap.default = defaultRoom;
+          await registerLiveCameraRoom({
+            roomName: defaultRoom,
+            mode: req.session!.mode,
+            ownerKey,
+            assignmentId,
+            classId: null,
+            createdAt: nowIso,
+          });
+        } else {
+          for (const cid of stuClassIds) {
+            const roomName = deriveOpaqueRoomName(req.session!.mode, ownerKey, assignmentId, cid);
+            liveCameraRoomMap[cid] = roomName;
+            await registerLiveCameraRoom({
+              roomName,
+              mode: req.session!.mode,
+              ownerKey,
+              assignmentId,
+              classId: cid,
+              createdAt: nowIso,
+            });
+          }
+        }
+      } else {
+        const defaultRoom = deriveOpaqueRoomName(req.session!.mode, ownerKey, assignmentId);
+        liveCameraRoomMap.default = defaultRoom;
+        await registerLiveCameraRoom({
+          roomName: defaultRoom,
+          mode: req.session!.mode,
+          ownerKey,
+          assignmentId,
+          classId: null,
+          createdAt: nowIso,
+        });
+      }
+    }
+
     const assignment: Assignment = {
-      id: generateId('asg'),
+      id: assignmentId,
       title: String(body.title || exam.title).trim(),
       examId: exam.id,
       classIds,
@@ -2962,16 +3459,25 @@ export async function createApiApp(): Promise<Express> {
       examSnapshot: snapshotExam,
       closedManually: false,
       createdAt: new Date().toISOString(),
-      requireCamera: Boolean(body.requireCamera),
+      // NEVER auto-convert legacy `requireCamera` into live streaming; keep snapshot-only flag explicit!
+      requireCamera: wantsLiveCamera ? liveCameraIncludeSnapshot : Boolean(body.requireCamera),
       cameraRetentionDays,
       cameraSupportContact,
       cameraExemptStudentIds: [],
       cameraExemptionLogs: [],
+      liveCameraEnabled: wantsLiveCamera ? true : undefined,
+      liveCameraIncludeSnapshot: wantsLiveCamera ? liveCameraIncludeSnapshot : undefined,
+      liveCameraPolicyVersion,
+      liveCameraLogRetentionDays,
+      liveCameraAssignedTeacherKey,
+      liveCameraAssignedTeacherName,
+      liveCameraRoomScope,
+      liveCameraRoomMap,
     };
 
     ws.assignments.unshift(assignment);
     persistIfReal(req.session!.mode);
-    res.status(201).json(assignment);
+    res.status(201).json(sanitizeAssignmentForTeacher(assignment));
   });
 
   // Update assignment metadata (title, grade/lessons, category, difficulty) without mutating source exam or reopening closed assignments
@@ -3011,6 +3517,21 @@ export async function createApiApp(): Promise<Express> {
         : existing.examTopic;
 
     const rawRetention = body.cameraRetentionDays !== undefined ? Number(body.cameraRetentionDays) : NaN;
+    // Strictly forbid retroactively enabling live camera streaming on an existing assignment that already has attempts!
+    if (body.liveCameraEnabled === true && !existing.liveCameraEnabled) {
+      const hasAnyAttempt = ws.submissions.some((s) => s.assignmentId === existing.id);
+      if (hasAnyAttempt) {
+        res.status(409).json({
+          error: 'Không thể bật camera trực tiếp cho đợt giao đã có lượt làm bài. Hãy tạo một đợt giao mới.',
+        });
+        return;
+      }
+      res.status(400).json({
+        error: 'Để bật truyền camera trực tiếp, vui lòng tạo đợt giao bài mới để học sinh được thông báo đầy đủ từ đầu.',
+      });
+      return;
+    }
+
     const updated: Assignment = {
       ...existing,
       title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : existing.title,
@@ -3020,7 +3541,10 @@ export async function createApiApp(): Promise<Express> {
       examTopic: nextTopic,
       examDifficulty: body.examDifficulty || existing.examDifficulty,
       // Camera toggle only applies to NEW attempts; pre-existing in-progress attempts preserve their cameraRequired snapshot!
-      requireCamera: body.requireCamera !== undefined ? Boolean(body.requireCamera) : existing.requireCamera,
+      // NEVER auto-convert `requireCamera` into liveCameraEnabled!
+      requireCamera: existing.liveCameraEnabled
+        ? Boolean(existing.liveCameraIncludeSnapshot)
+        : (body.requireCamera !== undefined ? Boolean(body.requireCamera) : existing.requireCamera),
       cameraRetentionDays: Number.isFinite(rawRetention)
         ? Math.max(1, Math.min(365, Math.round(rawRetention)))
         : existing.cameraRetentionDays,
@@ -3033,7 +3557,7 @@ export async function createApiApp(): Promise<Express> {
     };
     ws.assignments[idx] = updated;
     persistIfReal(req.session!.mode);
-    res.json({ ...updated, examSnapshot: undefined });
+    res.json({ ...sanitizeAssignmentForTeacher(updated), examSnapshot: undefined });
   });
 
   app.get('/api/teacher/assignments/:id/progress', requirePerm('assignments'), async (req: AuthedRequest, res) => {
@@ -3050,9 +3574,10 @@ export async function createApiApp(): Promise<Express> {
 
     const toTeacherSubView = (sub: Submission) => ({
       ...sub,
-      // Never leak raw mediaId directly in bulk progress payload — teacher fetches one-by-one via audited endpoint
+      // Never leak raw mediaId or room secrets directly in bulk progress payload
       cameraSnapshotMediaId: undefined,
       cameraStartRequestId: undefined,
+      liveCameraRoomName: undefined,
       hasCameraSnapshot: Boolean(sub.cameraSnapshotMediaId),
       cameraSnapshotExpired: sub.cameraSnapshotDeletedReason === 'retention_expired',
       cameraSnapshotDeletedByTeacher: sub.cameraSnapshotDeletedReason === 'teacher_deleted',
@@ -3081,11 +3606,467 @@ export async function createApiApp(): Promise<Express> {
       };
     });
 
-    res.json({ assignment: asg, exam: exam || null, rows });
+    const teacherKey = getTeacherKey(req.session!);
+    const canViewLiveCamera = isTeacherAuthorizedForLiveCameraAssignment({
+      assignment: asg,
+      callerOwnerKey: ownerKey,
+      callerTeacherKey: teacherKey,
+      assignmentOwnerKey: ownerKey,
+    });
+    res.json({
+      assignment: sanitizeAssignmentForTeacher(asg),
+      exam: exam || null,
+      rows,
+      canViewLiveCamera,
+    });
   });
 
-  app.post('/api/teacher/assignments/:id/camera-exemption', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+  // =========================================================================
+  // TEACHER: LIVE CAMERA PROCTORING ROOM (Strictly isolated, subscribe-only!)
+  // =========================================================================
+  app.get('/api/teacher/assignments/:id/live-camera/state', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const resolved = resolveActiveTeacher(req, res);
+      if (!resolved) return;
+      const teacherKey = getTeacherKey(req.session!);
+      const asg = ws.assignments.find((a) => a.id === req.params.id);
+      if (!asg) {
+        res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+        return;
+      }
+      if (!asg.liveCameraEnabled) {
+        res.status(403).json({ error: 'Đợt giao bài này không bật chế độ camera trực tiếp.' });
+        return;
+      }
+      if (
+        !isTeacherAuthorizedForLiveCameraAssignment({
+          assignment: asg,
+          callerOwnerKey: ownerKey,
+          callerTeacherKey: teacherKey,
+          assignmentOwnerKey: ownerKey,
+        })
+      ) {
+        res.status(403).json({ error: 'Bạn không phải giáo viên được phân công giám sát đợt kiểm tra này.' });
+        return;
+      }
+
+      const cfg = getLiveCameraConfig();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const exam = resolveAssignmentExam(ws, asg);
+      let mutatedSubs = false;
+
+      // Auto-close expired in-progress attempts independently of student browser
+      for (const sub of ws.submissions) {
+        if (sub.assignmentId === asg.id && sub.status === 'in_progress') {
+          if (nowMs >= new Date(sub.deadlineAt).getTime() || asg.closedManually) {
+            sub.status = 'submitted';
+            sub.submittedAt = nowIso;
+            sub.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
+            closeActiveCameraTracking(sub, nowIso);
+            if (exam) {
+              const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
+              sub.autoScore = graded.autoScore;
+              sub.totalScore = graded.totalScore;
+              sub.pendingEssayGrading = graded.pendingEssayGrading;
+              sub.questionScores = graded.questionScores;
+            }
+            mutatedSubs = true;
+            await terminateLiveCameraAttempt({
+              mode: req.session!.mode,
+              ownerKey,
+              sub,
+              reason: asg.closedManually ? 'Đợt giao đã đóng.' : 'Hết giờ làm bài.',
+              eventType: 'stream_ended',
+              actorRole: 'system',
+              actorKey: 'system',
+              actorLabel: 'Hệ thống',
+              nextStatus: 'ended',
+              retentionDays: asg.liveCameraLogRetentionDays || cfg.logRetentionDays,
+            });
+          }
+        }
+      }
+      if (mutatedSubs) {
+        persistIfReal(req.session!.mode);
+      }
+
+      const sessions = await listLiveCameraSessionsForAssignment(req.session!.mode, ownerKey, asg.id);
+      const sessBySubId = new Map(sessions.map((s) => [s.submissionId, s]));
+      const exemptSet = new Set(asg.cameraExemptStudentIds || []);
+      const roomKeys = Object.keys(asg.liveCameraRoomMap || { default: '' });
+      const classesMap = new Map<string, { id: string; name: string }>();
+
+      const students: LiveCameraStudentStateItem[] = asg.recipientIds.map((sid) => {
+        const stu = ws.students.find((s) => s.id === sid);
+        const cls = ws.classrooms.find((c) => c.id === stu?.classId);
+        if (cls) classesMap.set(cls.id, { id: cls.id, name: cls.name });
+
+        const subs = ws.submissions
+          .filter((s) => s.assignmentId === asg.id && s.studentId === sid)
+          .sort((a, b) => b.attemptNumber - a.attemptNumber);
+        const latest = subs[0] || null;
+        const isExempt = exemptSet.has(sid) || Boolean(latest?.liveCameraExempt);
+        const roomNameKey =
+          asg.liveCameraRoomScope === 'per_class' && cls?.id && asg.liveCameraRoomMap?.[cls.id]
+            ? cls.id
+            : 'default';
+
+        if (!latest) {
+          return {
+            studentId: sid,
+            studentCode: stu?.code || sid,
+            studentName: stu?.fullName || 'Học sinh đã xóa',
+            classId: stu?.classId || '',
+            className: cls?.name || '—',
+            submissionId: null,
+            attemptNumber: null,
+            attemptStatus: 'not_started',
+            cameraExempt: isExempt,
+            participantIdentity: null,
+            roomNameKey,
+            liveStatus: isExempt ? 'exempt' : 'waiting',
+            lastSignalAt: null,
+            lastErrorReason: null,
+            lastErrorKind: null,
+            submittedAt: null,
+            hasLegacySnapshot: false,
+          };
+        }
+
+        if (latest.status === 'submitted') {
+          return {
+            studentId: sid,
+            studentCode: stu?.code || sid,
+            studentName: stu?.fullName || 'Học sinh đã xóa',
+            classId: stu?.classId || '',
+            className: cls?.name || '—',
+            submissionId: latest.id,
+            attemptNumber: latest.attemptNumber,
+            attemptStatus: 'submitted',
+            cameraExempt: isExempt,
+            participantIdentity: null,
+            roomNameKey,
+            liveStatus: 'ended',
+            lastSignalAt: latest.submittedAt || null,
+            lastErrorReason: null,
+            lastErrorKind: null,
+            submittedAt: latest.submittedAt || null,
+            hasLegacySnapshot: Boolean(latest.cameraSnapshotMediaId),
+          };
+        }
+
+        // In-progress attempt
+        if (isExempt) {
+          return {
+            studentId: sid,
+            studentCode: stu?.code || sid,
+            studentName: stu?.fullName || 'Học sinh đã xóa',
+            classId: stu?.classId || '',
+            className: cls?.name || '—',
+            submissionId: latest.id,
+            attemptNumber: latest.attemptNumber,
+            attemptStatus: 'in_progress',
+            cameraExempt: true,
+            participantIdentity: null,
+            roomNameKey,
+            liveStatus: 'exempt',
+            lastSignalAt: latest.liveCameraLastSignalAt || null,
+            lastErrorReason: null,
+            lastErrorKind: null,
+            submittedAt: null,
+            hasLegacySnapshot: Boolean(latest.cameraSnapshotMediaId),
+          };
+        }
+
+        if (!latest.liveCameraRequired) {
+          // Pre-existing legacy attempt started without live camera
+          return {
+            studentId: sid,
+            studentCode: stu?.code || sid,
+            studentName: stu?.fullName || 'Học sinh đã xóa',
+            classId: stu?.classId || '',
+            className: cls?.name || '—',
+            submissionId: latest.id,
+            attemptNumber: latest.attemptNumber,
+            attemptStatus: 'in_progress',
+            cameraExempt: false,
+            participantIdentity: null,
+            roomNameKey,
+            liveStatus: 'unknown',
+            lastSignalAt: latest.cameraLastHeartbeatAt || null,
+            lastErrorReason: 'Lượt làm cũ không áp dụng truyền hình trực tiếp.',
+            lastErrorKind: 'unknown',
+            submittedAt: null,
+            hasLegacySnapshot: Boolean(latest.cameraSnapshotMediaId),
+          };
+        }
+
+        const sess = sessBySubId.get(latest.id);
+        let liveStatus: LiveCameraParticipantStatus = sess?.status || latest.liveCameraStatus || 'unknown';
+        let lastSignalAt = sess?.lastSignalAt || latest.liveCameraLastSignalAt || null;
+        let lastErrorReason = sess?.lastErrorReason || latest.liveCameraLastErrorReason || null;
+        let lastErrorKind: LiveCameraErrorKind | null = sess?.lastErrorKind || null;
+
+        // Server-side stale signal detection (handles abrupt browser close independently!)
+        if (
+          (liveStatus === 'live' || liveStatus === 'connecting' || liveStatus === 'reconnecting') &&
+          lastSignalAt
+        ) {
+          const ageSec = (nowMs - new Date(lastSignalAt).getTime()) / 1000;
+          if (Number.isFinite(ageSec) && ageSec > cfg.staleSignalSeconds) {
+            liveStatus = 'interrupted';
+            lastErrorKind = 'stale_signal';
+            lastErrorReason = `Không nhận tín hiệu trong ${Math.round(ageSec)} giây (có thể đóng trình duyệt hoặc mất mạng).`;
+          }
+        }
+
+        return {
+          studentId: sid,
+          studentCode: stu?.code || sid,
+          studentName: stu?.fullName || 'Học sinh đã xóa',
+          classId: stu?.classId || '',
+          className: cls?.name || '—',
+          submissionId: latest.id,
+          attemptNumber: latest.attemptNumber,
+          attemptStatus: 'in_progress',
+          cameraExempt: false,
+          participantIdentity: sess?.participantIdentity || latest.liveCameraParticipantIdentity || null,
+          roomNameKey,
+          liveStatus,
+          lastSignalAt,
+          lastErrorReason,
+          lastErrorKind,
+          submittedAt: null,
+          hasLegacySnapshot: Boolean(latest.cameraSnapshotMediaId),
+        };
+      });
+
+      const counts = {
+        all: students.length,
+        live: students.filter((s) => s.liveStatus === 'live').length,
+        connecting: students.filter((s) => s.liveStatus === 'connecting' || s.liveStatus === 'reconnecting').length,
+        interrupted: students.filter((s) => s.liveStatus === 'interrupted' || s.liveStatus === 'service_error').length,
+        waiting: students.filter((s) => s.liveStatus === 'waiting').length,
+        unknown: students.filter((s) => s.liveStatus === 'unknown').length,
+        done: students.filter((s) => s.attemptStatus === 'submitted' || s.liveStatus === 'ended').length,
+        exempt: students.filter((s) => s.liveStatus === 'exempt').length,
+      };
+
+      res.json({
+        assignment: {
+          id: asg.id,
+          title: asg.title,
+          classNames: Array.from(classesMap.values()).map((c) => c.name),
+          teacherName: asg.liveCameraAssignedTeacherName || req.session!.displayName || req.session!.username,
+          totalRecipients: students.length,
+          liveCameraIncludeSnapshot: Boolean(asg.liveCameraIncludeSnapshot),
+          liveCameraLogRetentionDays: asg.liveCameraLogRetentionDays || cfg.logRetentionDays,
+          liveCameraRoomScope: asg.liveCameraRoomScope || 'assignment',
+          roomKeys,
+          closedManually: asg.closedManually,
+        },
+        classes: Array.from(classesMap.values()),
+        students,
+        counts,
+        readiness: evaluateLiveCameraReadiness({
+          teacherKey,
+          username: req.session!.username,
+          hasAssignmentsPermission: true,
+          isLocked: false,
+        }),
+        staleSignalSeconds: cfg.staleSignalSeconds,
+        serverTime: nowIso,
+      });
+    } catch (err) {
+      console.error('Teacher live camera state error:', err);
+      res.status(500).json({ error: 'Không thể tải trạng thái phòng camera trực tiếp.' });
+    }
+  });
+
+  app.post('/api/teacher/assignments/:id/live-camera/token', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const resolved = resolveActiveTeacher(req, res);
+      if (!resolved) return;
+      const teacherKey = getTeacherKey(req.session!);
+      const asg = ws.assignments.find((a) => a.id === req.params.id);
+      if (!asg) {
+        res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+        return;
+      }
+      if (!asg.liveCameraEnabled) {
+        res.status(403).json({ error: 'Đợt giao bài này không bật camera trực tiếp.' });
+        return;
+      }
+      if (
+        !isTeacherAuthorizedForLiveCameraAssignment({
+          assignment: asg,
+          callerOwnerKey: ownerKey,
+          callerTeacherKey: teacherKey,
+          assignmentOwnerKey: ownerKey,
+        })
+      ) {
+        res.status(403).json({ error: 'Bạn không có quyền xem camera trực tiếp của đợt giao này.' });
+        return;
+      }
+      const readiness = evaluateLiveCameraReadiness({
+        teacherKey,
+        username: req.session!.username,
+        hasAssignmentsPermission: true,
+        isLocked: false,
+      });
+      if (!readiness.ready) {
+        res.status(503).json({
+          error: readiness.reasons[0] || 'Hệ thống truyền hình trực tiếp chưa sẵn sàng.',
+          reasons: readiness.reasons,
+          guidance: readiness.guidance,
+          liveCameraNotReady: true,
+        });
+        return;
+      }
+
+      // Strictly look up server-derived opaque room name — NEVER trust client-supplied roomName!
+      const requestedRoomKey = String(req.body?.roomKey || 'default').trim();
+      const roomMap = asg.liveCameraRoomMap || {};
+      const roomName = roomMap[requestedRoomKey] || roomMap.default || Object.values(roomMap)[0];
+      if (!roomName) {
+        res.status(404).json({ error: 'Chưa khởi tạo phòng truyền hình hợp lệ cho đợt giao này.' });
+        return;
+      }
+
+      const cfg = getLiveCameraConfig();
+      const identity = deriveTeacherParticipantIdentity(ownerKey, asg.id, teacherKey, req.session!.sid);
+      const minted = mintTeacherViewToken({
+        cfg,
+        roomName,
+        participantIdentity: identity,
+        viewSessionVersion: 1,
+      });
+
+      const actorLabel = resolved.isAdmin
+        ? 'Quản trị viên (GV phụ trách)'
+        : (resolved.staff?.displayName || req.session!.username);
+      await appendLiveCameraLog({
+        mode: req.session!.mode,
+        ownerKey,
+        assignmentId: asg.id,
+        actorRole: 'teacher',
+        actorKey: teacherKey,
+        actorLabel,
+        eventType: 'teacher_view_opened',
+        detail: requestedRoomKey === 'default'
+          ? 'Giáo viên mở phòng xem trực tiếp.'
+          : 'Giáo viên mở phòng xem trực tiếp theo lớp.',
+        retentionDays: asg.liveCameraLogRetentionDays || cfg.logRetentionDays,
+      }).catch(() => {});
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        sfuUrl: cfg.sfuUrl,
+        token: minted.token,
+        expiresAt: minted.expiresAt,
+        roomKey: requestedRoomKey,
+        participantIdentity: identity,
+        staleSignalSeconds: cfg.staleSignalSeconds,
+      });
+    } catch (err) {
+      console.error('Teacher live camera token error:', err);
+      res.status(500).json({ error: 'Không thể cấp vé xem camera trực tiếp.' });
+    }
+  });
+
+  app.post('/api/teacher/assignments/:id/live-camera/close-view', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const resolved = resolveActiveTeacher(req, res);
+      if (!resolved) return;
+      const teacherKey = getTeacherKey(req.session!);
+      const asg = ws.assignments.find((a) => a.id === req.params.id);
+      if (!asg || !isTeacherAuthorizedForLiveCameraAssignment({
+        assignment: asg,
+        callerOwnerKey: ownerKey,
+        callerTeacherKey: teacherKey,
+        assignmentOwnerKey: ownerKey,
+      })) {
+        res.status(403).json({ error: 'Không có quyền thao tác phòng xem này.' });
+        return;
+      }
+      const identity = deriveTeacherParticipantIdentity(ownerKey, asg.id, teacherKey, req.session!.sid);
+      const roomMap = asg.liveCameraRoomMap || {};
+      const requestedRoomKey = String(req.body?.roomKey || 'default').trim();
+      const roomName = roomMap[requestedRoomKey] || roomMap.default || Object.values(roomMap)[0];
+      if (roomName) {
+        removeLiveKitParticipant(roomName, identity).catch(() => {});
+      }
+      const cfg = getLiveCameraConfig();
+      const actorLabel = resolved.isAdmin
+        ? 'Quản trị viên (GV phụ trách)'
+        : (resolved.staff?.displayName || req.session!.username);
+      await appendLiveCameraLog({
+        mode: req.session!.mode,
+        ownerKey,
+        assignmentId: asg.id,
+        actorRole: 'teacher',
+        actorKey: teacherKey,
+        actorLabel,
+        eventType: 'teacher_view_closed',
+        detail: 'Giáo viên dừng xem trực tiếp (không đóng đợt, không nộp bài thay học sinh).',
+        retentionDays: asg.liveCameraLogRetentionDays || cfg.logRetentionDays,
+      }).catch(() => {});
+      res.json({ ok: true });
+    } catch {
+      res.json({ ok: true });
+    }
+  });
+
+  app.get('/api/teacher/assignments/:id/live-camera/logs', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const resolved = resolveActiveTeacher(req, res);
+      if (!resolved) return;
+      const teacherKey = getTeacherKey(req.session!);
+      const asg = ws.assignments.find((a) => a.id === req.params.id);
+      if (!asg) {
+        res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+        return;
+      }
+      if (!isTeacherAuthorizedForLiveCameraAssignment({
+        assignment: asg,
+        callerOwnerKey: ownerKey,
+        callerTeacherKey: teacherKey,
+        assignmentOwnerKey: ownerKey,
+      })) {
+        res.status(403).json({ error: 'Bạn không có quyền xem nhật ký camera của đợt giao này.' });
+        return;
+      }
+      const rawLogs = await listLiveCameraLogsForAssignment(req.session!.mode, ownerKey, asg.id, 200);
+      const stuMap = new Map(ws.students.map((s) => [s.id, s]));
+      const logs: LiveCameraAuditLogItem[] = rawLogs.map((l) => {
+        const stu = l.studentId ? stuMap.get(l.studentId) : undefined;
+        return {
+          id: l.id,
+          submissionId: l.submissionId,
+          studentId: l.studentId,
+          studentName: stu?.fullName || null,
+          studentCode: stu?.code || null,
+          actorRole: l.actorRole,
+          actorLabel: l.actorLabel,
+          eventType: l.eventType,
+          detail: l.detail,
+          createdAt: l.createdAt,
+        };
+      });
+      res.json({ logs, retentionDays: asg.liveCameraLogRetentionDays || getLiveCameraConfig().logRetentionDays });
+    } catch (err) {
+      console.error('Teacher live camera logs error:', err);
+      res.status(500).json({ error: 'Không thể tải nhật ký camera trực tiếp.' });
+    }
+  });
+
+  app.post('/api/teacher/assignments/:id/camera-exemption', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const asg = ws.assignments.find((a) => a.id === req.params.id);
     if (!asg) {
       res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
@@ -3127,9 +4108,56 @@ export async function createApiApp(): Promise<Express> {
           closeActiveCameraTracking(sub, nowIso);
           sub.cameraExempt = true;
           sub.cameraStatus = 'exempt';
-        } else if (sub.cameraRequired) {
+          if (sub.liveCameraRequired) {
+            sub.liveCameraExempt = true;
+            await terminateLiveCameraAttempt({
+              mode: req.session!.mode,
+              ownerKey,
+              sub,
+              reason: reason ? `Giáo viên duyệt miễn trừ: ${reason}` : 'Giáo viên duyệt miễn trừ camera.',
+              eventType: 'exemption_changed',
+              actorRole: 'teacher',
+              actorKey: getTeacherKey(req.session!),
+              actorLabel: actorDisplayName,
+              nextStatus: 'exempt',
+              retentionDays: asg.liveCameraLogRetentionDays,
+            });
+          }
+        } else if (sub.cameraRequired || sub.liveCameraRequired) {
           sub.cameraExempt = false;
           if (sub.cameraStatus === 'exempt') sub.cameraStatus = 'interrupted';
+          if (sub.liveCameraRequired) {
+            sub.liveCameraExempt = false;
+            sub.liveCameraStatus = 'interrupted';
+            sub.liveCameraLastSignalAt = nowIso;
+            sub.liveCameraLastErrorReason = 'Giáo viên đã hủy miễn trừ camera — em vui lòng kết nối lại.';
+            const existingSess = await getLiveCameraSession(req.session!.mode, sub.id).catch(() => null);
+            if (existingSess) {
+              await upsertLiveCameraSession({
+                ...existingSess,
+                status: 'interrupted',
+                revokedAt: null,
+                sessionVersion: existingSess.sessionVersion + 1,
+                lastSignalAt: nowIso,
+                lastErrorReason: sub.liveCameraLastErrorReason,
+                lastErrorKind: 'camera_lost',
+                updatedAt: nowIso,
+              }).catch(() => {});
+            }
+            await appendLiveCameraLog({
+              mode: req.session!.mode,
+              ownerKey,
+              assignmentId: asg.id,
+              submissionId: sub.id,
+              studentId: sub.studentId,
+              actorRole: 'teacher',
+              actorKey: getTeacherKey(req.session!),
+              actorLabel: actorDisplayName,
+              eventType: 'exemption_changed',
+              detail: 'Giáo viên hủy miễn trừ camera cho học sinh.',
+              retentionDays: asg.liveCameraLogRetentionDays || getLiveCameraConfig().logRetentionDays,
+            }).catch(() => {});
+          }
         }
         sub.cameraAccessLogs = [
           ...(sub.cameraAccessLogs || []),
@@ -3247,8 +4275,8 @@ export async function createApiApp(): Promise<Express> {
     }
   });
 
-  app.post('/api/teacher/assignments/:id/close', requirePerm('assignments'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+  app.post('/api/teacher/assignments/:id/close', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const asg = ws.assignments.find((a) => a.id === req.params.id);
     if (!asg) {
       res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
@@ -3258,8 +4286,8 @@ export async function createApiApp(): Promise<Express> {
     const exam = resolveAssignmentExam(ws, asg);
     const now = new Date().toISOString();
 
-    // Auto-submit any currently in-progress attempts
-    ws.submissions.forEach((sub) => {
+    // Auto-submit any currently in-progress attempts & immediately revoke live camera streams!
+    for (const sub of ws.submissions) {
       if (sub.assignmentId === asg.id && sub.status === 'in_progress') {
         sub.status = 'submitted';
         sub.submittedAt = now;
@@ -3272,11 +4300,31 @@ export async function createApiApp(): Promise<Express> {
           sub.pendingEssayGrading = graded.pendingEssayGrading;
           sub.questionScores = graded.questionScores;
         }
+        if (sub.liveCameraRequired) {
+          await terminateLiveCameraAttempt({
+            mode: req.session!.mode,
+            ownerKey,
+            sub,
+            reason: 'Giáo viên đã đóng đợt giao bài.',
+            eventType: 'stream_ended',
+            actorRole: 'teacher',
+            actorKey: getTeacherKey(req.session!),
+            actorLabel: req.session!.username,
+            nextStatus: 'ended',
+            retentionDays: asg.liveCameraLogRetentionDays,
+          });
+        }
       }
-    });
+    }
+
+    if (asg.liveCameraRoomMap) {
+      for (const roomName of Object.values(asg.liveCameraRoomMap)) {
+        deleteLiveKitRoom(roomName).catch(() => {});
+      }
+    }
 
     persistIfReal(req.session!.mode);
-    res.json({ ok: true, assignment: asg });
+    res.json({ ok: true, assignment: sanitizeAssignmentForTeacher(asg) });
   });
 
   app.delete('/api/teacher/assignments/:id', requirePerm('assignments'), async (req: AuthedRequest, res) => {
@@ -3326,9 +4374,16 @@ export async function createApiApp(): Promise<Express> {
         }
       }
 
+      const roomNamesFromMap = Object.values(asg.liveCameraRoomMap || {});
       ws.assignments = ws.assignments.filter((a) => a.id !== asg.id);
       ws.submissions = remainingSubs;
       persistIfReal(req.session!.mode);
+
+      // Tear down LiveKit rooms & purge live camera metadata/logs
+      const storedRoomNames = await deleteLiveCameraDataForAssignment(req.session!.mode, ownerKey, asg.id).catch(() => []);
+      for (const rn of new Set([...roomNamesFromMap, ...storedRoomNames])) {
+        if (rn) deleteLiveKitRoom(rn).catch(() => {});
+      }
 
       for (const mediaId of candidateMediaIds) {
         if (retainedMediaIds.has(mediaId)) continue;
@@ -3885,104 +4940,159 @@ export async function createApiApp(): Promise<Express> {
     });
   });
 
-  app.get('/api/student/assignments', requireRole('student'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+  app.get('/api/student/live-camera/preflight', requireRole('student'), (req: AuthedRequest, res) => {
+    const cfg = getLiveCameraConfig();
+    const readiness = evaluateLiveCameraReadiness({
+      teacherKey: resolveSessionOwnerKey(req.session!),
+      username: req.session!.username,
+      hasAssignmentsPermission: true, // system-gate check only
+      isLocked: false,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ready: cfg.featureEnabled && cfg.schoolApproved && readiness.policyConfigured && readiness.sfuConfigured,
+      featureEnabled: cfg.featureEnabled,
+      policyVersion: readiness.policyVersion,
+      requiresHttps: readiness.requiresHttps,
+      reasons: readiness.reasons.filter((r) => !r.includes('giáo viên')),
+      staleSignalSeconds: cfg.staleSignalSeconds,
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/student/assignments', requireRole('student'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
     const nowMs = Date.now();
+    const cfg = getLiveCameraConfig();
+    const systemLiveReady = Boolean(
+      cfg.featureEnabled &&
+        cfg.schoolApproved &&
+        cfg.policyVersion &&
+        evaluateLiveCameraReadiness({
+          teacherKey: ownerKey,
+          username: req.session!.username,
+          hasAssignmentsPermission: true,
+          isLocked: false,
+        }).sfuConfigured,
+    );
 
-    const myAssignments = ws.assignments
-      .filter((a) => a.recipientIds.includes(sid))
-      .map((asg) => {
-        const exam = resolveAssignmentExam(ws, asg);
-        const mySubs = ws.submissions
-          .filter((s) => s.assignmentId === asg.id && s.studentId === sid)
-          .sort((a, b) => b.attemptNumber - a.attemptNumber);
+    const myAssignments = [];
+    for (const asg of ws.assignments.filter((a) => a.recipientIds.includes(sid))) {
+      const exam = resolveAssignmentExam(ws, asg);
+      const mySubs = ws.submissions
+        .filter((s) => s.assignmentId === asg.id && s.studentId === sid)
+        .sort((a, b) => b.attemptNumber - a.attemptNumber);
 
-        // Auto-close any expired in_progress submission
-        for (const sub of mySubs) {
-          if (sub.status === 'in_progress' && (nowMs >= new Date(sub.deadlineAt).getTime() || asg.closedManually)) {
-            const nowIso = new Date().toISOString();
-            sub.status = 'submitted';
-            sub.submittedAt = nowIso;
-            sub.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
-            closeActiveCameraTracking(sub, nowIso);
-            if (exam) {
-              const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
-              sub.autoScore = graded.autoScore;
-              sub.totalScore = graded.totalScore;
-              sub.pendingEssayGrading = graded.pendingEssayGrading;
-              sub.questionScores = graded.questionScores;
-            }
-            persistIfReal(req.session!.mode);
+      // Auto-close any expired in_progress submission & revoke live camera immediately
+      for (const sub of mySubs) {
+        if (sub.status === 'in_progress' && (nowMs >= new Date(sub.deadlineAt).getTime() || asg.closedManually)) {
+          const nowIso = new Date().toISOString();
+          sub.status = 'submitted';
+          sub.submittedAt = nowIso;
+          sub.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
+          closeActiveCameraTracking(sub, nowIso);
+          if (exam) {
+            const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
+            sub.autoScore = graded.autoScore;
+            sub.totalScore = graded.totalScore;
+            sub.pendingEssayGrading = graded.pendingEssayGrading;
+            sub.questionScores = graded.questionScores;
           }
+          if (sub.liveCameraRequired) {
+            await terminateLiveCameraAttempt({
+              mode: req.session!.mode,
+              ownerKey,
+              sub,
+              reason: asg.closedManually ? 'Đợt giao đã đóng.' : 'Hết giờ làm bài.',
+              eventType: 'stream_ended',
+              actorRole: 'system',
+              actorKey: 'system',
+              actorLabel: 'Hệ thống',
+              nextStatus: 'ended',
+              retentionDays: asg.liveCameraLogRetentionDays,
+            });
+          }
+          persistIfReal(req.session!.mode);
         }
+      }
 
-        const activeAttempt = mySubs.find((s) => s.status === 'in_progress') || null;
-        const submittedAttempts = mySubs.filter((s) => s.status === 'submitted');
-        const latestSubmitted = submittedAttempts[0] || null;
-        const attemptsRemaining = Math.max(0, asg.maxAttempts - submittedAttempts.length);
-        const isOpen =
-          !asg.closedManually &&
-          nowMs >= new Date(asg.openAt).getTime() &&
-          nowMs <= new Date(asg.closeAt).getTime();
-        const isExemptForAsg = Boolean((asg.cameraExemptStudentIds || []).includes(sid));
-        const activeNeedsCamera = activeAttempt
-          ? Boolean(activeAttempt.cameraRequired && !activeAttempt.cameraExempt && !isExemptForAsg)
-          : false;
+      const activeAttempt = mySubs.find((s) => s.status === 'in_progress') || null;
+      const submittedAttempts = mySubs.filter((s) => s.status === 'submitted');
+      const latestSubmitted = submittedAttempts[0] || null;
+      const attemptsRemaining = Math.max(0, asg.maxAttempts - submittedAttempts.length);
+      const isOpen =
+        !asg.closedManually &&
+        nowMs >= new Date(asg.openAt).getTime() &&
+        nowMs <= new Date(asg.closeAt).getTime();
+      const isExemptForAsg = Boolean((asg.cameraExemptStudentIds || []).includes(sid));
+      const activeNeedsCamera = activeAttempt
+        ? Boolean(activeAttempt.cameraRequired && !activeAttempt.cameraExempt && !isExemptForAsg)
+        : false;
+      const activeNeedsLiveCamera = activeAttempt
+        ? Boolean(activeAttempt.liveCameraRequired && !activeAttempt.liveCameraExempt && !isExemptForAsg)
+        : false;
 
-        return {
-          id: asg.id,
-          title: asg.title,
-          examTitle: exam?.title || asg.title,
-          grade: exam?.grade || 12,
-          category: exam?.category || 'Bài tập về nhà',
-          source: exam?.source || 'manual',
-          questionCount: exam?.questions.length || 0,
-          openAt: asg.openAt,
-          closeAt: asg.closeAt,
-          durationMinutes: asg.durationMinutes,
-          maxAttempts: asg.maxAttempts,
-          attemptsUsed: submittedAttempts.length,
-          attemptsRemaining,
-          isOpen,
-          closedManually: asg.closedManually,
-          requireCamera: Boolean(asg.requireCamera),
-          cameraExempt: isExemptForAsg,
-          cameraRetentionDays: asg.cameraRetentionDays || 30,
-          cameraSupportContact: asg.cameraSupportContact || '',
-          activeSubmissionId: activeAttempt?.id || null,
-          activeStartedAt: activeAttempt?.startedAt || null,
-          activeDeadlineAt: activeAttempt?.deadlineAt || null,
-          activeCameraRequired: activeNeedsCamera,
-          activeHasSnapshot: Boolean(activeAttempt?.cameraSnapshotMediaId),
-          latestSubmission: latestSubmitted
-            ? {
-                id: latestSubmitted.id,
-                startedAt: latestSubmitted.startedAt,
-                submittedAt: latestSubmitted.submittedAt,
-                timeSpentSeconds:
-                  latestSubmitted.startedAt && latestSubmitted.submittedAt
-                    ? Math.max(
-                        0,
-                        Math.round(
-                          (new Date(latestSubmitted.submittedAt).getTime() -
-                            new Date(latestSubmitted.startedAt).getTime()) /
-                            1000,
-                        ),
-                      )
-                    : null,
-                submitReason: latestSubmitted.submitReason,
-                canSeeScore: canStudentSeeScore(asg, latestSubmitted),
-                canSeeAnswers: canStudentSeeAnswers(asg, latestSubmitted),
-                canSeeSolutions: canStudentSeeSolutions(asg, latestSubmitted),
-                score: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.totalScore : null,
-                autoScore: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.autoScore : null,
-                pendingEssayGrading: Boolean(latestSubmitted.pendingEssayGrading),
-                maxScore: latestSubmitted.maxScore,
-              }
-            : null,
-        };
+      myAssignments.push({
+        id: asg.id,
+        title: asg.title,
+        examTitle: exam?.title || asg.title,
+        grade: exam?.grade || 12,
+        category: exam?.category || 'Bài tập về nhà',
+        source: exam?.source || 'manual',
+        questionCount: exam?.questions.length || 0,
+        openAt: asg.openAt,
+        closeAt: asg.closeAt,
+        durationMinutes: asg.durationMinutes,
+        maxAttempts: asg.maxAttempts,
+        attemptsUsed: submittedAttempts.length,
+        attemptsRemaining,
+        isOpen,
+        closedManually: asg.closedManually,
+        requireCamera: Boolean(asg.requireCamera),
+        cameraExempt: isExemptForAsg,
+        cameraRetentionDays: asg.cameraRetentionDays || 30,
+        cameraSupportContact: asg.cameraSupportContact || '',
+        liveCameraEnabled: Boolean(asg.liveCameraEnabled),
+        liveCameraIncludeSnapshot: Boolean(asg.liveCameraIncludeSnapshot),
+        liveCameraTeacherName: asg.liveCameraEnabled ? (asg.liveCameraAssignedTeacherName || 'Giáo viên phụ trách') : '',
+        liveCameraPolicyVersion: asg.liveCameraPolicyVersion || '',
+        liveCameraLogRetentionDays: asg.liveCameraLogRetentionDays || cfg.logRetentionDays,
+        liveCameraReady: Boolean(asg.liveCameraEnabled && systemLiveReady),
+        activeSubmissionId: activeAttempt?.id || null,
+        activeStartedAt: activeAttempt?.startedAt || null,
+        activeDeadlineAt: activeAttempt?.deadlineAt || null,
+        activeCameraRequired: activeNeedsCamera,
+        activeLiveCameraRequired: activeNeedsLiveCamera,
+        activeHasSnapshot: Boolean(activeAttempt?.cameraSnapshotMediaId),
+        latestSubmission: latestSubmitted
+          ? {
+              id: latestSubmitted.id,
+              startedAt: latestSubmitted.startedAt,
+              submittedAt: latestSubmitted.submittedAt,
+              timeSpentSeconds:
+                latestSubmitted.startedAt && latestSubmitted.submittedAt
+                  ? Math.max(
+                      0,
+                      Math.round(
+                        (new Date(latestSubmitted.submittedAt).getTime() -
+                          new Date(latestSubmitted.startedAt).getTime()) /
+                          1000,
+                      ),
+                    )
+                  : null,
+              submitReason: latestSubmitted.submitReason,
+              canSeeScore: canStudentSeeScore(asg, latestSubmitted),
+              canSeeAnswers: canStudentSeeAnswers(asg, latestSubmitted),
+              canSeeSolutions: canStudentSeeSolutions(asg, latestSubmitted),
+              score: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.totalScore : null,
+              autoScore: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.autoScore : null,
+              pendingEssayGrading: Boolean(latestSubmitted.pendingEssayGrading),
+              maxScore: latestSubmitted.maxScore,
+            }
+          : null,
       });
+    }
 
     res.json({ assignments: myAssignments, serverTime: new Date().toISOString() });
   });
@@ -4094,6 +5204,7 @@ export async function createApiApp(): Promise<Express> {
         pendingEssayGrading: pendingEssay,
         cameraRequired: Boolean(sub.cameraRequired),
         cameraExempt: Boolean(sub.cameraExempt),
+        liveCameraRequired: Boolean(sub.liveCameraRequired),
       });
     }
 
@@ -4218,7 +5329,7 @@ export async function createApiApp(): Promise<Express> {
           res.json({
             submission: sanitizeSubmissionForStudent(matchedReqSub, false),
             exam: sanitizeExamForStudent(exam, false, false),
-            assignment: { ...asg, examSnapshot: undefined, cameraExemptionLogs: undefined },
+            assignment: sanitizeAssignmentForStudent(asg),
             serverTime: nowIso,
             idempotentHit: true,
           });
@@ -4234,6 +5345,20 @@ export async function createApiApp(): Promise<Express> {
           existingActive.submittedAt = nowIso;
           existingActive.submitReason = asg.closedManually ? 'teacher_closed' : 'timeout';
           closeActiveCameraTracking(existingActive, nowIso);
+          if (existingActive.liveCameraRequired) {
+            await terminateLiveCameraAttempt({
+              mode: req.session!.mode,
+              ownerKey,
+              sub: existingActive,
+              reason: asg.closedManually ? 'Đợt giao đã đóng.' : 'Hết giờ làm bài.',
+              eventType: 'stream_ended',
+              actorRole: 'system',
+              actorKey: 'system',
+              actorLabel: 'Hệ thống',
+              nextStatus: 'ended',
+              retentionDays: asg.liveCameraLogRetentionDays,
+            });
+          }
           const graded = gradeSubmission(exam, existingActive.answers, existingActive.essayScore, existingActive.essayQuestionScores);
           existingActive.autoScore = graded.autoScore;
           existingActive.totalScore = graded.totalScore;
@@ -4243,32 +5368,84 @@ export async function createApiApp(): Promise<Express> {
           res.status(409).json({ error: 'Lượt làm bài trước đã hết giờ và được hệ thống tự động nộp.', expired: true });
           return;
         }
-        // If this active attempt genuinely required camera and isn't exempted, verify client has live camera ready
-        if (existingActive.cameraRequired && !existingActive.cameraExempt && !isExemptForAsg) {
-          if (body.cameraLiveConfirmed !== true) {
+        // If this active attempt genuinely required camera (legacy or live) and isn't exempted, verify client has live camera ready
+        const resumeNeedsLive = Boolean(existingActive.liveCameraRequired && !existingActive.liveCameraExempt && !isExemptForAsg);
+        const resumeNeedsLegacyCam = Boolean(existingActive.cameraRequired && !existingActive.cameraExempt && !isExemptForAsg);
+        if (resumeNeedsLive || resumeNeedsLegacyCam) {
+          const camOk = body.cameraLiveConfirmed === true || body.liveCameraLiveConfirmed === true;
+          if (!camOk) {
             res.status(428).json({
-              error: 'Lượt làm bài này yêu cầu bật lại camera trước khi tiếp tục. Không cần chụp lại ảnh xác nhận.',
+              error: resumeNeedsLive
+                ? 'Lượt làm bài này yêu cầu mở lại camera để truyền hình trực tiếp cho giáo viên trước khi tiếp tục.'
+                : 'Lượt làm bài này yêu cầu bật lại camera trước khi tiếp tục. Không cần chụp lại ảnh xác nhận.',
               requireCameraResume: true,
+              requireLiveCameraResume: resumeNeedsLive,
+              includeSnapshot: Boolean(existingActive.liveCameraIncludeSnapshot),
               hasSnapshot: Boolean(existingActive.cameraSnapshotMediaId),
             });
             return;
           }
-          existingActive.cameraStatus = 'active';
-          existingActive.cameraLastHeartbeatAt = nowIso;
-          if (Array.isArray(existingActive.cameraInterruptions)) {
-            for (const intr of existingActive.cameraInterruptions) {
-              if (!intr.endedAt) {
-                intr.endedAt = nowIso;
-                intr.durationSeconds = Math.max(0, Math.round((nowMs - new Date(intr.startedAt).getTime()) / 1000));
+          if (resumeNeedsLegacyCam) {
+            existingActive.cameraStatus = 'active';
+            existingActive.cameraLastHeartbeatAt = nowIso;
+            if (Array.isArray(existingActive.cameraInterruptions)) {
+              for (const intr of existingActive.cameraInterruptions) {
+                if (!intr.endedAt) {
+                  intr.endedAt = nowIso;
+                  intr.durationSeconds = Math.max(0, Math.round((nowMs - new Date(intr.startedAt).getTime()) / 1000));
+                }
               }
             }
+          }
+          if (resumeNeedsLive) {
+            existingActive.cameraStatus = 'active';
+            existingActive.cameraLastHeartbeatAt = nowIso;
+            if (Array.isArray(existingActive.cameraInterruptions)) {
+              for (const intr of existingActive.cameraInterruptions) {
+                if (!intr.endedAt) {
+                  intr.endedAt = nowIso;
+                  intr.durationSeconds = Math.max(0, Math.round((nowMs - new Date(intr.startedAt).getTime()) / 1000));
+                }
+              }
+            }
+            const prevSess = await getLiveCameraSession(req.session!.mode, existingActive.id).catch(() => null);
+            existingActive.liveCameraStatus = 'connecting';
+            existingActive.liveCameraLastSignalAt = nowIso;
+            existingActive.liveCameraSessionVersion = Math.max(
+              existingActive.liveCameraSessionVersion || 1,
+              prevSess?.sessionVersion || 1,
+            ) + 1;
+            if (prevSess && !prevSess.revokedAt) {
+              await upsertLiveCameraSession({
+                ...prevSess,
+                status: 'connecting',
+                sessionVersion: existingActive.liveCameraSessionVersion,
+                lastSignalAt: nowIso,
+                lastErrorReason: null,
+                lastErrorKind: null,
+                updatedAt: nowIso,
+              }).catch(() => {});
+            }
+            await appendLiveCameraLog({
+              mode: req.session!.mode,
+              ownerKey,
+              assignmentId: asg.id,
+              submissionId: existingActive.id,
+              studentId: sid,
+              actorRole: 'student',
+              actorKey: sid,
+              actorLabel: req.session!.username,
+              eventType: 'attempt_entered',
+              detail: 'Học sinh quay lại xác thực lượt làm đang mở.',
+              retentionDays: asg.liveCameraLogRetentionDays || getLiveCameraConfig().logRetentionDays,
+            }).catch(() => {});
           }
           persistIfReal(req.session!.mode);
         }
         res.json({
           submission: sanitizeSubmissionForStudent(existingActive, false),
           exam: sanitizeExamForStudent(exam, false, false),
-          assignment: { ...asg, examSnapshot: undefined, cameraExemptionLogs: undefined },
+          assignment: sanitizeAssignmentForStudent(asg),
           serverTime: nowIso,
         });
         return;
@@ -4288,7 +5465,28 @@ export async function createApiApp(): Promise<Express> {
         return;
       }
 
-      const requiresCamera = Boolean(asg.requireCamera && !isExemptForAsg);
+      const requiresLiveCamera = Boolean(asg.liveCameraEnabled && !isExemptForAsg);
+      const requiresSnapshot = Boolean(
+        !isExemptForAsg &&
+          (asg.liveCameraEnabled ? Boolean(asg.liveCameraIncludeSnapshot) : Boolean(asg.requireCamera)),
+      );
+      const cfg = getLiveCameraConfig();
+      let liveCameraPolicyAcceptedAt: string | undefined;
+      let liveCameraPolicyVersion: string | undefined;
+
+      if (requiresLiveCamera) {
+        if (body.liveCameraConsentAccepted !== true) {
+          res.status(400).json({
+            error: 'Em cần đọc thông báo truyền hình camera trực tiếp và xác nhận trước khi bắt đầu làm bài.',
+            requireLiveCameraConsent: true,
+          });
+          return;
+        }
+        liveCameraPolicyAcceptedAt = nowIso;
+        liveCameraPolicyVersion = asg.liveCameraPolicyVersion || cfg.policyVersion || 'unversioned';
+      }
+
+      const requiresCamera = requiresSnapshot;
       let cameraSnapshotMediaId: string | undefined;
       let cameraSnapshotCapturedAt: string | undefined;
       let cameraSnapshotExpiresAt: string | undefined;
@@ -4344,8 +5542,22 @@ export async function createApiApp(): Promise<Express> {
       const closeDeadline = new Date(asg.closeAt).getTime();
       const finalDeadlineMs = Math.min(durationDeadline, closeDeadline);
 
+      const newSubId = generateId('sub');
+      const stuRecord = ws.students.find((s) => s.id === sid);
+      const stuClassId = stuRecord?.classId || '';
+      let liveCameraRoomName: string | undefined;
+      let liveCameraParticipantIdentity: string | undefined;
+      if (asg.liveCameraEnabled) {
+        const roomMap = asg.liveCameraRoomMap || {};
+        liveCameraRoomName =
+          asg.liveCameraRoomScope === 'per_class' && stuClassId && roomMap[stuClassId]
+            ? roomMap[stuClassId]
+            : (roomMap.default || Object.values(roomMap)[0] || deriveOpaqueRoomName(req.session!.mode, ownerKey, asg.id));
+        liveCameraParticipantIdentity = deriveStudentParticipantIdentity(ownerKey, asg.id, sid, newSubId);
+      }
+
       const sub: Submission = {
-        id: generateId('sub'),
+        id: newSubId,
         assignmentId: asg.id,
         examId: exam.id,
         studentId: sid,
@@ -4360,26 +5572,84 @@ export async function createApiApp(): Promise<Express> {
         totalScore: null,
         maxScore: exam.maxScore || 10,
         publishedToParent: false,
-        cameraRequired: Boolean(asg.requireCamera),
-        cameraExempt: Boolean(asg.requireCamera && isExemptForAsg),
+        cameraRequired: Boolean(requiresSnapshot || (asg.requireCamera && !asg.liveCameraEnabled)),
+        cameraExempt: Boolean((asg.requireCamera || asg.liveCameraEnabled) && isExemptForAsg),
         cameraSnapshotMediaId,
         cameraSnapshotCapturedAt,
         cameraSnapshotExpiresAt,
         cameraStartRequestId: requestId || undefined,
         cameraConsentAcceptedAt,
-        cameraStatus: asg.requireCamera ? (isExemptForAsg ? 'exempt' : 'active') : 'legacy',
-        cameraLastHeartbeatAt: asg.requireCamera ? nowIso : undefined,
-        cameraInterruptions: asg.requireCamera ? [] : undefined,
+        cameraStatus: (requiresSnapshot || (asg.requireCamera && !asg.liveCameraEnabled))
+          ? (isExemptForAsg ? 'exempt' : 'active')
+          : (requiresLiveCamera ? 'active' : 'legacy'),
+        cameraLastHeartbeatAt: (asg.requireCamera || requiresLiveCamera) ? nowIso : undefined,
+        cameraInterruptions: (asg.requireCamera || requiresLiveCamera) ? [] : undefined,
         cameraAccessLogs: asg.requireCamera ? [] : undefined,
+        liveCameraRequired: Boolean(asg.liveCameraEnabled),
+        liveCameraExempt: Boolean(asg.liveCameraEnabled && isExemptForAsg),
+        liveCameraIncludeSnapshot: Boolean(asg.liveCameraEnabled && asg.liveCameraIncludeSnapshot),
+        liveCameraPolicyVersion,
+        liveCameraPolicyAcceptedAt,
+        liveCameraSessionVersion: asg.liveCameraEnabled ? 1 : undefined,
+        liveCameraParticipantIdentity,
+        liveCameraRoomName,
+        liveCameraStatus: asg.liveCameraEnabled ? (isExemptForAsg ? 'exempt' : 'connecting') : undefined,
+        liveCameraLastSignalAt: asg.liveCameraEnabled ? nowIso : undefined,
       };
 
       ws.submissions.push(sub);
       persistIfReal(req.session!.mode);
 
+      if (asg.liveCameraEnabled && liveCameraRoomName && liveCameraParticipantIdentity) {
+        await registerLiveCameraRoom({
+          roomName: liveCameraRoomName,
+          mode: req.session!.mode,
+          ownerKey,
+          assignmentId: asg.id,
+          classId: asg.liveCameraRoomScope === 'per_class' ? (stuClassId || null) : null,
+          createdAt: nowIso,
+        });
+        await upsertLiveCameraSession({
+          submissionId: sub.id,
+          mode: req.session!.mode,
+          ownerKey,
+          assignmentId: asg.id,
+          studentId: sid,
+          classId: stuClassId,
+          roomName: liveCameraRoomName,
+          participantIdentity: liveCameraParticipantIdentity,
+          status: isExemptForAsg ? 'exempt' : 'connecting',
+          lastSignalAt: nowIso,
+          lastErrorReason: null,
+          lastErrorKind: null,
+          sessionVersion: 1,
+          revokedAt: isExemptForAsg ? nowIso : null,
+          webhookEventTs: 0,
+          policyVersion: liveCameraPolicyVersion || '',
+          policyAcceptedAt: liveCameraPolicyAcceptedAt || null,
+          startedAt: nowIso,
+          endedAt: null,
+          updatedAt: nowIso,
+        });
+        await appendLiveCameraLog({
+          mode: req.session!.mode,
+          ownerKey,
+          assignmentId: asg.id,
+          submissionId: sub.id,
+          studentId: sid,
+          actorRole: 'student',
+          actorKey: sid,
+          actorLabel: stuRecord?.fullName || req.session!.username,
+          eventType: 'attempt_entered',
+          detail: isExemptForAsg ? 'Học sinh vào bài (đã miễn trừ camera).' : 'Học sinh xác nhận thông báo và bắt đầu lượt làm.',
+          retentionDays: asg.liveCameraLogRetentionDays || cfg.logRetentionDays,
+        }).catch(() => {});
+      }
+
       res.status(201).json({
         submission: sanitizeSubmissionForStudent(sub, false),
         exam: sanitizeExamForStudent(exam, false, false),
-        assignment: { ...asg, examSnapshot: undefined, cameraExemptionLogs: undefined },
+        assignment: sanitizeAssignmentForStudent(asg),
         serverTime: nowIso,
       });
     } catch (err) {
@@ -4387,6 +5657,254 @@ export async function createApiApp(): Promise<Express> {
       res.status(500).json({ error: 'Không thể bắt đầu làm bài lúc này. Vui lòng thử lại.' });
     } finally {
       activeStartLocks.delete(startLockKey);
+    }
+  });
+
+  // =========================================================================
+  // STUDENT: LIVE CAMERA TOKEN, SIGNAL & IMMEDIATE STOP
+  // =========================================================================
+  app.post('/api/student/submissions/:id/live-camera/token', requireRole('student'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const sid = req.session!.studentId!;
+      const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
+      if (!sub) {
+        res.status(403).json({ error: 'Không tìm thấy lượt làm bài hợp lệ.' });
+        return;
+      }
+      if (sub.status !== 'in_progress') {
+        res.status(409).json({ error: 'Lượt làm bài đã kết thúc.', ended: true });
+        return;
+      }
+      const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
+      if (!asg || asg.closedManually || Date.now() >= new Date(sub.deadlineAt).getTime()) {
+        res.status(409).json({ error: 'Lượt làm bài đã hết giờ hoặc đợt đã đóng.', ended: true });
+        return;
+      }
+      const isExemptForAsg = Boolean((asg.cameraExemptStudentIds || []).includes(sid));
+      if (!sub.liveCameraRequired || sub.liveCameraExempt || isExemptForAsg) {
+        res.status(403).json({ error: 'Lượt làm bài này không yêu cầu truyền camera trực tiếp.', exempt: true });
+        return;
+      }
+      const cfg = getLiveCameraConfig();
+      const sysCheck = evaluateLiveCameraReadiness({
+        teacherKey: ownerKey,
+        username: req.session!.username,
+        hasAssignmentsPermission: true,
+        isLocked: false,
+      });
+      if (!cfg.featureEnabled || !cfg.schoolApproved || !sysCheck.sfuConfigured) {
+        res.status(503).json({
+          error: 'Dịch vụ camera trực tiếp đang tạm tắt hoặc chưa sẵn sàng. Bài làm của em vẫn mở bình thường.',
+          featureDisabled: !cfg.featureEnabled,
+          serviceUnavailable: true,
+        });
+        return;
+      }
+
+      const sess = await getLiveCameraSession(req.session!.mode, sub.id);
+      if (sess?.revokedAt || sess?.status === 'ended' || sess?.status === 'exempt') {
+        res.status(403).json({ error: 'Phiên truyền camera của lượt làm này đã bị thu hồi.', revoked: true });
+        return;
+      }
+
+      const roomName = sess?.roomName || sub.liveCameraRoomName;
+      const identity = sess?.participantIdentity || sub.liveCameraParticipantIdentity;
+      if (!roomName || !identity) {
+        res.status(500).json({ error: 'Thiếu thông tin phòng truyền hình cho lượt làm này.' });
+        return;
+      }
+      const sessionVersion = sess?.sessionVersion || sub.liveCameraSessionVersion || 1;
+      const minted = mintStudentPublishToken({
+        cfg,
+        roomName,
+        participantIdentity: identity,
+        sessionVersion,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        sfuUrl: cfg.sfuUrl,
+        token: minted.token,
+        expiresAt: minted.expiresAt,
+        participantIdentity: identity,
+        sessionVersion,
+        staleSignalSeconds: cfg.staleSignalSeconds,
+      });
+    } catch (err) {
+      console.error('Student live camera token error:', err);
+      res.status(500).json({ error: 'Không thể cấp vé truyền camera lúc này. Em vẫn tiếp tục làm bài bình thường.' });
+    }
+  });
+
+  app.post('/api/student/submissions/:id/live-camera/signal', requireRole('student'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const sid = req.session!.studentId!;
+      const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
+      if (!sub) {
+        res.status(403).json({ error: 'Không tìm thấy lượt làm bài hợp lệ.' });
+        return;
+      }
+      if (sub.status === 'submitted') {
+        res.json({ ok: true, ended: true });
+        return;
+      }
+      if (!sub.liveCameraRequired || sub.liveCameraExempt) {
+        res.json({ ok: true, exempt: true });
+        return;
+      }
+
+      const allowed = new Set(['connecting', 'live', 'reconnecting', 'interrupted', 'service_error', 'unknown']);
+      const rawStatus = String(req.body?.status || 'unknown');
+      const nextStatus: LiveCameraParticipantStatus = allowed.has(rawStatus)
+        ? (rawStatus as LiveCameraParticipantStatus)
+        : 'unknown';
+      const allowedKinds = new Set([
+        'camera_lost',
+        'permission_revoked',
+        'network_weak',
+        'network_offline',
+        'service_error',
+        'tab_hidden',
+        'unknown',
+      ]);
+      const rawKind = String(req.body?.errorKind || 'unknown');
+      const errorKind: LiveCameraErrorKind = allowedKinds.has(rawKind)
+        ? (rawKind as LiveCameraErrorKind)
+        : 'unknown';
+      const reason = String(req.body?.reason || '').trim().slice(0, 180) || null;
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
+      const retentionDays = asg?.liveCameraLogRetentionDays || getLiveCameraConfig().logRetentionDays;
+
+      const prevSess = await getLiveCameraSession(req.session!.mode, sub.id);
+      const prevStatus = prevSess?.status || sub.liveCameraStatus;
+
+      const { updated } = await updateLiveCameraSessionStatus({
+        mode: req.session!.mode,
+        ownerKey,
+        submissionId: sub.id,
+        status: nextStatus,
+        reason: nextStatus === 'live' ? null : reason,
+        errorKind: nextStatus === 'live' ? null : errorKind,
+        nowIso,
+      });
+
+      if (!updated) {
+        res.json({ ok: true, ignored: true, revoked: Boolean(prevSess?.revokedAt) });
+        return;
+      }
+
+      sub.liveCameraStatus = nextStatus;
+      sub.liveCameraLastSignalAt = nowIso;
+      if (nextStatus === 'live') sub.liveCameraLastErrorReason = undefined;
+      else if (reason) sub.liveCameraLastErrorReason = reason;
+
+      // IMPORTANT: Only genuine device camera loss locks answer saving; SFU service_error or weak network NEVER locks exam!
+      sub.cameraInterruptions = Array.isArray(sub.cameraInterruptions) ? sub.cameraInterruptions : [];
+      if (nextStatus === 'live') {
+        sub.cameraStatus = 'active';
+        sub.cameraLastHeartbeatAt = nowIso;
+        for (const intr of sub.cameraInterruptions) {
+          if (!intr.endedAt) {
+            intr.endedAt = nowIso;
+            const sMs = new Date(intr.startedAt).getTime();
+            intr.durationSeconds = Number.isFinite(sMs) ? Math.max(0, Math.round((nowMs - sMs) / 1000)) : 0;
+          }
+        }
+      } else if (nextStatus === 'interrupted' && (errorKind === 'camera_lost' || errorKind === 'permission_revoked')) {
+        sub.cameraStatus = 'interrupted';
+        sub.cameraLastHeartbeatAt = nowIso;
+        const openIntr = sub.cameraInterruptions.find((i) => !i.endedAt);
+        if (!openIntr) {
+          sub.cameraInterruptions.push({
+            id: generateId('cint'),
+            startedAt: nowIso,
+            reason: reason || 'Camera mất tín hiệu hình ảnh.',
+            kind: 'camera_lost',
+          });
+        }
+      } else if (nextStatus === 'service_error' || errorKind === 'network_weak' || errorKind === 'network_offline') {
+        if (sub.cameraStatus === 'interrupted' && errorKind !== 'network_offline') {
+          // Keep existing camera loss lock only if hardware camera is actually down
+        } else {
+          sub.cameraStatus = errorKind === 'network_offline' ? 'network_offline' : 'active';
+        }
+      }
+      persistIfReal(req.session!.mode);
+
+      // Audit only on meaningful transitions (no heartbeat spam!)
+      if (prevStatus !== nextStatus) {
+        let logType: LiveCameraLogEventType | null = null;
+        let logDetail = reason || '';
+        if (nextStatus === 'live') {
+          logType = prevStatus === 'interrupted' || prevStatus === 'service_error' || prevStatus === 'reconnecting'
+            ? 'stream_restored'
+            : 'stream_started';
+          logDetail = logType === 'stream_restored'
+            ? 'Khôi phục truyền luồng camera trực tiếp.'
+            : 'Bắt đầu truyền luồng camera trực tiếp.';
+        } else if (nextStatus === 'interrupted') {
+          logType = 'stream_interrupted';
+          logDetail = reason || 'Tín hiệu camera bị gián đoạn.';
+        } else if (nextStatus === 'service_error') {
+          logType = 'service_error';
+          logDetail = reason || 'Lỗi dịch vụ truyền hình — bài làm vẫn mở.';
+        }
+        if (logType) {
+          await appendLiveCameraLog({
+            mode: req.session!.mode,
+            ownerKey,
+            assignmentId: sub.assignmentId,
+            submissionId: sub.id,
+            studentId: sid,
+            actorRole: 'student',
+            actorKey: sid,
+            actorLabel: req.session!.username,
+            eventType: logType,
+            detail: logDetail,
+            retentionDays,
+          }).catch(() => {});
+        }
+      }
+
+      res.json({ ok: true, liveStatus: nextStatus, serverTime: nowIso });
+    } catch (err) {
+      console.error('Student live camera signal error:', err);
+      res.status(500).json({ error: 'Không thể cập nhật trạng thái truyền hình.' });
+    }
+  });
+
+  app.post('/api/student/submissions/:id/live-camera/stop', requireRole('student'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const sid = req.session!.studentId!;
+      const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
+      if (!sub || !sub.liveCameraRequired) {
+        res.json({ ok: true });
+        return;
+      }
+      const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
+      const rawReason = String(req.body?.reason || 'page_exit');
+      const isPermanent = sub.status === 'submitted' || rawReason === 'submitted' || rawReason === 'timeout' || rawReason === 'teacher_closed';
+      await terminateLiveCameraAttempt({
+        mode: req.session!.mode,
+        ownerKey,
+        sub,
+        reason: isPermanent ? 'Đã kết thúc lượt làm và dừng truyền camera.' : 'Học sinh tạm rời trang làm bài.',
+        eventType: isPermanent ? 'stream_ended' : 'stream_interrupted',
+        actorRole: 'student',
+        actorKey: sid,
+        actorLabel: req.session!.username,
+        nextStatus: isPermanent ? 'ended' : 'interrupted',
+        retentionDays: asg?.liveCameraLogRetentionDays,
+      });
+      persistIfReal(req.session!.mode);
+      res.json({ ok: true });
+    } catch {
+      res.json({ ok: true });
     }
   });
 
@@ -4457,8 +5975,8 @@ export async function createApiApp(): Promise<Express> {
     });
   });
 
-  app.post('/api/student/submissions/:id/save-answer', requireRole('student'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+  app.post('/api/student/submissions/:id/save-answer', requireRole('student'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
     const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
     if (!sub) {
@@ -4479,6 +5997,20 @@ export async function createApiApp(): Promise<Express> {
       sub.submittedAt = nowIso;
       sub.submitReason = asg?.closedManually ? 'teacher_closed' : 'timeout';
       closeActiveCameraTracking(sub, nowIso);
+      if (sub.liveCameraRequired) {
+        await terminateLiveCameraAttempt({
+          mode: req.session!.mode,
+          ownerKey,
+          sub,
+          reason: asg?.closedManually ? 'Đợt giao đã đóng.' : 'Hết thời gian làm bài.',
+          eventType: 'stream_ended',
+          actorRole: 'system',
+          actorKey: 'system',
+          actorLabel: 'Hệ thống',
+          nextStatus: 'ended',
+          retentionDays: asg?.liveCameraLogRetentionDays,
+        });
+      }
       if (exam) {
         const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
         sub.autoScore = graded.autoScore;
@@ -4491,8 +6023,12 @@ export async function createApiApp(): Promise<Express> {
       return;
     }
 
-    // Server-side enforcement: block saving new edits while camera is genuinely interrupted (allow 1 brief pre-lock flush!)
-    if (sub.cameraRequired && !sub.cameraExempt && sub.cameraStatus === 'interrupted') {
+    // Server-side enforcement: block saving new edits ONLY while camera hardware is genuinely interrupted
+    // (NEVER lock on SFU service_error or weak network!)
+    const isGenuineHardwareCameraLock =
+      (sub.cameraRequired && !sub.cameraExempt && sub.cameraStatus === 'interrupted') ||
+      (sub.liveCameraRequired && !sub.liveCameraExempt && sub.cameraStatus === 'interrupted' && sub.liveCameraStatus !== 'service_error');
+    if (isGenuineHardwareCameraLock) {
       const allowPreLockFlush =
         req.body?.cameraPreLockFlush === true &&
         (() => {
@@ -4520,8 +6056,8 @@ export async function createApiApp(): Promise<Express> {
     res.json({ ok: true, savedAt: new Date().toISOString(), serverTime: new Date().toISOString() });
   });
 
-  app.post('/api/student/submissions/:id/submit', requireRole('student'), (req: AuthedRequest, res) => {
-    const { tws: ws } = getRequestTenant(req);
+  app.post('/api/student/submissions/:id/submit', requireRole('student'), async (req: AuthedRequest, res) => {
+    const { ownerKey, tws: ws } = getRequestTenant(req);
     const sid = req.session!.studentId!;
     const sub = ws.submissions.find((s) => s.id === req.params.id && s.studentId === sid);
     if (!sub) {
@@ -4562,6 +6098,26 @@ export async function createApiApp(): Promise<Express> {
     sub.submittedAt = nowIso;
     sub.submitReason = isPastDeadline && reqReason === 'manual' ? 'timeout' : reqReason;
     closeActiveCameraTracking(sub, nowIso);
+    if (sub.liveCameraRequired) {
+      await terminateLiveCameraAttempt({
+        mode: req.session!.mode,
+        ownerKey,
+        sub,
+        reason: sub.submitReason === 'timeout'
+          ? 'Hết giờ, tự động nộp bài và dừng truyền camera.'
+          : sub.submitReason === 'tab_switch'
+            ? 'Tự nộp do rời màn hình thi và dừng truyền camera.'
+            : sub.submitReason === 'teacher_closed'
+              ? 'Giáo viên đóng bài, dừng truyền camera.'
+              : 'Học sinh nộp bài và dừng truyền camera.',
+        eventType: 'stream_ended',
+        actorRole: 'student',
+        actorKey: sid,
+        actorLabel: req.session!.username,
+        nextStatus: 'ended',
+        retentionDays: asg.liveCameraLogRetentionDays,
+      });
+    }
 
     const graded = gradeSubmission(exam, sub.answers, sub.essayScore, sub.essayQuestionScores);
     sub.autoScore = graded.autoScore;

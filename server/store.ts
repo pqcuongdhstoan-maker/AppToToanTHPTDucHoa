@@ -882,8 +882,11 @@ export async function loadPdfBytes(mode: WorkspaceMode, fileId: string): Promise
   return rec ? rec.buffer : null;
 }
 
+import { resetDemoLiveCameraStore } from './liveCameraStore.ts';
+
 export function resetDemoWorkspace(): void {
   demoWorkspace = buildDemoWorkspace();
+  resetDemoLiveCameraStore();
 }
 
 export function getPdfDir(mode: WorkspaceMode): string {
@@ -1159,6 +1162,11 @@ export function deriveVnSemesterLabel(iso: string | null | undefined): string {
 }
 
 export function closeActiveCameraTracking(sub: Submission, nowIso: string): void {
+  if (sub.liveCameraRequired && !sub.liveCameraExempt) {
+    sub.liveCameraStatus = 'ended';
+    sub.liveCameraLastSignalAt = nowIso;
+    sub.liveCameraSessionVersion = (sub.liveCameraSessionVersion || 1) + 1;
+  }
   if (!sub.cameraRequired || sub.cameraExempt) return;
   if (Array.isArray(sub.cameraInterruptions)) {
     for (const intr of sub.cameraInterruptions) {
@@ -1272,6 +1280,13 @@ export function sanitizeSubmissionForStudent(
     cameraStatus: sub.cameraStatus,
     cameraLastHeartbeatAt: sub.cameraLastHeartbeatAt,
     cameraHasSnapshot: Boolean(sub.cameraSnapshotMediaId),
+    liveCameraRequired: Boolean(sub.liveCameraRequired),
+    liveCameraExempt: Boolean(sub.liveCameraExempt),
+    liveCameraIncludeSnapshot: Boolean(sub.liveCameraIncludeSnapshot),
+    liveCameraStatus: sub.liveCameraStatus,
+    liveCameraLastSignalAt: sub.liveCameraLastSignalAt,
+    liveCameraPolicyVersion: sub.liveCameraPolicyVersion,
+    // Strictly NEVER leak liveCameraRoomName or participant identity details in bulk submission payloads!
   };
   if (showScore) {
     safe.autoScore = sub.autoScore;

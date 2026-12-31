@@ -184,12 +184,17 @@ export const StudentHistoryTab: React.FC<StudentHistoryTabProps> = ({
                     >
                       {it.statusLabel}
                     </span>
-                    {it.cameraRequired && !it.cameraExempt && (
+                    {it.liveCameraRequired && !it.cameraExempt ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-cyan-50 border border-cyan-200 px-2 py-0.5 text-[10px] font-bold text-cyan-800">
+                        <Camera className="w-3 h-3" />
+                        Camera trực tiếp
+                      </span>
+                    ) : it.cameraRequired && !it.cameraExempt ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
                         <Camera className="w-3 h-3" />
                         Camera suốt bài
                       </span>
-                    )}
+                    ) : null}
                   </div>
                   <div className="text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
                     <span>Đề: <strong className="text-slate-700">{it.examTitle || 'Chưa có dữ liệu'}</strong></span>

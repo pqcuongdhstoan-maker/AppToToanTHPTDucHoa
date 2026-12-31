@@ -1,0 +1,22 @@
+# Docker Compose mẫu chạy thử LiveKit SFU cục bộ, cô lập — KHÔNG CHỨA BÍ MẬT THẬT
+# Chỉ gắn vào localhost để tránh mở công khai khi thử nghiệm.
+# Không cấu hình Egress/Recording.
+
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: apptotoan-livekit-test
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    ports:
+      # Signaling WebSocket/Twirp API (chỉ lắng nghe cục bộ trong máy thử)
+      - "127.0.0.1:7880:7880"
+      # WebRTC TCP fallback
+      - "127.0.0.1:7881:7881"
+      # WebRTC UDP media range (mở đủ cho thử nghiệm cục bộ)
+      - "50000-50100:50000-50100/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    environment:
+      # Bỏ qua mọi biến bí mật cứng ở đây; dùng file livekit.yaml nội bộ đã được .gitignore
+      - TZ=Asia/Ho_Chi_Minh

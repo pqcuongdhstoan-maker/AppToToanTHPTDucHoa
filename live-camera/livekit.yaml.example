@@ -1,0 +1,46 @@
+# Cấu hình mẫu máy chủ WebRTC SFU (LiveKit) — KHÔNG CHỨA BÍ MẬT THẬT
+# Sao chép thành `livekit.yaml` (không commit lên Git) và thay toàn bộ giá trị mẫu.
+# Đảm bảo KHÔNG bật egress / recording / lưu video.
+
+port: 7880
+
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50100
+  # Khi triển khai VPS/máy chủ thật đặt true để tự phát hiện IP công khai (hoặc điền node_ip)
+  use_external_ip: false
+
+# Điền cặp khóa ngẫu nhiên mạnh (tối thiểu 32 ký tự) và khớp 100% với biến môi trường:
+#   LIVE_CAMERA_API_KEY=<API_KEY>
+#   LIVE_CAMERA_API_SECRET=<API_SECRET>
+keys:
+  REPLACE_WITH_API_KEY: REPLACE_WITH_STRONG_RANDOM_SECRET_MIN_32_CHARS
+
+# Webhook gửi về backend ứng dụng để xác minh chữ ký + cập nhật trạng thái thật + chặn vé cũ
+webhook:
+  api_key: REPLACE_WITH_API_KEY
+  urls:
+    # Thay bằng URL backend thử nghiệm HTTPS thật của nhà trường
+    - https://REPLACE_WITH_TEST_BACKEND_DOMAIN/api/live-camera/webhook
+
+# KHÔNG cấu hình khối `egress` / `recording` / `s3` để bảo đảm hệ thống không ghi hình video.
+
+room:
+  auto_create: true
+  empty_timeout: 300
+  max_participants: 60
+
+# TURN (khuyến nghị mạnh khi học sinh dùng mạng trường/4G hạn chế NAT)
+# Ví dụ tích hợp TURN sẵn trong LiveKit (cần chứng chỉ TLS thật + mở cổng UDP/TCP 3478/5349):
+# turn:
+#   enabled: true
+#   domain: turn.truong-thpt-duc-hoa.edu.vn
+#   tls_port: 5349
+#   udp_port: 3478
+#   external_tls: true
+
+logging:
+  level: info
+  # Không ghi nội dung video hay token nhạy cảm
+  json: true

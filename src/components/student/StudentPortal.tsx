@@ -89,10 +89,17 @@ interface StudentAssignmentItem {
   cameraExempt?: boolean;
   cameraRetentionDays?: number;
   cameraSupportContact?: string;
+  liveCameraEnabled?: boolean;
+  liveCameraIncludeSnapshot?: boolean;
+  liveCameraTeacherName?: string;
+  liveCameraPolicyVersion?: string;
+  liveCameraLogRetentionDays?: number;
+  liveCameraReady?: boolean;
   activeSubmissionId: string | null;
   activeStartedAt?: string | null;
   activeDeadlineAt: string | null;
   activeCameraRequired?: boolean;
+  activeLiveCameraRequired?: boolean;
   activeHasSnapshot?: boolean;
   latestSubmission: {
     id: string;
@@ -280,7 +287,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   });
 
   const handleLogoutSafe = useCallback(() => {
-    camera.stopCamera();
+    camera.stopCamera('logout');
     onLogout();
   }, [camera, onLogout]);
 
@@ -391,7 +398,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     } catch (err: any) {
       if (err?.status === 409) {
         // Auto-submitted on server (timeout or teacher closed)
-        camera.stopCamera();
+        camera.stopCamera('timeout');
         setCameraExamLocked(false);
         setCameraTargetAsg(null);
         setActiveSession(null);
@@ -431,7 +438,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
       setShowSubmitConfirm(false);
       setError('');
       // Immediately stop camera when locking submission (never keep recording during sync!)
-      camera.stopCamera();
+      camera.stopCamera(reason === 'timeout' ? 'timeout' : reason === 'teacher_closed' ? 'teacher_closed' : 'submitted');
       setCameraExamLocked(false);
       setCameraTargetAsg(null);
       try {
@@ -537,17 +544,28 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   const startOrResumeExam = async (asg: StudentAssignmentItem, withCameraPayload = false) => {
     setConfirmStartAsg(null);
     setError('');
-    const needsCamera = Boolean(
-      asg.activeSubmissionId
+    const isResume = Boolean(asg.activeSubmissionId);
+    const needsLiveCamera = Boolean(
+      isResume
+        ? asg.activeLiveCameraRequired
+        : asg.liveCameraEnabled && !asg.cameraExempt,
+    );
+    const needsLegacyCamera = Boolean(
+      isResume
         ? asg.activeCameraRequired
         : asg.requireCamera && !asg.cameraExempt,
     );
+    const needsCamera = needsLiveCamera || needsLegacyCamera;
 
     if (needsCamera && !withCameraPayload) {
       setCameraTargetAsg(asg);
       camera.beginFlow({
-        isResume: Boolean(asg.activeSubmissionId),
+        mode: needsLiveCamera
+          ? (asg.liveCameraIncludeSnapshot || asg.activeCameraRequired ? 'live_with_snapshot' : 'live')
+          : 'legacy',
+        isResume,
         hasSnapshot: Boolean(asg.activeHasSnapshot),
+        policyVersion: asg.liveCameraPolicyVersion || '',
       });
       return;
     }
@@ -601,7 +619,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     } catch (err: any) {
       if (withCameraPayload) {
         camera.setErrorMsg(err instanceof Error ? err.message : 'Không thể bắt đầu làm bài.');
-        camera.setPhase(camera.isResumeFlow && camera.hasExistingSnapshot ? 'align' : 'review');
+        camera.setPhase(!camera.needsSnapshotCapture || (camera.isResumeFlow && camera.hasExistingSnapshot) ? 'align' : 'review');
       } else {
         setError(err instanceof Error ? err.message : 'Không thể bắt đầu làm bài.');
       }
@@ -1201,9 +1219,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                 {assignments.map((asg) => {
                   const hasActive = Boolean(asg.activeSubmissionId);
                   const canStart = asg.isOpen && (hasActive || asg.attemptsRemaining > 0);
-                  const showCameraBadge = hasActive
+                  const showLiveBadge = hasActive
+                    ? Boolean(asg.activeLiveCameraRequired)
+                    : Boolean(asg.liveCameraEnabled && !asg.cameraExempt);
+                  const showCameraBadge = !showLiveBadge && (hasActive
                     ? Boolean(asg.activeCameraRequired)
-                    : Boolean(asg.requireCamera && !asg.cameraExempt);
+                    : Boolean(asg.requireCamera && !asg.cameraExempt));
                   return (
                     <div
                       key={asg.id}
@@ -1214,18 +1235,30 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                           <h2 className="text-lg font-extrabold text-slate-900">{asg.title}</h2>
                           <span className="text-xs font-bold text-indigo-700">· Khối {asg.grade}</span>
                           <span className="text-xs text-slate-500">· {asg.category}</span>
+                          {showLiveBadge && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-cyan-50 border border-cyan-200 px-2.5 py-0.5 text-[11px] font-extrabold text-cyan-800">
+                              <Camera className="w-3.5 h-3.5" />
+                              Truyền camera trực tiếp
+                            </span>
+                          )}
                           {showCameraBadge && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-[11px] font-extrabold text-indigo-700">
                               <Camera className="w-3.5 h-3.5" />
                               Camera suốt bài
                             </span>
                           )}
-                          {asg.requireCamera && asg.cameraExempt && (
+                          {(asg.requireCamera || asg.liveCameraEnabled) && asg.cameraExempt && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
                               Đã miễn trừ camera
                             </span>
                           )}
                         </div>
+                        {showLiveBadge && (
+                          <div className="text-[11.5px] leading-snug text-cyan-900 bg-cyan-50/70 border border-cyan-100 rounded-xl px-3 py-2 max-w-2xl">
+                            Khi em bắt đầu, hình ảnh camera sẽ truyền trực tiếp cho giáo viên phụ trách{' '}
+                            <strong>{asg.liveCameraTeacherName || 'phụ trách lớp'}</strong> đến khi em nộp bài hoặc hết giờ. Các bạn khác không xem được. Ứng dụng không thu âm, không lưu video.
+                          </div>
+                        )}
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-600 tabular-nums">
                           <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 font-extrabold text-indigo-800">
                             <Clock className="w-3.5 h-3.5 text-indigo-600" />
@@ -1392,11 +1425,19 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                 <p>
                   <strong>3. Lưu tự động:</strong> Mỗi câu em chọn đều được lưu tức thời trên máy chủ. Nếu tải lại trang, bài làm và thời hạn còn lại vẫn được giữ nguyên.
                 </p>
-                {confirmStartAsg.requireCamera && !confirmStartAsg.cameraExempt && (
+                {confirmStartAsg.liveCameraEnabled && !confirmStartAsg.cameraExempt ? (
+                  <p className="text-cyan-950 font-semibold">
+                    <strong>4. Truyền camera trực tiếp:</strong> Khi em bắt đầu, hình ảnh camera của em sẽ được truyền trực tiếp cho giáo viên phụ trách <strong>({confirmStartAsg.liveCameraTeacherName || 'Giáo viên phụ trách'})</strong> đến khi em nộp bài hoặc hết giờ. Các bạn khác không xem được. Ứng dụng không thu âm, không lưu video.
+                    {confirmStartAsg.liveCameraIncludeSnapshot
+                      ? ` Đợt này có lưu riêng 01 ảnh xác nhận đầu bài (tự xóa sau ${confirmStartAsg.cameraRetentionDays || 30} ngày).`
+                      : ''}
+                    {' '}Bước tiếp theo chỉ xem trước tại máy — chưa tính giờ hay trừ lượt.
+                  </p>
+                ) : confirmStartAsg.requireCamera && !confirmStartAsg.cameraExempt ? (
                   <p className="text-indigo-900 font-semibold">
                     <strong>4. Giám sát camera:</strong> Đợt kiểm tra này yêu cầu giữ camera bật suốt lượt thi và lưu 01 ảnh xác nhận đầu bài (không thu âm, không lưu video). Bước tiếp theo sẽ hướng dẫn em mở camera.
                   </p>
-                )}
+                ) : null}
               </div>
 
               <div className="flex justify-end gap-2 pt-1">
@@ -1646,13 +1687,31 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
 
       {/* Persistent Camera Proctor Overlay (SINGLE <video> element across prep -> review -> exam -> interrupted!) */}
       <CameraProctorOverlay
+        cameraMode={camera.cameraMode}
+        needsSnapshotCapture={camera.needsSnapshotCapture}
         phase={camera.phase}
         liveState={camera.liveState}
+        liveStreamState={camera.liveStreamState}
+        liveStreamNote={camera.liveStreamNote}
+        networkQuality={camera.networkQuality}
+        preflightStatus={camera.preflightStatus}
+        liveTeacherName={
+          cameraTargetAsg?.liveCameraTeacherName ||
+          activeSession?.assignment.liveCameraAssignedTeacherName ||
+          ''
+        }
+        liveLogRetentionDays={
+          cameraTargetAsg?.liveCameraLogRetentionDays ||
+          activeSession?.assignment.liveCameraLogRetentionDays ||
+          30
+        }
         errorMsg={camera.errorMsg}
         countdown={camera.countdown}
         snapshotDataUrl={camera.snapshotDataUrl}
         consentChecked={camera.consentChecked}
         onConsentChange={camera.setConsentChecked}
+        liveConsentChecked={camera.liveConsentChecked}
+        onLiveConsentChange={camera.setLiveConsentChecked}
         isResumeFlow={camera.isResumeFlow}
         hasExistingSnapshot={camera.hasExistingSnapshot}
         minimized={camera.minimized}
@@ -1683,12 +1742,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
           if (target) startOrResumeExam(target, true);
         }}
         onCancel={() => {
-          camera.stopCamera();
+          camera.stopCamera('cancel');
           setCameraTargetAsg(null);
         }}
         onReconnect={() => camera.openCamera({ isReconnect: true })}
+        onRetryLiveConnection={camera.retryLiveConnection}
         onSubmitDuringInterruption={() => {
-          camera.stopCamera();
+          camera.stopCamera('submitted');
           setCameraExamLocked(false);
           submitExam('manual');
         }}
