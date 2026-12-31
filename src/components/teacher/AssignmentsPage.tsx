@@ -159,8 +159,10 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     if (ids.length > 0) preloadMediaIds(ids);
   }, [gradingRow?.submission?.id, progressData?.exam?.id]);
 
-  // Confirm close modal
+  // Confirm close & delete modals
   const [confirmClose, setConfirmClose] = useState<EnrichedAssignment | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<EnrichedAssignment | null>(null);
+  const [deletingAssignment, setDeletingAssignment] = useState(false);
 
   const loadAll = async () => {
     setLoading(true);
@@ -462,6 +464,26 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     }
   };
 
+  const handleDeleteAssignment = async () => {
+    if (!confirmDelete || deletingAssignment) return;
+    setDeletingAssignment(true);
+    setError('');
+    try {
+      const targetId = confirmDelete.id;
+      await apiFetch(`/api/teacher/assignments/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
+      setConfirmDelete(null);
+      if (progressData?.assignment.id === targetId) setProgressData(null);
+      if (editingAsg?.id === targetId) setEditingAsg(null);
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thể xóa đợt giao bài.');
+      setConfirmDelete(null);
+    } finally {
+      setDeletingAssignment(false);
+    }
+  };
+
   const handleSaveGrade = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!gradingRow?.submission) return;
@@ -688,7 +710,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
       {/* Assignments Table matching Screenshot 6 */}
       <div className="rounded-[22px] bg-white shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[920px]">
+          <table className="w-full text-left border-collapse min-w-[1000px]">
             <thead>
               <tr className="bg-[#f8fafc] border-b border-slate-100 text-xs font-extrabold uppercase tracking-wider text-slate-500">
                 <th className="py-4 px-5">ĐỢT GIAO</th>
@@ -784,6 +806,15 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                             className="rounded-xl bg-[#f59e0b] hover:bg-[#d97706] disabled:opacity-45 px-4 py-2 text-xs font-bold text-slate-900 transition cursor-pointer"
                           >
                             {a.closedManually ? 'Đã đóng' : 'Đóng bài'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDelete(a)}
+                            className="inline-flex items-center gap-1 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3.5 py-2 text-xs font-bold text-rose-700 transition cursor-pointer"
+                            title="Xóa đợt giao bài"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Xóa
                           </button>
                         </div>
                       </td>
@@ -1804,6 +1835,46 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 className="rounded-xl bg-[#f59e0b] hover:bg-[#d97706] px-5 py-2.5 text-xs font-bold text-slate-900 cursor-pointer"
               >
                 Xác nhận đóng bài
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete Assignment Modal */}
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-[24px] bg-white shadow-2xl p-6 space-y-4">
+            <h3 className="text-lg font-extrabold text-slate-900">Xác nhận xóa đợt giao bài</h3>
+            <p className="text-sm text-slate-600">
+              Thầy chắc chắn muốn xóa đợt <strong className="text-slate-900">{confirmDelete.title}</strong>?
+              {(confirmDelete.submittedCount > 0 || confirmDelete.inProgressCount > 0) && (
+                <span className="block mt-2 rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs font-medium text-rose-800">
+                  Đợt này đang có <strong>{confirmDelete.submittedCount}</strong> bài đã nộp
+                  {confirmDelete.inProgressCount > 0 ? ` và ${confirmDelete.inProgressCount} bài đang làm` : ''}.
+                  Toàn bộ bài làm, điểm số và ảnh xác nhận thuộc đợt này sẽ bị xóa vĩnh viễn.
+                </span>
+              )}
+              <span className="block mt-2 text-xs text-slate-500">
+                Đề gốc trong mục Tạo đề kiểm tra vẫn được giữ nguyên. Thao tác này không thể hoàn tác.
+              </span>
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingAssignment}
+                onClick={() => setConfirmDelete(null)}
+                className="rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 px-4 py-2.5 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={deletingAssignment}
+                onClick={handleDeleteAssignment}
+                className="rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 px-5 py-2.5 text-xs font-bold text-white cursor-pointer"
+              >
+                {deletingAssignment ? 'Đang xóa...' : 'Xác nhận xóa'}
               </button>
             </div>
           </div>

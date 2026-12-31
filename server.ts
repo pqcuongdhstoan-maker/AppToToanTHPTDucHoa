@@ -3279,6 +3279,77 @@ export async function createApiApp(): Promise<Express> {
     res.json({ ok: true, assignment: asg });
   });
 
+  app.delete('/api/teacher/assignments/:id', requirePerm('assignments'), async (req: AuthedRequest, res) => {
+    try {
+      const { ownerKey, tws: ws } = getRequestTenant(req);
+      const asg = ws.assignments.find((a) => a.id === req.params.id);
+      if (!asg) {
+        res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+        return;
+      }
+
+      const relatedSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+      const remainingSubs = ws.submissions.filter((s) => s.assignmentId !== asg.id);
+
+      const candidateMediaIds = new Set<string>();
+      for (const sub of relatedSubs) {
+        if (sub.cameraSnapshotMediaId) candidateMediaIds.add(sub.cameraSnapshotMediaId);
+        if (sub.answers) {
+          for (const ans of Object.values(sub.answers)) {
+            if (Array.isArray(ans?.attachments)) {
+              for (const att of ans.attachments) {
+                if (att?.mediaId) candidateMediaIds.add(att.mediaId);
+              }
+            }
+          }
+        }
+      }
+
+      const retainedMediaIds = new Set<string>();
+      for (const sub of remainingSubs) {
+        if (sub.cameraSnapshotMediaId) retainedMediaIds.add(sub.cameraSnapshotMediaId);
+        if (sub.answers) {
+          for (const ans of Object.values(sub.answers)) {
+            if (Array.isArray(ans?.attachments)) {
+              for (const att of ans.attachments) {
+                if (att?.mediaId) retainedMediaIds.add(att.mediaId);
+              }
+            }
+          }
+        }
+      }
+      for (const ex of ws.exams) {
+        if (ex.mediaMap) {
+          for (const m of Object.values(ex.mediaMap)) {
+            if (m?.mediaId) retainedMediaIds.add(m.mediaId);
+          }
+        }
+      }
+
+      ws.assignments = ws.assignments.filter((a) => a.id !== asg.id);
+      ws.submissions = remainingSubs;
+      persistIfReal(req.session!.mode);
+
+      for (const mediaId of candidateMediaIds) {
+        if (retainedMediaIds.has(mediaId)) continue;
+        try {
+          await deleteMediaItem(req.session!.mode, mediaId, ownerKey);
+        } catch (mediaErr) {
+          console.error('Assignment delete media cleanup error:', mediaErr);
+        }
+      }
+
+      res.json({
+        ok: true,
+        deletedAssignmentId: asg.id,
+        deletedSubmissionsCount: relatedSubs.length,
+      });
+    } catch (err) {
+      console.error('Assignment delete error:', err);
+      res.status(500).json({ error: 'Không thể xóa đợt giao bài lúc này.' });
+    }
+  });
+
   app.post('/api/teacher/submissions/:id/grade-essay', requirePerm('assignments'), (req: AuthedRequest, res) => {
     const { tws: ws } = getRequestTenant(req);
     const sub = ws.submissions.find((s) => s.id === req.params.id);
