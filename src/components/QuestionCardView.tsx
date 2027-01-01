@@ -32,7 +32,6 @@ import type {
 } from '../types';
 import { getCachedMediaUrl, preloadMediaIds, subscribeMediaCache, uploadStudentImageFile } from '../lib/mediaCache';
 import { RichMathContent } from './RichMathContent';
-import { UnifiedMcqOptions, UnifiedTrueFalseRows } from './student/UnifiedChoiceControls';
 
 export type QuestionCardMode = 'teacher_review' | 'student_taking' | 'student_result';
 
@@ -395,19 +394,6 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
 
   const renderMcqOptionsGrid = () => {
     if (!question.options) return null;
-    if (isStudentTaking) {
-      return (
-        <UnifiedMcqOptions
-          questionId={question.id}
-          options={question.options}
-          selectedKey={studentAnswer?.choice}
-          onSelect={(key) => onStudentAnswerChange?.({ ...studentAnswer, choice: key })}
-          mediaMap={mediaMap}
-          tableMap={tableMap}
-          enableLightbox
-        />
-      );
-    }
     return (
       <div className={`grid ${mcqGridClass} mt-3.5`}>
         {question.options.map((opt) => {
@@ -536,24 +522,6 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
 
   const renderTrueFalseTable = () => {
     if (!question.subItems) return null;
-    if (isStudentTaking) {
-      return (
-        <UnifiedTrueFalseRows
-          questionId={question.id}
-          subItems={question.subItems}
-          tfValue={studentAnswer?.tf}
-          onSelect={(subKey, val) =>
-            onStudentAnswerChange?.({
-              ...studentAnswer,
-              tf: { ...(studentAnswer?.tf || {}), [subKey]: val },
-            })
-          }
-          mediaMap={mediaMap}
-          tableMap={tableMap}
-          enableLightbox
-        />
-      );
-    }
     return (
       <div className="mt-3.5 overflow-x-auto -mx-1 px-1">
         <table className="w-full min-w-[520px] border-separate border-spacing-x-1.5 border-spacing-y-1.5">
