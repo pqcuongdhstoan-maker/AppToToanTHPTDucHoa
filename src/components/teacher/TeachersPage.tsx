@@ -223,7 +223,11 @@ export const TeachersPage: React.FC = () => {
 
   const copyIssued = () => {
     if (!issuedNotice) return;
-    const text = `Tài khoản: ${issuedNotice.username}\nMật khẩu: ${issuedNotice.password}\nĐăng nhập tại: ${window.location.origin}`;
+    const loginOrigin =
+      window.location.hostname === 'app-to-toan-thpt-duc-hoa.vercel.app'
+        ? 'https://toanduchoa.vercel.app'
+        : window.location.origin;
+    const text = `Tài khoản: ${issuedNotice.username}\nMật khẩu: ${issuedNotice.password}\nĐăng nhập tại: ${loginOrigin}`;
     navigator.clipboard?.writeText(text).then(() => {
       setCopiedNotice(true);
       setTimeout(() => setCopiedNotice(false), 2000);
