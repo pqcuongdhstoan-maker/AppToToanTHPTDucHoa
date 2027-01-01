@@ -24,6 +24,8 @@ interface WordExportModalProps {
   /** Either pass an in-memory reviewed exam OR a savedExamId */
   exam?: Partial<Exam> | null;
   savedExamId?: string;
+  /** Optional default formula mode; defaults to 'mathtype_ole' for AI exams, 'omml' otherwise. */
+  defaultFormulaMode?: DocxFormulaMode;
 }
 
 export const WordExportModal: React.FC<WordExportModalProps> = ({
@@ -31,9 +33,12 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
   onClose,
   exam,
   savedExamId,
+  defaultFormulaMode,
 }) => {
+  const resolvedDefaultMode: DocxFormulaMode =
+    defaultFormulaMode || (exam?.source === 'ai' ? 'mathtype_ole' : 'omml');
   const [variant, setVariant] = useState<DocxExportVariant>('student');
-  const [formulaMode, setFormulaMode] = useState<DocxFormulaMode>('omml');
+  const [formulaMode, setFormulaMode] = useState<DocxFormulaMode>(resolvedDefaultMode);
   const [convertVerifiedLegacy, setConvertVerifiedLegacy] = useState(true);
 
   const [schoolName, setSchoolName] = useState(exam?.schoolName || 'TRƯỜNG THPT');
@@ -54,6 +59,8 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
     if (!open) return;
     setError('');
     setSuccessMsg('');
+    setAllowDraftExport(false);
+    setFormulaMode(defaultFormulaMode || (exam?.source === 'ai' ? 'mathtype_ole' : 'omml'));
     if (exam) {
       setSchoolName(exam.schoolName || 'TRƯỜNG THPT');
       setExamTitle(exam.title || 'ĐỀ KIỂM TRA MÔN TOÁN');
@@ -62,30 +69,37 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
       setDurationMinutes(exam.durationMinutes || 45);
       setExamCode(exam.examCode || '101');
     }
-  }, [open, exam]);
+  }, [open, exam, defaultFormulaMode]);
 
   useEffect(() => {
     if (!open || !exam) return;
     setLoadingInv(true);
     apiFetch<{ inventory: FormulaInventory }>('/api/teacher/exams/formula-inventory', {
       method: 'POST',
-      body: JSON.stringify({ exam, convertVerifiedLegacyToOmml: convertVerifiedLegacy }),
+      body: JSON.stringify({
+        exam,
+        formulaMode,
+        convertVerifiedLegacyToOmml: convertVerifiedLegacy,
+      }),
     })
       .then((res) => setInventory(res.inventory))
       .catch(() => setInventory(null))
       .finally(() => setLoadingInv(false));
-  }, [open, exam, convertVerifiedLegacy]);
+  }, [open, exam, formulaMode, convertVerifiedLegacy]);
 
   if (!open) return null;
 
   const errorQuestions = (exam?.questions || []).filter(
     (q) => q.aiMeta?.verification?.status === 'error',
   );
-  const latexErrors = (inventory?.unprocessedDetails || []).filter(
-    (d) => d.format === 'latex_error',
+  const formulaErrors = (inventory?.unprocessedDetails || []).filter((d) =>
+    formulaMode === 'mathtype_ole'
+      ? d.format === 'mathtype_unsupported'
+      : d.format === 'latex_error',
   );
-  const hasBlockingErrors = variant === 'student' && (errorQuestions.length > 0 || latexErrors.length > 0);
-  const hasMathTypeOle = (inventory?.mathTypeOleCount || 0) > 0;
+  const hasBlockingErrors =
+    (variant === 'student' && errorQuestions.length > 0) || formulaErrors.length > 0;
+  const hasMathTypeOle = (inventory?.mathTypeOlePreservedCount ?? inventory?.mathTypeOleCount ?? 0) > 0;
   const hasEquation3 = (inventory?.equation3OleCount || 0) > 0;
 
   const handleDownload = async () => {
@@ -93,7 +107,9 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
     setSuccessMsg('');
     if (hasBlockingErrors && !allowDraftExport) {
       setError(
-        'Đề vẫn còn câu có lỗi toán học hoặc công thức chưa chuyển được sang OMML. Hãy sửa các câu lỗi trước, hoặc đánh dấu "Xuất bản nháp để kiểm tra in".',
+        formulaMode === 'mathtype_ole'
+          ? 'Đề vẫn còn công thức chưa tạo được MathType OLE hợp lệ hoặc câu có lỗi toán học. Thầy có thể chỉnh công thức, chủ động chọn Word Equation (OMML), hoặc đánh dấu "Tải bản nháp Word".'
+          : 'Đề vẫn còn câu có lỗi toán học hoặc công thức chưa chuyển được sang OMML. Hãy sửa các câu lỗi trước, hoặc đánh dấu "Xuất bản nháp để kiểm tra in".',
       );
       return;
     }
@@ -146,6 +162,13 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
         res.headers.get('X-Export-Filename') ||
         `De_Toan_${variant}.docx`;
 
+      const exportedMode = res.headers.get('X-Export-Formula-Mode') || formulaMode;
+      const totalFormulas = Number(res.headers.get('X-Export-Total-Formulas') || '0');
+      const oleValid = Number(res.headers.get('X-Export-Ole-Valid') || '0');
+      const oleGen = Number(res.headers.get('X-Export-Ole-Generated') || '0');
+      const olePres = Number(res.headers.get('X-Export-Ole-Preserved') || '0');
+      const oleFail = Number(res.headers.get('X-Export-Ole-Failed') || '0');
+
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = blobUrl;
@@ -155,7 +178,13 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
       document.body.removeChild(a);
       URL.revokeObjectURL(blobUrl);
 
-      setSuccessMsg(`Đã tải xuống tệp Word thực tế: ${filename}`);
+      if (exportedMode === 'mathtype_ole') {
+        setSuccessMsg(
+          `Đã tải xuống ${filename} — MathType OLE (${oleValid}/${totalFormulas} đối tượng OLE hợp lệ: ${oleGen} biên dịch MTEF v5 mới, ${olePres} giữ nguyên OLE gốc${oleFail > 0 ? `, ${oleFail} chưa xử lý` : ''}). Lưu ý: hãy mở kiểm tra nhấp đúp trong Microsoft Word trên Windows có MathType Desktop.`,
+        );
+      } else {
+        setSuccessMsg(`Đã tải xuống tệp Word thực tế: ${filename}`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lỗi khi tạo tệp Word (.docx).');
     } finally {
@@ -175,7 +204,11 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
             <div>
               <h3 className="text-lg font-extrabold text-slate-900">Tải đề kiểm tra Word (.docx)</h3>
               <p className="text-xs text-slate-500">
-                Xuất trực tiếp từ bản đã duyệt gần nhất (A4 · Times New Roman 13 · Công thức OMML sửa được trong Word · Không gọi lại AI).
+                Xuất trực tiếp từ bản đã duyệt gần nhất (A4 · Times New Roman 13 ·{' '}
+                {formulaMode === 'mathtype_ole'
+                  ? 'MathType OLE Equation.DSMT4'
+                  : 'Công thức OMML sửa được trong Word'}{' '}
+                · Không gọi lại AI).
               </p>
             </div>
           </div>
@@ -346,7 +379,36 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
             )}
 
             <div className="space-y-2 text-xs">
-              <label className="flex items-start gap-2.5 rounded-xl bg-white border border-indigo-200 p-3 cursor-pointer">
+              <label
+                className={`flex items-start gap-2.5 rounded-xl bg-white border p-3 cursor-pointer ${
+                  formulaMode === 'mathtype_ole' ? 'border-emerald-500 ring-1 ring-emerald-200' : 'border-slate-200'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="docxFormulaMode"
+                  checked={formulaMode === 'mathtype_ole'}
+                  onChange={() => setFormulaMode('mathtype_ole')}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-extrabold text-slate-900 flex flex-wrap items-center gap-1.5">
+                    <span>MathType OLE (Equation.DSMT4)</span>
+                    <span className="rounded-full bg-emerald-100 text-emerald-800 px-2 py-0.5 text-[10px] font-bold">
+                      {exam?.source === 'ai' || defaultFormulaMode === 'mathtype_ole' ? 'Mặc định cho đề AI' : 'Tùy chọn'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    Đóng gói từng công thức thành đối tượng OLE thật (<code>word/embeddings/oleObject*.bin</code> chuẩn MS-CFB v3 + <code>Equation Native</code> MTEF v5 + <code>o:OLEObject Type=&quot;Embed&quot; ProgID=&quot;Equation.DSMT4&quot;</code> + ảnh xem trước PNG căn theo dòng chữ). Giữ nguyên đối tượng MathType OLE gốc an toàn nếu có.
+                  </p>
+                </div>
+              </label>
+
+              <label
+                className={`flex items-start gap-2.5 rounded-xl bg-white border p-3 cursor-pointer ${
+                  formulaMode === 'omml' ? 'border-indigo-400 ring-1 ring-indigo-200' : 'border-slate-200'
+                }`}
+              >
                 <input
                   type="radio"
                   name="docxFormulaMode"
@@ -356,10 +418,10 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
                 />
                 <div>
                   <div className="font-extrabold text-slate-900">
-                    Word Equation (OMML) — Mặc định bắt buộc (Khuyên dùng)
+                    Word Equation (OMML) — Định dạng cũ (tùy chọn riêng)
                   </div>
                   <p className="text-[11px] text-slate-600 mt-0.5">
-                    Xuất đối tượng công thức Word thực (<code className="text-indigo-700">m:oMath</code> / <code className="text-indigo-700">m:oMathPara</code>). Bấm trực tiếp vào phân số, căn, tích phân, giới hạn, hệ phương trình để sửa trong Microsoft Word. Không xuất mã LaTeX thô hay ảnh giả công thức.
+                    Xuất đối tượng công thức Word thực (<code className="text-indigo-700">m:oMath</code> / <code className="text-indigo-700">m:oMathPara</code>). Bấm trực tiếp để sửa trong Microsoft Word mà không cần MathType Desktop.
                   </p>
                 </div>
               </label>
@@ -379,17 +441,17 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
                 />
                 <div>
                   <div className="font-extrabold text-slate-900 flex flex-wrap items-center gap-1.5">
-                    <span>Giữ nguyên MathType OLE gốc (khi giữ câu từ Word)</span>
+                    <span>Chỉ giữ MathType OLE gốc từ Word (công thức mới xuất OMML)</span>
                     {!hasMathTypeOle && (
                       <span className="rounded-full bg-slate-100 text-slate-600 px-2 py-0.5 text-[10px] font-bold">
-                        Chưa hỗ trợ xuất MathType OLE trực tiếp cho công thức AI mới
+                        Đề này chưa có đối tượng OLE gốc từ Word
                       </span>
                     )}
                   </div>
                   <p className="text-[11px] text-slate-600 mt-0.5">
                     {hasMathTypeOle
-                      ? `Bảo toàn an toàn ${inventory?.mathTypeOleCount} đối tượng MathType OLE gốc (.bin + ảnh xem trước) từ tài liệu nguồn mà không thực thi đối tượng; công thức AI tạo mới vẫn xuất chuẩn OMML.`
-                      : 'Chưa hỗ trợ xuất MathType OLE trực tiếp cho công thức AI tạo mới do môi trường web chưa có bộ chuyển đổi MathType SDK bản quyền. Khuyến nghị dùng Word Equation (OMML) để sửa trực tiếp trong Word.'}
+                      ? `Bảo toàn an toàn ${inventory?.mathTypeOlePreservedCount ?? inventory?.mathTypeOleCount} đối tượng MathType OLE gốc (.bin + ảnh xem trước) từ tài liệu nguồn; công thức mới xuất OMML.`
+                      : 'Tùy chọn này dùng khi giữ nguyên các câu có sẵn OLE từ tệp Word gốc. Với đề AI mới, hãy chọn MathType OLE (Equation.DSMT4) ở trên.'}
                   </p>
                 </div>
               </label>
@@ -416,9 +478,13 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
                   Chi tiết {inventory.unprocessedDetails.length} công thức chưa chuyển đổi / cần lưu ý:
                 </div>
                 <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
-                  {inventory.unprocessedDetails.slice(0, 6).map((d, idx) => (
+                  {inventory.unprocessedDetails.slice(0, 8).map((d, idx) => (
                     <li key={idx}>
-                      <strong>{d.questionLabel}:</strong> {d.reason}
+                      <strong>
+                        {d.questionLabel}
+                        {d.fieldLabel ? ` · ${d.fieldLabel}` : ''}:
+                      </strong>{' '}
+                      {d.reason}
                       {d.rawSnippet ? ` (${d.rawSnippet})` : ''}
                     </li>
                   ))}
@@ -431,7 +497,7 @@ export const WordExportModal: React.FC<WordExportModalProps> = ({
             <div className="rounded-2xl bg-rose-50 border border-rose-200 p-3.5 text-xs text-rose-800 space-y-2">
               <div className="font-extrabold flex items-center gap-1.5">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
-                Chặn xuất Đề học sinh chính thức vì còn {errorQuestions.length} câu lỗi và {latexErrors.length} lỗi công thức:
+                Chặn xuất bản chính thức vì còn {errorQuestions.length} câu lỗi và {formulaErrors.length} lỗi công thức:
               </div>
               <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
                 {errorQuestions.slice(0, 5).map((q) => (

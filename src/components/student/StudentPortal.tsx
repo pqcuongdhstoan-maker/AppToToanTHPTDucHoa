@@ -44,6 +44,7 @@ import {
 } from '../../lib/mediaCache';
 import { RichMathContent } from '../RichMathContent';
 import { QuestionCardView } from '../QuestionCardView';
+import { UnifiedMcqOptions, UnifiedTrueFalseRows } from './UnifiedChoiceControls';
 import { FounderFooter } from '../common/FounderFooter';
 import { PdfViewerCanvas } from '../exams/PdfViewerCanvas';
 import { ChangePasswordModal } from './ChangePasswordModal';
@@ -684,7 +685,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     }
     if (q.type === 'true_false') {
       const tf = ans.tf || {};
-      return Object.keys(tf).length > 0;
+      return Object.values(tf).some((v) => typeof v === 'boolean');
     }
     return false;
   };
@@ -1734,85 +1735,31 @@ const QuestionAnswerControl: React.FC<QuestionAnswerControlProps> = ({
 
   if (question.type === 'mcq' && question.options) {
     return (
-      <div className={compact ? 'grid grid-cols-4 gap-2' : 'grid grid-cols-1 sm:grid-cols-2 gap-2.5'}>
-        {question.options.map((opt) => {
-          const selected = value?.choice === opt.key;
-          return (
-            <button
-              key={opt.key}
-              type="button"
-              onClick={() => onChange({ ...value, choice: opt.key })}
-              className={`rounded-xl border px-3.5 py-2.5 text-left text-sm transition cursor-pointer flex items-center gap-2.5 ${
-                selected
-                  ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-bold ring-2 ring-indigo-500/20'
-                  : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
-              }`}
-            >
-              <span
-                className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-extrabold shrink-0 ${
-                  selected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700'
-                }`}
-              >
-                {opt.key}
-              </span>
-              {!compact && (
-                <div className="min-w-0 flex-1">
-                  <RichMathContent text={opt.text} mediaMap={mediaMap} enableLightbox />
-                </div>
-              )}
-            </button>
-          );
-        })}
-      </div>
+      <UnifiedMcqOptions
+        questionId={question.id}
+        options={question.options}
+        selectedKey={value?.choice}
+        onSelect={(key) => onChange({ ...value, choice: key })}
+        mediaMap={mediaMap}
+        compact={compact}
+        enableLightbox
+      />
     );
   }
 
   if (question.type === 'true_false' && question.subItems) {
     return (
-      <div className="space-y-2">
-        {question.subItems.map((sub) => {
-          const current = value?.tf?.[sub.key];
-          return (
-            <div
-              key={sub.key}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
-            >
-              <div className="flex-1 min-w-[140px]">
-                <strong className="text-indigo-700 mr-1.5">{sub.key})</strong>
-                {!compact && <RichMathContent text={sub.text} mediaMap={mediaMap} enableLightbox />}
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChange({ ...value, tf: { ...(value?.tf || {}), [sub.key]: true } })
-                  }
-                  className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
-                    current === true
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-white border border-slate-200 text-slate-700'
-                  }`}
-                >
-                  Đúng
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChange({ ...value, tf: { ...(value?.tf || {}), [sub.key]: false } })
-                  }
-                  className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
-                    current === false
-                      ? 'bg-rose-600 text-white'
-                      : 'bg-white border border-slate-200 text-slate-700'
-                  }`}
-                >
-                  Sai
-                </button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
+      <UnifiedTrueFalseRows
+        questionId={question.id}
+        subItems={question.subItems}
+        tfValue={value?.tf}
+        onSelect={(subKey, val) =>
+          onChange({ ...value, tf: { ...(value?.tf || {}), [subKey]: val } })
+        }
+        mediaMap={mediaMap}
+        compact={compact}
+        enableLightbox
+      />
     );
   }
 

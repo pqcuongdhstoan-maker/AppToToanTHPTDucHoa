@@ -1179,6 +1179,45 @@ export async function svgToHighResPng(
   }
 }
 
+/**
+ * Rasterizes inline/display math SVG previews to crisp ~360 PPI PNG sized accurately
+ * for Word inline equations (avoids inflating tiny formulas like `x > 0` to 960px!).
+ */
+export async function svgToFormulaPng(
+  svg: string,
+  widthPt: number,
+  targetPpi = 360,
+): Promise<{ png: Buffer; widthPx: number; heightPx: number; ppi: number } | null> {
+  const mod = await ensureResvgReady();
+  if (!mod) return null;
+  try {
+    const targetPx = Math.max(36, Math.min(2400, Math.round((Math.max(6, widthPt) / 72) * targetPpi)));
+    const fontBuffers = loadFontBuffers();
+    const resvg = new mod.Resvg(svg, {
+      fitTo: { mode: 'width', value: targetPx },
+      font: {
+        fontBuffers,
+        defaultFontFamily: 'Times New Roman',
+        serifFamily: 'Times New Roman',
+        sansSerifFamily: 'Arial',
+      },
+      background: '#ffffff',
+    });
+    const rendered = resvg.render();
+    const pngBytes = rendered.asPng();
+    const actualPpi = Math.round((rendered.width / Math.max(1, widthPt)) * 72);
+    return {
+      png: Buffer.from(pngBytes),
+      widthPx: rendered.width,
+      heightPx: rendered.height,
+      ppi: actualPpi,
+    };
+  } catch (err) {
+    console.warn('[figureRenderer] Formula PNG rasterization failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 // =============================================================================
 // 6. Unified Entry Point
 // =============================================================================

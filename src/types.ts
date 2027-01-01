@@ -286,6 +286,7 @@ export interface Exam {
   category: ExamCategory;
   source: 'manual' | 'ai' | 'pdf' | 'word';
   difficulty: DifficultyLevel;
+  aiDifficulty?: 'Tất cả các mức độ' | DifficultyLevel;
   topic: string;
   lessonIds?: string[];
   knowledgeScope?: {

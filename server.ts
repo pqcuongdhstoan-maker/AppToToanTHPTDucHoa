@@ -22,6 +22,11 @@ import {
   type TeacherPermission,
 } from './src/types.ts';
 import {
+  isAllDifficulty,
+  normalizeQuestionDifficulty,
+  sanitizeAiDifficulty,
+} from './src/lib/aiDifficulty.ts';
+import {
   buildTeacherPromptText,
   generateExamWithGemini,
   regenerateSingleQuestionWithGemini,
@@ -1546,7 +1551,14 @@ export async function createApiApp(): Promise<Express> {
         body.source === 'ai' || body.source === 'pdf' || body.source === 'word'
           ? body.source
           : 'manual',
-      difficulty: body.difficulty || 'Thông hiểu',
+      difficulty: isAllDifficulty(body.difficulty)
+        ? 'Thông hiểu'
+        : normalizeQuestionDifficulty(body.difficulty, 'Thông hiểu'),
+      aiDifficulty: body.aiDifficulty
+        ? sanitizeAiDifficulty(body.aiDifficulty, 'Thông hiểu')
+        : isAllDifficulty(body.difficulty)
+          ? 'Tất cả các mức độ'
+          : undefined,
       topic:
         validatedLessonIds && validatedLessonIds.length > 0
           ? formatKnttLessonsDisplay(examGrade, validatedLessonIds, body.topic || 'Tổng hợp ôn thi')
@@ -1666,7 +1678,16 @@ export async function createApiApp(): Promise<Express> {
       title: body.title !== undefined ? String(body.title).trim() : existing.title,
       grade: nextGrade,
       category: body.category ? canonicalizeCategoryLabel(body.category) : existing.category,
-      difficulty: body.difficulty || existing.difficulty,
+      difficulty:
+        body.difficulty !== undefined
+          ? (isAllDifficulty(body.difficulty) ? 'Thông hiểu' : normalizeQuestionDifficulty(body.difficulty, existing.difficulty))
+          : existing.difficulty,
+      aiDifficulty:
+        body.aiDifficulty !== undefined
+          ? sanitizeAiDifficulty(body.aiDifficulty, 'Thông hiểu')
+          : isAllDifficulty(body.difficulty)
+            ? 'Tất cả các mức độ'
+            : existing.aiDifficulty,
       topic:
         nextLessonIds && nextLessonIds.length > 0
           ? formatKnttLessonsDisplay(nextGrade, nextLessonIds, body.topic || existing.topic)
@@ -2515,7 +2536,7 @@ export async function createApiApp(): Promise<Express> {
       topic: String(body.topic || `Toán ${grade} · Kết nối tri thức`),
       knowledgeScope,
       scopeDetails: String(body.scopeDetails || ''),
-      difficulty: body.difficulty || 'Thông hiểu',
+      difficulty: sanitizeAiDifficulty(body.difficulty, 'Thông hiểu'),
       durationMinutes: Number(body.durationMinutes) || 45,
       maxScore: Number(body.maxScore) || 10,
       mcqCount: Math.max(0, Math.min(40, Number(body.mcqCount) || 0)),
@@ -2718,7 +2739,7 @@ export async function createApiApp(): Promise<Express> {
           topic: String(body.topic || `Toán ${grade} · Kết nối tri thức`),
           knowledgeScope: validatedScope,
           scopeDetails: String(body.scopeDetails || validatedScope?.detail || ''),
-          difficulty: body.difficulty || 'Thông hiểu',
+          difficulty: sanitizeAiDifficulty(body.difficulty, 'Thông hiểu'),
           durationMinutes: Math.max(5, Math.min(240, Number(body.durationMinutes) || 45)),
           maxScore: Math.max(1, Math.min(100, Number(body.maxScore) || 10)),
           mcqCount: Math.max(0, Math.min(40, Number(body.mcqCount) || 0)),
@@ -2778,7 +2799,7 @@ export async function createApiApp(): Promise<Express> {
         grade,
         topic: String(body.topic || `Toán ${grade} · Kết nối tri thức`),
         knowledgeScope,
-        difficulty: body.difficulty || 'Thông hiểu',
+        difficulty: sanitizeAiDifficulty(body.difficulty, 'Thông hiểu'),
         autoFigures: body.autoFigures !== false,
         extraInstruction: String(body.extraInstruction || ''),
         options: aiOptions,
@@ -2886,7 +2907,7 @@ export async function createApiApp(): Promise<Express> {
       scopeDetails: typeof body.scopeDetails === 'string' ? body.scopeDetails.slice(0, 1200) : '',
       sourceDescription: typeof body.sourceDescription === 'string' ? body.sourceDescription.slice(0, 3000) : '',
       sourceFileRefs: Array.isArray(body.sourceFileRefs) ? body.sourceFileRefs.slice(0, 20) : undefined,
-      difficulty: body.difficulty || 'Thông hiểu',
+      difficulty: sanitizeAiDifficulty(body.difficulty, 'Thông hiểu'),
       durationMinutes: Number(body.durationMinutes) || 45,
       maxScore: Number(body.maxScore) || 10,
       tfScoringMode: body.tfScoringMode === 'linear' ? 'linear' : 'bgd_2025',
@@ -2931,11 +2952,14 @@ export async function createApiApp(): Promise<Express> {
     res.json({ ok: true });
   });
 
-  // Pre-export formula inventory (OMML / MathType OLE / Equation 3.0 / Converted / Unprocessed)
+  // Pre-export formula inventory (MathType OLE / OMML / Equation 3.0 / Converted / Unprocessed)
   app.post('/api/teacher/exams/formula-inventory', requireAnyPerm(['exams', 'ai_tool']), (req: AuthedRequest, res) => {
     const exam = req.body?.exam || {};
     const convertLegacy = Boolean(req.body?.convertVerifiedLegacyToOmml);
-    const inventory = computeFormulaInventory(exam, convertLegacy);
+    const modeRaw = req.body?.formulaMode;
+    const formulaMode =
+      modeRaw === 'mathtype_ole' || modeRaw === 'preserve_mathtype_ole' ? modeRaw : 'omml';
+    const inventory = computeFormulaInventory(exam, convertLegacy, formulaMode);
     res.json({ inventory });
   });
 
@@ -2961,11 +2985,15 @@ export async function createApiApp(): Promise<Express> {
         }
       }
 
+      const formulaMode =
+        options.formulaMode === 'mathtype_ole' || options.formulaMode === 'preserve_mathtype_ole'
+          ? options.formulaMode
+          : 'omml';
       const exported = await exportExamToDocx(
         exam,
         {
           variant: ['student', 'teacher', 'answer_key'].includes(options.variant) ? options.variant : 'student',
-          formulaMode: options.formulaMode === 'preserve_mathtype_ole' ? 'preserve_mathtype_ole' : 'omml',
+          formulaMode,
           convertVerifiedLegacyToOmml: Boolean(options.convertVerifiedLegacyToOmml),
           schoolName: options.schoolName,
           examTitle: options.examTitle,
@@ -2984,6 +3012,12 @@ export async function createApiApp(): Promise<Express> {
       );
       res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
       res.setHeader('X-Export-Filename', exported.filename);
+      res.setHeader('X-Export-Formula-Mode', formulaMode);
+      res.setHeader('X-Export-Total-Formulas', String(exported.inventory.totalFormulaCount ?? 0));
+      res.setHeader('X-Export-Ole-Valid', String(exported.inventory.mathTypeOleCount ?? 0));
+      res.setHeader('X-Export-Ole-Generated', String(exported.inventory.mathTypeOleGeneratedCount ?? 0));
+      res.setHeader('X-Export-Ole-Preserved', String(exported.inventory.mathTypeOlePreservedCount ?? 0));
+      res.setHeader('X-Export-Ole-Failed', String(exported.inventory.mathTypeOleFailedCount ?? 0));
       res.setHeader('Cache-Control', 'private, no-store');
       res.send(exported.buffer);
     } catch (err) {
@@ -3003,11 +3037,15 @@ export async function createApiApp(): Promise<Express> {
         return;
       }
       const options = req.body?.options || {};
+      const formulaMode =
+        options.formulaMode === 'mathtype_ole' || options.formulaMode === 'preserve_mathtype_ole'
+          ? options.formulaMode
+          : 'omml';
       const exported = await exportExamToDocx(
         exam,
         {
           variant: ['student', 'teacher', 'answer_key'].includes(options.variant) ? options.variant : 'student',
-          formulaMode: options.formulaMode === 'preserve_mathtype_ole' ? 'preserve_mathtype_ole' : 'omml',
+          formulaMode,
           convertVerifiedLegacyToOmml: Boolean(options.convertVerifiedLegacyToOmml),
           schoolName: options.schoolName || exam.schoolName,
           examTitle: options.examTitle || exam.title,
@@ -3026,6 +3064,12 @@ export async function createApiApp(): Promise<Express> {
       );
       res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
       res.setHeader('X-Export-Filename', exported.filename);
+      res.setHeader('X-Export-Formula-Mode', formulaMode);
+      res.setHeader('X-Export-Total-Formulas', String(exported.inventory.totalFormulaCount ?? 0));
+      res.setHeader('X-Export-Ole-Valid', String(exported.inventory.mathTypeOleCount ?? 0));
+      res.setHeader('X-Export-Ole-Generated', String(exported.inventory.mathTypeOleGeneratedCount ?? 0));
+      res.setHeader('X-Export-Ole-Preserved', String(exported.inventory.mathTypeOlePreservedCount ?? 0));
+      res.setHeader('X-Export-Ole-Failed', String(exported.inventory.mathTypeOleFailedCount ?? 0));
       res.setHeader('Cache-Control', 'private, no-store');
       res.send(exported.buffer);
     } catch (err) {

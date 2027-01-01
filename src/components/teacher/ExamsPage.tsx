@@ -428,6 +428,7 @@ export const ExamsPage: React.FC<ExamsPageProps> = ({
         onClose={() => setExportExam(null)}
         exam={exportExam}
         savedExamId={exportExam?.id}
+        defaultFormulaMode={exportExam?.source === 'ai' ? 'mathtype_ole' : 'omml'}
       />
     </div>
   );

@@ -13,7 +13,7 @@ export interface OmmlConvertResult {
   error?: string;
 }
 
-type MathNode =
+export type MathNode =
   | { kind: 'group'; items: MathNode[] }
   | { kind: 'run'; text: string; style?: 'i' | 'p' | 'b'; script?: 'double-struck' | 'script' }
   | { kind: 'frac'; num: MathNode; den: MathNode }
@@ -179,7 +179,7 @@ const KNOWN_FUNCS = new Set([
 // Recursive-Descent LaTeX Math Parser
 // =============================================================================
 
-function parseLatexMath(raw: string): MathNode {
+export function parseLatexMath(raw: string): MathNode {
   const s = raw
     .replace(/\r\n/g, '\n')
     .replace(/\\displaystyle\b/g, '')

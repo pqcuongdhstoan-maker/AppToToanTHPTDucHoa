@@ -4,6 +4,7 @@
  */
 
 import type { DifficultyLevel, Exam, GradeLevel, Question, QuestionType, SectionKey, TfScoringMode } from '../types';
+import type { AiDifficultyLevel } from './aiDifficulty';
 
 export type AiCreationMode = 'prompt' | 'source';
 export type SourceUsageMode = 'keep_original' | 'similar' | 'structure_new';
@@ -378,19 +379,24 @@ export interface SourceStructureBlueprint {
 // =============================================================================
 
 export type DocxExportVariant = 'student' | 'teacher' | 'answer_key';
-export type DocxFormulaMode = 'omml' | 'preserve_mathtype_ole';
+export type DocxFormulaMode = 'mathtype_ole' | 'omml' | 'preserve_mathtype_ole';
 
 export interface FormulaInventory {
   ommlCount: number;
   mathTypeOleCount: number;
   equation3OleCount: number;
   convertedToOmmlCount: number;
+  mathTypeOleGeneratedCount?: number;
+  mathTypeOlePreservedCount?: number;
+  mathTypeOleFailedCount?: number;
+  totalFormulaCount?: number;
   unprocessedCount: number;
   unprocessedDetails: Array<{
     questionId: string;
     questionLabel: string;
+    fieldLabel?: string;
     occId?: string;
-    format: 'mathtype_ole' | 'equation3_ole' | 'latex_error';
+    format: 'mathtype_ole' | 'equation3_ole' | 'latex_error' | 'mathtype_unsupported';
     reason: string;
     rawSnippet?: string;
   }>;
@@ -433,7 +439,7 @@ export interface AiExamDraft {
   scopeDetails?: string;
   sourceDescription?: string;
   sourceFileRefs?: AiDraftSourceFileRef[];
-  difficulty: DifficultyLevel;
+  difficulty: AiDifficultyLevel;
   durationMinutes: number;
   maxScore: number;
   tfScoringMode?: TfScoringMode;

@@ -19,6 +19,11 @@ import JSZip from 'jszip';
 import type { Exam, ExamMediaItem, ExamTableData, Question, SectionKey } from '../src/types.ts';
 import type { DocxExportOptions, FormulaInventory } from '../src/lib/aiExamTypes.ts';
 import { latexToOmml } from './latexToOmml.ts';
+import {
+  buildMathTypeOleFromLatex,
+  checkLatexMathTypeSupport,
+  verifyDocxMathTypePackage,
+} from './mathtypeOleBuilder.ts';
 import { svgToHighResPng } from './figureRenderer.ts';
 
 export type MediaLoader = (mediaId: string) => Promise<{
@@ -95,32 +100,58 @@ function tokenizeRich(input: string): RichToken[] {
 export function computeFormulaInventory(
   exam: Partial<Exam>,
   convertVerifiedLegacyToOmml = false,
+  formulaMode: DocxExportOptions['formulaMode'] = 'omml',
 ): FormulaInventory {
   const inv: FormulaInventory = {
     ommlCount: 0,
     mathTypeOleCount: 0,
     equation3OleCount: 0,
     convertedToOmmlCount: 0,
+    mathTypeOleGeneratedCount: 0,
+    mathTypeOlePreservedCount: 0,
+    mathTypeOleFailedCount: 0,
+    totalFormulaCount: 0,
     unprocessedCount: 0,
     unprocessedDetails: [],
   };
 
+  const isMtMode = formulaMode === 'mathtype_ole';
   const mediaMap = exam.mediaMap || {};
   const tableMap = exam.tableMap || {};
   const questions = exam.questions || [];
 
-  const scanText = (text: string | undefined, qId: string, qLabel: string) => {
+  const scanText = (text: string | undefined, qId: string, qLabel: string, fieldLabel: string) => {
     if (!text) return;
     for (const tok of tokenizeRich(text)) {
       if (tok.type === 'inline_math' || tok.type === 'display_math') {
+        inv.totalFormulaCount = (inv.totalFormulaCount || 0) + 1;
+        if (isMtMode) {
+          const mtCheck = checkLatexMathTypeSupport(tok.value);
+          if (mtCheck.ok) {
+            inv.mathTypeOleGeneratedCount = (inv.mathTypeOleGeneratedCount || 0) + 1;
+            inv.mathTypeOleCount++;
+          } else {
+            inv.mathTypeOleFailedCount = (inv.mathTypeOleFailedCount || 0) + 1;
+            inv.unprocessedCount++;
+            inv.unprocessedDetails.push({
+              questionId: qId,
+              questionLabel: qLabel,
+              fieldLabel,
+              format: 'mathtype_unsupported',
+              reason: mtCheck.error || 'Chưa hỗ trợ chuyển sang MathType OLE (MTEF v5).',
+              rawSnippet: tok.value.slice(0, 60),
+            });
+          }
+        }
         const res = latexToOmml(tok.value, tok.type === 'display_math');
         if (res.ok) {
-          inv.ommlCount++;
-        } else {
+          if (!isMtMode) inv.ommlCount++;
+        } else if (!isMtMode) {
           inv.unprocessedCount++;
           inv.unprocessedDetails.push({
             questionId: qId,
             questionLabel: qLabel,
+            fieldLabel,
             format: 'latex_error',
             reason: res.error || 'Lỗi chuyển đổi công thức sang OMML.',
             rawSnippet: tok.value.slice(0, 60),
@@ -129,6 +160,7 @@ export function computeFormulaInventory(
       } else if (tok.type === 'media') {
         const item = mediaMap[tok.occId];
         if (!item || item.kind !== 'formula') continue;
+        inv.totalFormulaCount = (inv.totalFormulaCount || 0) + 1;
         const isEq3 =
           item.formulaFormat === 'equation3_ole' ||
           /^Equation\.3$/i.test(item.oleProgId || '');
@@ -143,6 +175,7 @@ export function computeFormulaInventory(
               inv.unprocessedDetails.push({
                 questionId: qId,
                 questionLabel: qLabel,
+                fieldLabel,
                 occId: tok.occId,
                 format: 'equation3_ole',
                 reason: `Equation 3.0 chưa chuyển được sang OMML: ${conv.error}`,
@@ -153,15 +186,19 @@ export function computeFormulaInventory(
             inv.unprocessedDetails.push({
               questionId: qId,
               questionLabel: qLabel,
+              fieldLabel,
               occId: tok.occId,
               format: 'equation3_ole',
               reason:
-                'Đối tượng Microsoft Equation 3.0 cũ — hiện chỉ có ảnh xem trước, chưa có mã toán đã đối chiếu để chuyển sang OMML.',
+                'Đối tượng Microsoft Equation 3.0 cũ — hiện chỉ có ảnh xem trước, chưa có mã toán đã đối chiếu.',
             });
           }
         } else {
           inv.mathTypeOleCount++;
-          if (convertVerifiedLegacyToOmml && item.verifiedLatex) {
+          if (item.oleMediaId) {
+            inv.mathTypeOlePreservedCount = (inv.mathTypeOlePreservedCount || 0) + 1;
+          }
+          if (convertVerifiedLegacyToOmml && item.verifiedLatex && !isMtMode) {
             const conv = latexToOmml(item.verifiedLatex, false);
             if (conv.ok) {
               inv.convertedToOmmlCount++;
@@ -170,6 +207,7 @@ export function computeFormulaInventory(
               inv.unprocessedDetails.push({
                 questionId: qId,
                 questionLabel: qLabel,
+                fieldLabel,
                 occId: tok.occId,
                 format: 'mathtype_ole',
                 reason: `MathType OLE có bản chuyển đổi lỗi: ${conv.error}`,
@@ -180,6 +218,7 @@ export function computeFormulaInventory(
             inv.unprocessedDetails.push({
               questionId: qId,
               questionLabel: qLabel,
+              fieldLabel,
               occId: tok.occId,
               format: 'mathtype_ole',
               reason: 'Thiếu tệp nhúng MathType OLE gốc (.bin); chỉ còn ảnh xem trước.',
@@ -190,7 +229,7 @@ export function computeFormulaInventory(
         const tbl = tableMap[tok.tableId];
         if (tbl) {
           for (const row of tbl.rows) {
-            for (const cell of row) scanText(cell.text, qId, qLabel);
+            for (const cell of row) scanText(cell.text, qId, qLabel, `${fieldLabel} (bảng)`);
           }
         }
       }
@@ -199,12 +238,13 @@ export function computeFormulaInventory(
 
   for (const q of questions) {
     const qLabel = `${q.sectionKey ? `Phần ${q.sectionKey}, ` : ''}${q.labelPrefix || 'Câu'} ${q.originalNumber ?? q.number}`;
-    scanText(q.prompt, q.id, qLabel);
-    for (const o of q.options || []) scanText(o.text, q.id, qLabel);
-    for (const s of q.subItems || []) scanText(s.text, q.id, qLabel);
-    for (const e of q.essaySubItems || []) scanText(e.text, q.id, qLabel);
-    scanText(q.solution, q.id, qLabel);
-    scanText(q.gradingRubric, q.id, qLabel);
+    scanText(q.prompt, q.id, qLabel, 'Câu dẫn');
+    for (const o of q.options || []) scanText(o.text, q.id, qLabel, `Phương án ${o.key}`);
+    for (const s of q.subItems || []) scanText(s.text, q.id, qLabel, `Ý ${s.key})`);
+    for (const e of q.essaySubItems || []) scanText(e.text, q.id, qLabel, `Ý tự luận ${e.key})`);
+    scanText(q.correctAnswer, q.id, qLabel, 'Đáp án');
+    scanText(q.solution, q.id, qLabel, 'Lời giải');
+    scanText(q.gradingRubric, q.id, qLabel, 'Hướng dẫn chấm');
   }
 
   return inv;
@@ -456,7 +496,16 @@ class DocxAssetManager {
   ): Promise<{ oleRId: string; imgRId: string; widthPt: number; heightPt: number; progId: string; vPosHalfPt?: number } | null> {
     if (!item.oleMediaId) return null;
     const oleRec = await this.loadMedia(item.oleMediaId);
-    if (!oleRec || oleRec.buffer.length === 0) return null;
+    if (!oleRec || oleRec.buffer.length < 8) return null;
+    // Verify MS-CFB magic bytes before preserving untouched binary
+    if (
+      oleRec.buffer[0] !== 0xd0 ||
+      oleRec.buffer[1] !== 0xcf ||
+      oleRec.buffer[2] !== 0x11 ||
+      oleRec.buffer[3] !== 0xe0
+    ) {
+      return null;
+    }
 
     // Preview image: prefer original WMF/PNG preview so Word/MathType renders identically
     const previewId = item.originalMediaId || item.pngMediaId || item.mediaId;
@@ -504,6 +553,50 @@ class DocxAssetManager {
     const vPosHalfPt = typeof item.verticalOffsetPt === 'number' ? Math.round(item.verticalOffsetPt * 2) : undefined;
 
     return { oleRId, imgRId, widthPt, heightPt, progId, vPosHalfPt };
+  }
+
+  /**
+   * Embeds a freshly compiled MathType OLE (MS-CFB v3 + MTEF v5 Equation.DSMT4) binary
+   * paired with its unique baseline-aligned PNG preview image.
+   */
+  embedGeneratedMathTypeOle(
+    oleBuffer: Buffer,
+    previewPng: Buffer,
+    widthPt: number,
+    heightPt: number,
+    progId = 'Equation.DSMT4',
+    vPosHalfPt?: number,
+  ): { oleRId: string; imgRId: string; widthPt: number; heightPt: number; progId: string; vPosHalfPt?: number } {
+    this.mediaSeq++;
+    this.usedExtensions.add('png');
+    const imgName = `eqprev${this.mediaSeq}.png`;
+    this.mediaFiles.set(`word/media/${imgName}`, previewPng);
+    const imgRId = this.nextRelId();
+    this.rels.push({
+      rId: imgRId,
+      type: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image',
+      target: `media/${imgName}`,
+    });
+
+    this.oleSeq++;
+    this.usedExtensions.add('bin');
+    const oleName = `oleObject${this.oleSeq}.bin`;
+    this.oleFiles.set(`word/embeddings/${oleName}`, oleBuffer);
+    const oleRId = this.nextRelId();
+    this.rels.push({
+      rId: oleRId,
+      type: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject',
+      target: `embeddings/${oleName}`,
+    });
+
+    return {
+      oleRId,
+      imgRId,
+      widthPt: Math.max(8, Math.round(widthPt * 10) / 10),
+      heightPt: Math.max(8, Math.round(heightPt * 10) / 10),
+      progId,
+      vPosHalfPt,
+    };
   }
 
   getRelsXml(): string {
@@ -569,6 +662,17 @@ function buildDrawingRun(rId: string, cx: number, cy: number, docPrId: number, n
   );
 }
 
+const VML_OLE_SHAPETYPE_XML =
+  `<v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" o:preferrelative="t" ` +
+  `path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f">` +
+  `<v:stroke joinstyle="miter"/>` +
+  `<v:formulas><v:f eqn="if lineDrawn pixelLineWidth 0"/><v:f eqn="sum @0 1 0"/><v:f eqn="sum 0 0 @1"/>` +
+  `<v:f eqn="prod @2 1 2"/><v:f eqn="prod @3 21600 pixelWidth"/><v:f eqn="prod @3 21600 pixelHeight"/>` +
+  `<v:f eqn="sum @0 0 1"/><v:f eqn="prod @6 1 2"/><v:f eqn="prod @7 21600 pixelWidth"/>` +
+  `<v:f eqn="sum @8 21600 0"/><v:f eqn="prod @7 21600 pixelHeight"/><v:f eqn="sum @10 21600 0"/></v:formulas>` +
+  `<v:path o:extrusionok="f" gradientshapeok="t" o:connecttype="rect"/>` +
+  `<o:lock v:ext="edit" aspectratio="t"/></v:shapetype>`;
+
 function buildMathTypeOleRun(
   oleRId: string,
   imgRId: string,
@@ -577,11 +681,13 @@ function buildMathTypeOleRun(
   progId: string,
   shapeIdx: number,
   vPosHalfPt?: number,
+  includeShapeType = false,
 ): string {
   const shapeId = `_x0000_i${1025 + shapeIdx}`;
   const posXml = typeof vPosHalfPt === 'number' ? `<w:position w:val="${vPosHalfPt}"/>` : '';
   return (
     `<w:r><w:rPr>${posXml}</w:rPr><w:object w:dxaOrig="${Math.round(widthPt * 20)}" w:dyaOrig="${Math.round(heightPt * 20)}">` +
+    `${includeShapeType ? VML_OLE_SHAPETYPE_XML : ''}` +
     `<v:shape id="${shapeId}" type="#_x0000_t75" style="width:${widthPt}pt;height:${heightPt}pt" o:ole="">` +
     `<v:imagedata r:id="${imgRId}" o:title=""/></v:shape>` +
     `<o:OLEObject Type="Embed" ProgID="${escXml(progId)}" ShapeID="${shapeId}" DrawAspect="Content" ObjectID="_${1700000000 + shapeIdx}" r:id="${oleRId}"/>` +
@@ -600,27 +706,69 @@ export async function exportExamToDocx(
 ): Promise<DocxExportResult> {
   const isStudent = options.variant === 'student';
   const convertLegacy = Boolean(options.convertVerifiedLegacyToOmml);
-  const preserveMathTypeOle = options.formulaMode === 'preserve_mathtype_ole';
-
-  // Compute inventory on the source exam BEFORE stripping
-  const inventory = computeFormulaInventory(rawExam, convertLegacy);
-
-  // Strict zero-leakage gate for LaTeX conversion errors (never output raw LaTeX!)
-  const latexErrors = inventory.unprocessedDetails.filter((d) => d.format === 'latex_error');
-  if (latexErrors.length > 0 && !options.allowDraftWithWarnings) {
-    throw new Error(
-      `Có ${latexErrors.length} công thức chưa chuyển được sang OMML (${latexErrors[0].questionLabel}: ${latexErrors[0].reason}). Vui lòng sửa công thức trước khi xuất Word.`,
-    );
-  }
+  const formulaMode = options.formulaMode || 'omml';
+  const generateMathTypeOle = formulaMode === 'mathtype_ole';
+  const preserveMathTypeOle = formulaMode === 'preserve_mathtype_ole' || generateMathTypeOle;
 
   const stripped = isStudent ? stripExamForStudentDocx(rawExam) : null;
   const questions: Question[] = stripped ? stripped.questions : (rawExam.questions || []);
   const mediaMap: Record<string, ExamMediaItem> = stripped ? stripped.mediaMap : (rawExam.mediaMap || {});
   const tableMap: Record<string, ExamTableData> = stripped ? stripped.tableMap : (rawExam.tableMap || {});
 
+  // Compute inventory strictly on the content belonging to the exported variant
+  const inventoryTarget: Partial<Exam> = stripped
+    ? { ...rawExam, questions: stripped.questions, mediaMap: stripped.mediaMap, tableMap: stripped.tableMap }
+    : rawExam;
+  const inventory = computeFormulaInventory(inventoryTarget, convertLegacy, formulaMode);
+
+  // Strict zero-leakage gate for conversion errors (never fake MathType OLE or dump raw LaTeX!)
+  const blockingFormulas = inventory.unprocessedDetails.filter((d) =>
+    generateMathTypeOle ? d.format === 'mathtype_unsupported' : d.format === 'latex_error',
+  );
+  if (blockingFormulas.length > 0 && !options.allowDraftWithWarnings) {
+    const first = blockingFormulas[0];
+    throw new Error(
+      generateMathTypeOle
+        ? `Có ${blockingFormulas.length} công thức chưa tạo được đối tượng MathType OLE hợp lệ (${first.questionLabel}${first.fieldLabel ? ` · ${first.fieldLabel}` : ''}: ${first.reason}). Đề vẫn được lưu trên ứng dụng; thầy có thể chỉnh công thức hoặc chủ động chuyển sang Word Equation (OMML).`
+        : `Có ${blockingFormulas.length} công thức chưa chuyển được sang OMML (${first.questionLabel}: ${first.reason}). Vui lòng sửa công thức trước khi xuất Word.`,
+    );
+  }
+
   const assets = new DocxAssetManager(loadMedia);
   const warnings: string[] = [];
   let oleShapeCounter = 0;
+  let generatedOleCount = 0;
+  let preservedOleCount = 0;
+  let failedOleCount = 0;
+
+  const emitOleFromLatex = async (latex: string, displayMode: boolean): Promise<string | null> => {
+    const built = await buildMathTypeOleFromLatex(latex, displayMode);
+    if (!built.ok || !built.oleBuffer || !built.previewPng || !built.widthPt || !built.heightPt) {
+      failedOleCount++;
+      warnings.push(`Chưa tạo được MathType OLE cho "${latex.slice(0, 48)}": ${built.error || 'Lỗi không xác định'}`);
+      return null;
+    }
+    const emb = assets.embedGeneratedMathTypeOle(
+      built.oleBuffer,
+      built.previewPng,
+      built.widthPt,
+      built.heightPt,
+      built.progId,
+      built.vPosHalfPt,
+    );
+    oleShapeCounter++;
+    generatedOleCount++;
+    return buildMathTypeOleRun(
+      emb.oleRId,
+      emb.imgRId,
+      emb.widthPt,
+      emb.heightPt,
+      emb.progId,
+      oleShapeCounter,
+      emb.vPosHalfPt,
+      oleShapeCounter === 1,
+    );
+  };
 
   // Convert rich text string into sequence of Word paragraphs (preserving inline OMML, block images, tables!)
   const buildRichParagraphs = async (
@@ -663,21 +811,39 @@ export async function exportExamToDocx(
         if (tok.type === 'text') {
           if (tok.value) inlineRuns += textRun(tok.value);
         } else if (tok.type === 'inline_math') {
-          const conv = latexToOmml(tok.value, false);
-          if (conv.ok) {
-            inlineRuns += conv.ommlXml;
+          if (generateMathTypeOle) {
+            const oleXml = await emitOleFromLatex(tok.value, false);
+            if (oleXml) {
+              inlineRuns += oleXml;
+            } else {
+              inlineRuns += textRun(`[CHƯA CHUYỂN MATHTYPE: ${tok.value.slice(0, 40)}]`, true);
+            }
           } else {
-            warnings.push(`Công thức lỗi OMML: ${conv.error}`);
-            inlineRuns += textRun(`[CÔNG THỨC LỖI: ${conv.error}]`, true);
+            const conv = latexToOmml(tok.value, false);
+            if (conv.ok) {
+              inlineRuns += conv.ommlXml;
+            } else {
+              warnings.push(`Công thức lỗi OMML: ${conv.error}`);
+              inlineRuns += textRun(`[CÔNG THỨC LỖI: ${conv.error}]`, true);
+            }
           }
         } else if (tok.type === 'display_math') {
           flushInline(true);
-          const conv = latexToOmml(tok.value, true);
-          if (conv.ok) {
-            outParas.push(paragraph(conv.ommlXml, { align: 'center', keepNext: opts.keepNext, before: 60, after: 80 }));
+          if (generateMathTypeOle) {
+            const oleXml = await emitOleFromLatex(tok.value, true);
+            if (oleXml) {
+              outParas.push(paragraph(oleXml, { align: 'center', keepNext: opts.keepNext, before: 60, after: 80 }));
+            } else {
+              outParas.push(paragraph(textRun(`[CHƯA CHUYỂN MATHTYPE: ${tok.value.slice(0, 40)}]`, true)));
+            }
           } else {
-            warnings.push(`Công thức display lỗi OMML: ${conv.error}`);
-            outParas.push(paragraph(textRun(`[CÔNG THỨC LỖI: ${conv.error}]`, true)));
+            const conv = latexToOmml(tok.value, true);
+            if (conv.ok) {
+              outParas.push(paragraph(conv.ommlXml, { align: 'center', keepNext: opts.keepNext, before: 60, after: 80 }));
+            } else {
+              warnings.push(`Công thức display lỗi OMML: ${conv.error}`);
+              outParas.push(paragraph(textRun(`[CÔNG THỨC LỖI: ${conv.error}]`, true)));
+            }
           }
         } else if (tok.type === 'table') {
           flushInline(true);
@@ -691,8 +857,16 @@ export async function exportExamToDocx(
           if (item.kind === 'formula') {
             const isEq3 =
               item.formulaFormat === 'equation3_ole' || /^Equation\.3$/i.test(item.oleProgId || '');
-            // Convert verified Equation 3.0 / MathType to editable OMML on copy when requested
-            if (convertLegacy && item.verifiedLatex) {
+            // Convert verified legacy formula to fresh MathType OLE when in mathtype_ole mode
+            if (generateMathTypeOle && convertLegacy && item.verifiedLatex && isEq3) {
+              const oleXml = await emitOleFromLatex(item.verifiedLatex, false);
+              if (oleXml) {
+                inlineRuns += oleXml;
+                continue;
+              }
+            }
+            // Convert verified Equation 3.0 / MathType to editable OMML on copy when requested (non-MT mode)
+            if (!generateMathTypeOle && convertLegacy && item.verifiedLatex) {
               const conv = latexToOmml(item.verifiedLatex, false);
               if (conv.ok) {
                 inlineRuns += conv.ommlXml;
@@ -704,6 +878,7 @@ export async function exportExamToDocx(
               const ole = await assets.embedMathTypeOle(item);
               if (ole) {
                 oleShapeCounter++;
+                preservedOleCount++;
                 inlineRuns += buildMathTypeOleRun(
                   ole.oleRId,
                   ole.imgRId,
@@ -712,7 +887,16 @@ export async function exportExamToDocx(
                   ole.progId,
                   oleShapeCounter,
                   ole.vPosHalfPt,
+                  oleShapeCounter === 1,
                 );
+                continue;
+              }
+            }
+            // If in mathtype_ole mode and verifiedLatex exists (source image/missing OLE), compile real OLE
+            if (generateMathTypeOle && item.verifiedLatex) {
+              const oleXml = await emitOleFromLatex(item.verifiedLatex, false);
+              if (oleXml) {
+                inlineRuns += oleXml;
                 continue;
               }
             }
@@ -1130,6 +1314,28 @@ export async function exportExamToDocx(
   assets.writeAssetsToZip(zip);
 
   const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  if (generateMathTypeOle) {
+    if (failedOleCount > 0 && !options.allowDraftWithWarnings) {
+      throw new Error(
+        `Có ${failedOleCount} công thức không thể xuất thành đối tượng MathType OLE hợp lệ (${warnings[0] || 'lỗi biên dịch OLE/PNG'}). Đề vẫn được lưu trên ứng dụng; thầy có thể chủ động chọn Word Equation (OMML).`,
+      );
+    }
+    if (generatedOleCount + preservedOleCount > 0) {
+      const pkgCheck = await verifyDocxMathTypePackage(buffer);
+      inventory.mathTypeOleGeneratedCount = generatedOleCount;
+      inventory.mathTypeOlePreservedCount = preservedOleCount;
+      inventory.mathTypeOleFailedCount = failedOleCount + (pkgCheck.totalOleObjects - pkgCheck.validOleObjects);
+      inventory.mathTypeOleCount = pkgCheck.validOleObjects;
+      if (!pkgCheck.ok) {
+        warnings.push(...pkgCheck.errors.slice(0, 6));
+        if (!options.allowDraftWithWarnings) {
+          throw new Error(
+            `Kiểm tra lại gói DOCX phát hiện ${pkgCheck.errors.length} đối tượng OLE không hợp lệ (${pkgCheck.errors[0]}). Không xác nhận xuất MathType thành công.`,
+          );
+        }
+      }
+    }
+  }
   const suffix =
     options.variant === 'student'
       ? 'De_hoc_sinh'

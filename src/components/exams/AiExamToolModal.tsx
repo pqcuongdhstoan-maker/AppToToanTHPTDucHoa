@@ -23,7 +23,6 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  DIFFICULTY_LEVELS,
   type DifficultyLevel,
   type Exam,
   type ExamMediaItem,
@@ -33,6 +32,16 @@ import {
   type Question,
   type TfScoringMode,
 } from '../../types';
+import {
+  AI_DIFFICULTY_LEVELS,
+  BASE_DIFFICULTY_ORDER,
+  computeDifficultyAllocation,
+  isAllDifficulty,
+  normalizeQuestionDifficulty,
+  sanitizeAiDifficulty,
+  summarizeQuestionDifficultyDistribution,
+  type AiDifficultyLevel,
+} from '../../lib/aiDifficulty';
 import {
   AI_PIPELINE_LABELS,
   type AiCreationMode,
@@ -86,7 +95,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
   const [grade, setGrade] = useState<GradeLevel>(12);
   const [lessonIds, setLessonIds] = useState<string[]>([]);
   const [scopeDetails, setScopeDetails] = useState('');
-  const [difficulty, setDifficulty] = useState<DifficultyLevel>('Thông hiểu');
+  const [difficulty, setDifficulty] = useState<AiDifficultyLevel>('Thông hiểu');
   const [durationMinutes, setDurationMinutes] = useState(45);
   const [maxScore, setMaxScore] = useState(10);
 
@@ -187,6 +196,42 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         effectiveEssay * part4Pts) *
         100,
     ) / 100;
+
+  // Live difficulty allocation preview (for Mode A & Mode B)
+  const modeBSelectedSourceQuestions = useMemo(
+    () =>
+      sources
+        .filter((s) => s.status !== 'error')
+        .flatMap((s) => s.extractedQuestions.filter((q) => s.selectedQuestionIds.includes(q.id))),
+    [sources],
+  );
+  const modeBPlannedTotal = useMemo(() => {
+    if (creationMode !== 'source') return configuredTotalQuestions;
+    if (sourceUsageMode === 'structure_new' && blueprint) {
+      const bpSum = blueprint.sections
+        .filter((s) => s.enabled && s.count > 0)
+        .reduce((acc, s) => acc + s.count, 0);
+      if (bpSum > 0) return bpSum;
+    }
+    if (configuredTotalQuestions > 0) return configuredTotalQuestions;
+    if (sourceUsageMode === 'similar') return modeBSelectedSourceQuestions.length;
+    return 0;
+  }, [creationMode, sourceUsageMode, blueprint, configuredTotalQuestions, modeBSelectedSourceQuestions.length]);
+
+  const liveAllocation = useMemo(
+    () =>
+      computeDifficultyAllocation(
+        creationMode === 'prompt' ? configuredTotalQuestions : modeBPlannedTotal,
+        difficulty,
+        creationMode === 'prompt' ? customInstructions : sourceDescription,
+      ),
+    [creationMode, configuredTotalQuestions, modeBPlannedTotal, difficulty, customInstructions, sourceDescription],
+  );
+
+  const modeBKeepOriginalSummary = useMemo(
+    () => summarizeQuestionDifficultyDistribution(modeBSelectedSourceQuestions),
+    [modeBSelectedSourceQuestions],
+  );
 
   // Keep structure_new blueprint sections synchronized when teacher edits the 4-part structure cards in Mode B
   const syncBlueprintSection = (
@@ -355,7 +400,8 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       grade,
       category: 'Đề ôn tập',
       source: 'ai',
-      difficulty,
+      difficulty: isAllDifficulty(difficulty) ? 'Thông hiểu' : difficulty,
+      aiDifficulty: difficulty,
       topic,
       lessonIds: lessonIds.length > 0 ? lessonIds : undefined,
       knowledgeScope:
@@ -404,20 +450,31 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     let errored = 0;
     let approved = 0;
     let totalPts = 0;
+    const diffCounts: Record<DifficultyLevel, number> = {
+      'Nhận biết': 0,
+      'Thông hiểu': 0,
+      'Vận dụng': 0,
+      'Vận dụng cao': 0,
+    };
     for (const q of generatedQuestions) {
       totalPts += Number(q.points) || 0;
       if (q.answerApproved) approved++;
+      const d = normalizeQuestionDifficulty(q.difficulty, 'Thông hiểu');
+      diffCounts[d] += 1;
       const st = q.aiMeta?.verification?.status;
       if (st === 'error') errored++;
       else if (st === 'verified') verified++;
       else confirmNeeded++;
     }
+    const missingLevels = BASE_DIFFICULTY_ORDER.filter((lvl) => diffCounts[lvl] === 0);
     return {
       verified,
       confirmNeeded,
       errored,
       approved,
       totalPts: Math.round(totalPts * 100) / 100,
+      diffCounts,
+      missingLevels,
     };
   }, [generatedQuestions]);
 
@@ -463,7 +520,15 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         window.dispatchEvent(new Event(OPEN_GEMINI_SETTINGS_EVENT));
         return;
       }
+      if (liveAllocation.conflicts.length > 0) {
+        setError(liveAllocation.conflicts[0]);
+        return;
+      }
     } else {
+      if (sourceUsageMode !== 'keep_original' && liveAllocation.conflicts.length > 0) {
+        setError(liveAllocation.conflicts[0]);
+        return;
+      }
       if (validSources.length === 0) {
         setError('Vui lòng đính kèm ít nhất 1 tệp nguồn hợp lệ (.docx, .pdf hoặc ảnh) trước khi tạo đề ở mục B.');
         return;
@@ -718,7 +783,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         title: string;
         grade: GradeLevel;
         topic: string;
-        difficulty: DifficultyLevel;
+        difficulty: AiDifficultyLevel;
         durationMinutes: number;
         maxScore: number;
         sections: ExamSection[];
@@ -910,7 +975,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     } else {
       setRestoredMissingFiles([]);
     }
-    setDifficulty(d.difficulty);
+    setDifficulty(sanitizeAiDifficulty(d.difficulty, 'Thông hiểu'));
     setDurationMinutes(d.durationMinutes);
     setMaxScore(d.maxScore);
     setTfScoringMode(d.tfScoringMode || d.exam?.tfScoringMode || 'bgd_2025');
@@ -952,7 +1017,10 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         correctAnswer: q.correctAnswer !== undefined ? String(q.correctAnswer) : undefined,
         solution: String(q.solution || ''),
         points: Number(q.points) || 1,
-        difficulty: q.difficulty || difficulty,
+        difficulty: normalizeQuestionDifficulty(
+          q.difficulty,
+          isAllDifficulty(difficulty) ? BASE_DIFFICULTY_ORDER[idx % BASE_DIFFICULTY_ORDER.length] : difficulty,
+        ),
         topic,
         answerApproved: false,
       }));
@@ -1001,7 +1069,8 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       grade,
       category: 'Đề ôn tập',
       source: 'ai',
-      difficulty,
+      difficulty: isAllDifficulty(difficulty) ? 'Thông hiểu' : difficulty,
+      aiDifficulty: difficulty,
       topic,
       lessonIds: lessonIds.length > 0 ? lessonIds : undefined,
       knowledgeScope:
@@ -1037,6 +1106,84 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
   const inspectOccId = inspectQ
     ? (inspectQ.prompt.match(/\[\[media:([a-zA-Z0-9_-]+)\]\]/) || [])[1]
     : undefined;
+
+  const difficultyAllocationPreview = (
+    <div className="rounded-2xl bg-[#f4f8ff] border border-[#dce7fb] p-4 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-extrabold text-[#1d3566]">
+          {creationMode === 'source' && sourceUsageMode === 'keep_original'
+            ? 'Chế độ "Giữ nguyên câu gốc" — phân loại mức độ thực tế'
+            : isAllDifficulty(difficulty)
+              ? `Phân bổ mục tiêu cho ${liveAllocation.totalQuestions} câu (${difficulty})`
+              : `Mức độ đang chọn: ${difficulty}`}
+        </span>
+        {isAllDifficulty(difficulty) && !(creationMode === 'source' && sourceUsageMode === 'keep_original') && (
+          <span className="text-[11px] font-bold text-[#2563eb]">
+            {liveAllocation.source === 'explicit_counts'
+              ? 'Theo số câu giáo viên chỉ định'
+              : liveAllocation.source === 'explicit_ratios'
+                ? 'Theo tỉ lệ giáo viên chỉ định'
+                : 'Chia đều (phần dư: NB → TH → VD → VDC)'}
+          </span>
+        )}
+      </div>
+
+      {creationMode === 'source' && sourceUsageMode === 'keep_original' ? (
+        <div className="space-y-2">
+          <p className="text-[11px] text-slate-600">
+            Hệ thống giữ nguyên nội dung, số liệu, hình vẽ, thứ tự và đáp án từ tài liệu nguồn; không thêm bớt hay sửa câu để đạt tỉ lệ.
+          </p>
+          {modeBSelectedSourceQuestions.length > 0 && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {BASE_DIFFICULTY_ORDER.map((lvl) => (
+                  <div key={lvl} className="rounded-xl bg-white border border-[#d7e3f7] px-3 py-2">
+                    <div className="text-[11px] font-semibold text-slate-600">{lvl}</div>
+                    <div className="text-base font-extrabold text-[#2563eb] tabular-nums">
+                      {modeBKeepOriginalSummary.counts[lvl]} câu
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {isAllDifficulty(difficulty) && modeBKeepOriginalSummary.missingLevels.length > 0 && (
+                <div className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                  ⚠ Tài liệu nguồn đang thiếu mức: {modeBKeepOriginalSummary.missingLevels.join(', ')}. (Giữ nguyên không tự bù câu.)
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {BASE_DIFFICULTY_ORDER.map((lvl) => (
+              <div key={lvl} className="rounded-xl bg-white border border-[#d7e3f7] px-3 py-2">
+                <div className="text-[11px] font-semibold text-slate-600">{lvl}</div>
+                <div className="text-base font-extrabold text-[#2563eb] tabular-nums">
+                  {liveAllocation.counts[lvl]} câu
+                </div>
+              </div>
+            ))}
+          </div>
+          {liveAllocation.conflicts.map((msg, i) => (
+            <div key={i} className="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+              ⚠ {msg}
+            </div>
+          ))}
+          {liveAllocation.warnings.map((msg, i) => (
+            <div key={i} className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+              ⚠ {msg}
+            </div>
+          ))}
+          {!isAllDifficulty(difficulty) && (
+            <p className="text-[11px] text-slate-600">
+              Chọn &ldquo;Tất cả các mức độ&rdquo; để phối hợp đủ bốn mức trong cùng một đề mà không nhân số câu.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
 
   const partStructureSection = (
     <div className="space-y-2">
@@ -1345,10 +1492,10 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
                 <label className="block text-xs font-bold text-slate-700 mb-1">Mức độ chung</label>
                 <select
                   value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as DifficultyLevel)}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
+                  onChange={(e) => setDifficulty(sanitizeAiDifficulty(e.target.value, 'Thông hiểu'))}
+                  className="w-full h-11 px-3 rounded-xl border border-[#8daeee] bg-white text-sm font-semibold"
                 >
-                  {DIFFICULTY_LEVELS.map((d) => (
+                  {AI_DIFFICULTY_LEVELS.map((d) => (
                     <option key={d} value={d}>{d}</option>
                   ))}
                 </select>
@@ -1394,6 +1541,9 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
 
             {/* Flexible 4-Part Structure Selection */}
             {partStructureSection}
+
+            {/* Live difficulty allocation preview */}
+            {difficultyAllocationPreview}
 
             {/* Auto-Figures Toggle (ON by default) + Figure & Custom Instructions */}
             <div className="rounded-2xl bg-cyan-50/50 border border-cyan-200 p-4 space-y-3">
@@ -1461,6 +1611,28 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
                 else if (!busy && !generating) setStage(generatedQuestions.length > 0 ? 'ready_for_review' : 'idle');
               }}
             />
+
+            {/* Mức độ chung cho mục B (giữ nguyên toàn bộ phần tải tệp, mô tả, bài học & cách dùng nguồn) */}
+            <div className="pt-2 border-t border-slate-100 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Mức độ chung</label>
+                  <select
+                    value={difficulty}
+                    onChange={(e) => setDifficulty(sanitizeAiDifficulty(e.target.value, 'Thông hiểu'))}
+                    className="w-full h-11 px-3 rounded-xl border border-[#8daeee] bg-white text-sm font-semibold"
+                  >
+                    {AI_DIFFICULTY_LEVELS.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2 text-[11px] text-slate-600 pb-2">
+                  Áp dụng cho cả “Tạo câu tương tự” và “Tạo đề mới theo cấu trúc”. Với “Giữ nguyên câu gốc”, hệ thống phân loại mức thực tế và báo mức còn thiếu mà không sửa câu.
+                </div>
+              </div>
+              {difficultyAllocationPreview}
+            </div>
 
             {/* Flexible 4-Part Structure Selection for Mode B */}
             <div className="pt-1 border-t border-slate-100">
@@ -1643,6 +1815,25 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
                 )}
                 <span className="text-slate-500">· Đã duyệt: {reviewSummary.approved}/{generatedQuestions.length}</span>
               </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-1">
+                {BASE_DIFFICULTY_ORDER.map((lvl) => (
+                  <span
+                    key={lvl}
+                    className={`rounded-full border px-2 py-0.5 font-bold tabular-nums ${
+                      reviewSummary.diffCounts[lvl] > 0
+                        ? 'bg-blue-50 border-blue-200 text-blue-800'
+                        : 'bg-slate-50 border-slate-200 text-slate-400'
+                    }`}
+                  >
+                    {lvl}: {reviewSummary.diffCounts[lvl]}
+                  </span>
+                ))}
+                {isAllDifficulty(difficulty) && reviewSummary.missingLevels.length > 0 && (
+                  <span className="rounded-full bg-amber-50 border border-amber-200 text-amber-800 px-2 py-0.5 font-bold">
+                    Thiếu mức: {reviewSummary.missingLevels.join(', ')}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1763,6 +1954,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         open={showWordExport}
         onClose={() => setShowWordExport(false)}
         exam={currentExamSnapshot}
+        defaultFormulaMode="mathtype_ole"
       />
 
       {/* Figure Inspector & Rebuilder Modal */}

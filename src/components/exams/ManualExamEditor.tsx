@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { WordExportModal } from './ai-tool/WordExportModal';
+import { UnifiedMcqOptions, UnifiedTrueFalseRows } from '../student/UnifiedChoiceControls';
 import {
   DIFFICULTY_LEVELS,
   EXAM_CATEGORIES,
@@ -207,6 +208,9 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [showStudentPreview, setShowStudentPreview] = useState(false);
+  const [previewAnswers, setPreviewAnswers] = useState<
+    Record<string, { choice?: string; tf?: Partial<Record<'a' | 'b' | 'c' | 'd', boolean>> }>
+  >({});
   const [showWordExport, setShowWordExport] = useState(false);
 
   // Track currently focused textarea/input to insert math symbols OR images at exact cursor position
@@ -1162,26 +1166,37 @@ export const ManualExamEditor: React.FC<ManualExamEditorProps> = ({
                     <img src={q.imageDataUrl} alt="Minh họa" className="max-h-48 rounded-lg border" />
                   )}
                   {q.type === 'mcq' && q.options && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {q.options.map((opt) => (
-                        <div key={opt.key} className="rounded-xl border border-slate-200 px-3 py-2 text-sm flex gap-2">
-                          <span className="font-bold text-indigo-700">{opt.key}.</span>
-                          <RichMathContent text={opt.text} mediaMap={mediaMap} enableLightbox />
-                        </div>
-                      ))}
-                    </div>
+                    <UnifiedMcqOptions
+                      questionId={`manual_prev_${q.id}`}
+                      options={q.options}
+                      selectedKey={previewAnswers[q.id]?.choice}
+                      onSelect={(key) =>
+                        setPreviewAnswers((prev) => ({
+                          ...prev,
+                          [q.id]: { ...prev[q.id], choice: key },
+                        }))
+                      }
+                      mediaMap={mediaMap}
+                      enableLightbox
+                    />
                   )}
                   {q.type === 'true_false' && q.subItems && (
-                    <div className="space-y-1.5">
-                      {q.subItems.map((sub) => (
-                        <div key={sub.key} className="flex items-center justify-between gap-2 text-sm bg-slate-50 px-3 py-2 rounded-xl">
-                          <div>
-                            <strong>{sub.key})</strong> <RichMathContent text={sub.text} mediaMap={mediaMap} enableLightbox />
-                          </div>
-                          <span className="text-xs text-slate-400">[Đúng / Sai]</span>
-                        </div>
-                      ))}
-                    </div>
+                    <UnifiedTrueFalseRows
+                      questionId={`manual_prev_${q.id}`}
+                      subItems={q.subItems}
+                      tfValue={previewAnswers[q.id]?.tf}
+                      onSelect={(subKey, val) =>
+                        setPreviewAnswers((prev) => ({
+                          ...prev,
+                          [q.id]: {
+                            ...prev[q.id],
+                            tf: { ...(prev[q.id]?.tf || {}), [subKey]: val },
+                          },
+                        }))
+                      }
+                      mediaMap={mediaMap}
+                      enableLightbox
+                    />
                   )}
                   {q.type === 'short_answer' && (
                     <input
