@@ -16,6 +16,7 @@ import type {
   WorkspaceMode,
 } from '../src/types.ts';
 import { safeResolvePdfPath, type TokenPayload } from './cryptoUtils.ts';
+import { resolveStudentAnswerAccess } from './answerPublish.ts';
 import {
   buildDemoWorkspace,
   buildEmptyRealWorkspace,
@@ -1852,34 +1853,31 @@ export function computeDashboardStats(ws: TenantDataSlice): DashboardStats {
   };
 }
 
-export function canStudentSeeScore(assignment: Assignment, submission: Submission): boolean {
-  if (submission.status !== 'submitted') return false;
-  if (assignment.showScorePolicy === 'after_submit') return true;
-  if (assignment.showScorePolicy === 'after_close') {
-    return assignment.closedManually || Date.now() >= new Date(assignment.closeAt).getTime();
-  }
-  return submission.publishedToParent;
+export function canStudentSeeScore(
+  assignment: Assignment,
+  submission: Submission,
+  nowMs: number = Date.now(),
+  allAsgSubmissions?: Submission[],
+): boolean {
+  return resolveStudentAnswerAccess(assignment, submission, allAsgSubmissions, nowMs).canSeeScore;
 }
 
-export function canStudentSeeAnswers(assignment: Assignment, submission: Submission): boolean {
-  if (submission.status !== 'submitted') return false;
-  if (assignment.showAnswerPolicy === 'never') return false;
-  if (assignment.showAnswerPolicy === 'after_submit') return true;
-  if (assignment.showAnswerPolicy === 'after_close') {
-    return assignment.closedManually || Date.now() >= new Date(assignment.closeAt).getTime();
-  }
-  return submission.publishedToParent;
+export function canStudentSeeAnswers(
+  assignment: Assignment,
+  submission: Submission,
+  nowMs: number = Date.now(),
+  allAsgSubmissions?: Submission[],
+): boolean {
+  return resolveStudentAnswerAccess(assignment, submission, allAsgSubmissions, nowMs).canSeeAnswers;
 }
 
-export function canStudentSeeSolutions(assignment: Assignment, submission: Submission): boolean {
-  if (submission.status !== 'submitted') return false;
-  const policy = assignment.showSolutionPolicy ?? assignment.showAnswerPolicy;
-  if (policy === 'never') return false;
-  if (policy === 'after_submit') return true;
-  if (policy === 'after_close') {
-    return assignment.closedManually || Date.now() >= new Date(assignment.closeAt).getTime();
-  }
-  return submission.publishedToParent;
+export function canStudentSeeSolutions(
+  assignment: Assignment,
+  submission: Submission,
+  nowMs: number = Date.now(),
+  allAsgSubmissions?: Submission[],
+): boolean {
+  return resolveStudentAnswerAccess(assignment, submission, allAsgSubmissions, nowMs).canSeeSolutions;
 }
 
 export function resolveAssignmentExam(ws: TenantDataSlice, assignment: Assignment | undefined): Exam | undefined {

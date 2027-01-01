@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   FileSearch,
   Flag,
@@ -268,6 +269,7 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
   const [tagPopoverOpen, setTagPopoverOpen] = useState(false);
   const [tagDraft, setTagDraft] = useState('');
   const [showMathBar, setShowMathBar] = useState(false);
+  const [studentSolutionOpen, setStudentSolutionOpen] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [photoErr, setPhotoErr] = useState('');
   const [photoDragOver, setPhotoDragOver] = useState(false);
@@ -403,7 +405,8 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
             Boolean(question.correctAnswer) &&
             question.correctAnswer!.trim().toUpperCase() === opt.key.toUpperCase();
           const isStudentPick = (studentAnswer?.choice || '').toUpperCase() === opt.key.toUpperCase();
-          const isWrongStudentPick = isStudentResult && revealAnswers && isStudentPick && !isKeyCorrect;
+          const showGradeColor = isStudentResult && canSeeScore && revealAnswers;
+          const isWrongStudentPick = showGradeColor && isStudentPick && !isKeyCorrect;
 
           let boxCls = `${pal.bg} ${pal.border} border`;
           let badgeCls = `${pal.badgeBg} ${pal.badgeText}`;
@@ -416,6 +419,9 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
           } else if (isWrongStudentPick) {
             boxCls = 'border-2 border-rose-500 bg-rose-50';
             badgeCls = 'bg-rose-600 text-white';
+          } else if (isStudentResult && !canSeeScore && isStudentPick) {
+            boxCls = 'border-2 border-blue-500 bg-blue-50/70';
+            badgeCls = 'bg-blue-600 text-white';
           }
 
           return (
@@ -480,15 +486,25 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
 
               {isKeyCorrect && (
                 <span
-                  className="shrink-0 inline-flex items-center gap-1 text-[#16A34A] font-extrabold text-base"
+                  className="shrink-0 inline-flex items-center gap-1 text-[#16A34A] font-extrabold text-xs sm:text-sm"
                   title="Đáp án đúng"
                 >
                   <Check className="w-5 h-5 stroke-[2.75]" />
+                  {isStudentResult && (
+                    <span className="hidden sm:inline">
+                      {isStudentPick ? 'Đáp án đúng · Em chọn' : 'Đáp án đúng'}
+                    </span>
+                  )}
                 </span>
               )}
               {isWrongStudentPick && (
                 <span className="shrink-0 inline-flex items-center gap-0.5 text-rose-600 text-xs font-extrabold">
                   <X className="w-4 h-4" />
+                  Em chọn
+                </span>
+              )}
+              {isStudentResult && !canSeeScore && isStudentPick && !isKeyCorrect && (
+                <span className="shrink-0 inline-flex items-center gap-0.5 text-blue-700 text-xs font-extrabold">
                   Em chọn
                 </span>
               )}
@@ -551,8 +567,9 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
               const renderChoiceCell = (colVal: boolean) => {
                 const isKeyCell = revealAnswers && keyVal === colVal;
                 const isStudentCell = (isStudentTaking || isStudentResult) && stuVal === colVal;
-                const isWrongStudent = isStudentResult && revealAnswers && isStudentCell && keyVal !== colVal;
-                const isRightStudent = isStudentResult && revealAnswers && isStudentCell && keyVal === colVal;
+                const showTfGrade = isStudentResult && canSeeScore && revealAnswers;
+                const isWrongStudent = showTfGrade && isStudentCell && keyVal !== colVal;
+                const isRightStudent = showTfGrade && isStudentCell && keyVal === colVal;
 
                 return (
                   <td
@@ -565,7 +582,9 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                             ? 'border-2 border-[#16A34A] bg-[#DCFCE7]/70'
                             : isWrongStudent
                               ? 'border-2 border-rose-500 bg-rose-50'
-                              : `border-[#DDD6FE] ${rowBg}`
+                              : isStudentResult && !canSeeScore && isStudentCell
+                                ? 'border-2 border-blue-500 bg-blue-50/70'
+                                : `border-[#DDD6FE] ${rowBg}`
                     } text-center align-middle p-0`}
                   >
                     <button
@@ -648,6 +667,26 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                       enableLightbox
                       onReplaceMissingMedia={isTeacher ? onReplaceMissingMedia : undefined}
                     />
+                    {isStudentResult && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                        <span
+                          className={`inline-flex items-center rounded-md px-2 py-0.5 border ${
+                            stuVal === undefined
+                              ? 'bg-slate-100 border-slate-200 text-slate-600'
+                              : 'bg-blue-50 border-blue-200 text-blue-800'
+                          }`}
+                        >
+                          {stuVal === undefined
+                            ? 'Chưa trả lời'
+                            : `Em chọn: ${stuVal ? 'Đúng' : 'Sai'}`}
+                        </span>
+                        {revealAnswers && typeof keyVal === 'boolean' && (
+                          <span className="inline-flex items-center rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-emerald-800">
+                            Đáp án: {keyVal ? 'Đúng' : 'Sai'}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </td>
                   {renderChoiceCell(true)}
                   {renderChoiceCell(false)}
@@ -1147,6 +1186,11 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                           <ShortAnswerCharBoxes value={question.correctAnswer} readOnly accent="correct" />
                         </div>
                       )}
+                      {isStudentResult && (!studentAnswer?.shortText || !studentAnswer.shortText.trim()) && (
+                        <div className="text-right text-xs font-semibold text-slate-500">
+                          (Chưa trả lời)
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1436,8 +1480,23 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                 </div>
               )}
 
-              {/* Full-Width Solution Box ("Lời giải") matching ALL 5 Reference Images */}
-              {revealSolutions && question.solution && question.solution.trim() !== '' && (
+              {/* Essay approved reference answer (shown in student review when answers published, never auto-regrades) */}
+              {isStudentResult && revealAnswers && question.type === 'essay' && question.referenceAnswer?.trim() && (
+                <div className="mt-3 rounded-xl bg-emerald-50/70 border border-emerald-200 px-4 py-3 space-y-1">
+                  <div className="text-xs font-extrabold uppercase text-emerald-800">Đáp án mẫu</div>
+                  <div className="text-sm sm:text-[15px] text-slate-800">
+                    <RichMathContent
+                      text={question.referenceAnswer}
+                      mediaMap={mediaMap}
+                      tableMap={tableMap}
+                      enableLightbox
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Full-Width Solution Box ("Lời giải"): expanded for teacher, collapsible toggle for student review */}
+              {isTeacher && question.solution && question.solution.trim() !== '' && (
                 <div className="mt-4 rounded-xl bg-[#F0F9FF] border-l-4 border-[#38BDF8] px-4 py-3.5 space-y-1.5">
                   <div className="text-sm sm:text-[15px] font-extrabold text-[#0369A1]">Lời giải</div>
                   <div className="text-[15px] sm:text-[17px] leading-relaxed text-slate-800">
@@ -1446,10 +1505,44 @@ export const QuestionCardView: React.FC<QuestionCardViewProps> = ({
                       mediaMap={mediaMap}
                       tableMap={tableMap}
                       enableLightbox
-                      onReplaceMissingMedia={isTeacher ? onReplaceMissingMedia : undefined}
+                      onReplaceMissingMedia={onReplaceMissingMedia}
                     />
                   </div>
                 </div>
+              )}
+
+              {isStudentResult && revealSolutions && (
+                question.solution && question.solution.trim() !== '' ? (
+                  <div className="mt-4 rounded-xl border border-[#BAE6FD] bg-[#F0F9FF] overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setStudentSolutionOpen((v) => !v)}
+                      aria-expanded={studentSolutionOpen}
+                      className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left text-sm font-extrabold text-[#0369A1] hover:bg-[#E0F2FE]/70 transition cursor-pointer"
+                    >
+                      <span>{studentSolutionOpen ? 'Thu gọn lời giải' : 'Xem lời giải chi tiết'}</span>
+                      {studentSolutionOpen ? (
+                        <ChevronUp className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 shrink-0" />
+                      )}
+                    </button>
+                    {studentSolutionOpen && (
+                      <div className="px-4 pb-3.5 pt-1 text-[15px] sm:text-[17px] leading-relaxed text-slate-800 border-t border-[#BAE6FD]/60">
+                        <RichMathContent
+                          text={question.solution}
+                          mediaMap={mediaMap}
+                          tableMap={tableMap}
+                          enableLightbox
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mt-3 rounded-xl bg-slate-50 border border-slate-200 px-4 py-2.5 text-xs font-medium text-slate-500">
+                    Chưa có lời giải cho câu này.
+                  </div>
+                )
               )}
 
               {/* Teacher-only extra Grading Rubric (when distinct from Solution on essay questions) */}

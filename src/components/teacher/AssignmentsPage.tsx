@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Camera, Download, Pencil, Plus, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { BookOpen, Camera, Download, Pencil, Plus, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import {
   DIFFICULTY_LEVELS,
   EXAM_CATEGORIES,
+  type AnswerPublishSummary,
   type AnswerVisibilityPolicy,
   type Assignment,
   type Classroom,
@@ -24,9 +25,11 @@ import {
 import { getCachedMediaUrl, preloadMediaIds, subscribeMediaCache } from '../../lib/mediaCache';
 import { KnttLessonPicker } from '../common/KnttLessonPicker';
 import { RichMathContent } from '../RichMathContent';
+import { AnswerPublishModal } from './AnswerPublishModal';
 
 interface EnrichedAssignment extends Assignment {
   examTitle: string;
+  examCode?: string;
   examGrade: GradeLevel;
   examCategory?: ExamCategory;
   examLessonIds?: string[];
@@ -38,6 +41,7 @@ interface EnrichedAssignment extends Assignment {
   submittedCount: number;
   inProgressCount: number;
   completionStatus: 'closed' | 'no_submission' | 'in_progress' | 'completed';
+  answerPublishSummary?: AnswerPublishSummary;
 }
 
 interface TeacherSubmissionView extends Submission {
@@ -100,8 +104,8 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const [formDuration, setFormDuration] = useState(90);
   const [formMaxAttempts, setFormMaxAttempts] = useState(1);
   const [formScorePolicy, setFormScorePolicy] = useState<ScoreVisibilityPolicy>('after_submit');
-  const [formAnswerPolicy, setFormAnswerPolicy] = useState<AnswerVisibilityPolicy>('after_close');
-  const [formSolutionPolicy, setFormSolutionPolicy] = useState<AnswerVisibilityPolicy>('after_close');
+  const [formAnswerPolicy, setFormAnswerPolicy] = useState<AnswerVisibilityPolicy>('teacher_publish');
+  const [formSolutionPolicy, setFormSolutionPolicy] = useState<AnswerVisibilityPolicy>('teacher_publish');
   const [formRequireCamera, setFormRequireCamera] = useState(false);
   const [formCameraRetentionDays, setFormCameraRetentionDays] = useState(30);
   const [formCameraSupportContact, setFormCameraSupportContact] = useState('');
@@ -163,6 +167,71 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
   const [confirmClose, setConfirmClose] = useState<EnrichedAssignment | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<EnrichedAssignment | null>(null);
   const [deletingAssignment, setDeletingAssignment] = useState(false);
+  const [publishModalAsgId, setPublishModalAsgId] = useState<string | null>(null);
+
+  const handleAnswerPublishUpdated = (asgId: string, summary: AnswerPublishSummary) => {
+    setAssignments((prev) =>
+      prev.map((row) =>
+        row.id === asgId
+          ? {
+              ...row,
+              showAnswerPolicy: 'teacher_publish',
+              showSolutionPolicy: 'teacher_publish',
+              answerPublishSummary: summary,
+            }
+          : row,
+      ),
+    );
+  };
+
+  const renderAnswerPublishBadge = (a: EnrichedAssignment) => {
+    const s = a.answerPublishSummary;
+    const state = s?.effectiveState || 'unpublished';
+    const modeLabel =
+      s?.contentMode === 'answers_only' ? 'Chỉ đáp án' : 'Đáp án & lời giải';
+    if (state === 'published') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-800 whitespace-nowrap">
+          Đã công bố · {modeLabel}
+          {s?.publishedAt ? ` (${formatVnDateTime(s.publishedAt)})` : ''}
+        </span>
+      );
+    }
+    if (state === 'scheduled') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 border border-sky-200 px-2 py-0.5 text-[11px] font-bold text-sky-800 whitespace-nowrap">
+          Đã hẹn · {modeLabel}
+          {s?.scheduledAt ? ` (${formatVnDateTime(s.scheduledAt)})` : ''}
+        </span>
+      );
+    }
+    if (state === 'waiting_eligibility') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[11px] font-bold text-amber-900 whitespace-nowrap">
+          Đã hẹn · Chờ đợt đóng
+        </span>
+      );
+    }
+    if (state === 'suspended') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-orange-50 border border-orange-300 px-2 py-0.5 text-[11px] font-bold text-orange-900 whitespace-nowrap">
+          Đã tạm ngừng
+        </span>
+      );
+    }
+    if (state === 'revoked') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[11px] font-bold text-rose-800 whitespace-nowrap">
+          Đã thu hồi
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+        Chưa công bố
+      </span>
+    );
+  };
 
   const loadAll = async () => {
     setLoading(true);
@@ -221,8 +290,8 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
     setFormOpenAt(toLocalDateTimeInputValue(now));
     setFormCloseAt(toLocalDateTimeInputValue(nextWeek));
     setFormScorePolicy('after_submit');
-    setFormAnswerPolicy('after_close');
-    setFormSolutionPolicy('after_close');
+    setFormAnswerPolicy('teacher_publish');
+    setFormSolutionPolicy('teacher_publish');
     setFormRequireCamera(false);
     setFormCameraRetentionDays(30);
     setFormCameraSupportContact('');
@@ -710,14 +779,14 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
       {/* Assignments Table matching Screenshot 6 */}
       <div className="rounded-[22px] bg-white shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[1000px]">
+          <table className="w-full text-left border-collapse min-w-[780px]">
             <thead>
               <tr className="bg-[#f8fafc] border-b border-slate-100 text-xs font-extrabold uppercase tracking-wider text-slate-500">
-                <th className="py-4 px-5">ĐỢT GIAO</th>
-                <th className="py-4 px-5">GIAO CHO</th>
-                <th className="py-4 px-5">THỜI GIAN</th>
-                <th className="py-4 px-5">TIẾN ĐỘ</th>
-                <th className="py-4 px-5 text-right">THAO TÁC</th>
+                <th className="py-3.5 px-4">ĐỢT GIAO</th>
+                <th className="py-3.5 px-3">GIAO CHO</th>
+                <th className="py-3.5 px-3">THỜI GIAN</th>
+                <th className="py-3.5 px-3">TIẾN ĐỘ</th>
+                <th className="py-3.5 px-4 text-right min-w-[230px]">THAO TÁC</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
@@ -738,7 +807,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                   const pct = a.totalRecipients > 0 ? Math.round((a.submittedCount / a.totalRecipients) * 100) : 0;
                   return (
                     <tr key={a.id} className="hover:bg-slate-50/70 transition">
-                      <td className="py-4 px-5 max-w-[360px]">
+                      <td className="py-3.5 px-4 max-w-[260px]">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-extrabold text-slate-900">{a.title}</span>
                           {a.examCategory && (
@@ -756,8 +825,11 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                         <div className="text-xs text-slate-500 mt-0.5">
                           {a.examTitle} · Khối {a.examGrade} · {a.examDifficulty} · {a.examTopic}
                         </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {renderAnswerPublishBadge(a)}
+                        </div>
                       </td>
-                      <td className="py-4 px-5 text-slate-700">
+                      <td className="py-3.5 px-3 text-slate-700">
                         {a.classNames.length > 0 && (
                           <div className="font-semibold text-slate-900">{a.classNames.join(', ')}</div>
                         )}
@@ -765,11 +837,11 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                           <div className="text-xs text-slate-500">+ {a.individualCount} học sinh riêng lẻ</div>
                         )}
                       </td>
-                      <td className="py-4 px-5 text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-xs text-slate-700 tabular-nums whitespace-nowrap">
                         <div>Mở: {formatVnDateTime(a.openAt)}</div>
                         <div className="mt-0.5">Đóng: {formatVnDateTime(a.closeAt)}</div>
                       </td>
-                      <td className="py-4 px-5 min-w-[180px]">
+                      <td className="py-3.5 px-3 min-w-[130px]">
                         <div className="text-sm font-bold text-slate-800 tabular-nums">
                           {a.submittedCount}/{a.totalRecipients} đã nộp
                           {a.closedManually && <span className="ml-2 text-xs text-rose-600">(Đã đóng)</span>}
@@ -781,12 +853,12 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                           />
                         </div>
                       </td>
-                      <td className="py-4 px-5">
-                        <div className="flex items-center justify-end gap-2 whitespace-nowrap">
+                      <td className="py-3.5 px-4 min-w-[230px]">
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => openEditAssignmentModal(a)}
-                            className="inline-flex items-center gap-1 rounded-xl bg-slate-100 hover:bg-slate-200 px-3 py-2 text-xs font-bold text-slate-700 transition cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-xl bg-slate-100 hover:bg-slate-200 px-3 py-2 text-xs font-bold text-slate-700 transition cursor-pointer whitespace-nowrap"
                             title="Sửa thông tin bài học / loại bài của đợt giao"
                           >
                             <Pencil className="w-3.5 h-3.5" />
@@ -795,22 +867,41 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                           <button
                             type="button"
                             onClick={() => openProgress(a.id)}
-                            className="rounded-xl bg-[#00a8cc] hover:bg-[#0090b0] px-4 py-2 text-xs font-bold text-white transition cursor-pointer"
+                            className="rounded-xl bg-[#00a8cc] hover:bg-[#0090b0] px-4 py-2 text-xs font-bold text-white transition cursor-pointer whitespace-nowrap"
                           >
                             Tiến độ
                           </button>
+                          {(() => {
+                            const eff = a.answerPublishSummary?.effectiveState;
+                            const isManaged =
+                              eff === 'published' ||
+                              eff === 'scheduled' ||
+                              eff === 'waiting_eligibility' ||
+                              eff === 'suspended';
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => setPublishModalAsgId(a.id)}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 px-3.5 py-2 text-xs font-bold text-white transition cursor-pointer whitespace-nowrap"
+                                title="Cấu hình công bố đáp án và lời giải cho riêng đợt giao này"
+                              >
+                                <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                                <span>{isManaged ? 'Quản lý' : 'Công bố đáp án'}</span>
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             disabled={a.closedManually}
                             onClick={() => setConfirmClose(a)}
-                            className="rounded-xl bg-[#f59e0b] hover:bg-[#d97706] disabled:opacity-45 px-4 py-2 text-xs font-bold text-slate-900 transition cursor-pointer"
+                            className="rounded-xl bg-[#f59e0b] hover:bg-[#d97706] disabled:opacity-45 px-4 py-2 text-xs font-bold text-slate-900 transition cursor-pointer whitespace-nowrap"
                           >
                             {a.closedManually ? 'Đã đóng' : 'Đóng bài'}
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDelete(a)}
-                            className="inline-flex items-center gap-1 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3.5 py-2 text-xs font-bold text-rose-700 transition cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3.5 py-2 text-xs font-bold text-rose-700 transition cursor-pointer whitespace-nowrap"
                             title="Xóa đợt giao bài"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -1839,6 +1930,15 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Per-assignment Answer & Solution Publishing Modal */}
+      {publishModalAsgId && (
+        <AnswerPublishModal
+          assignmentId={publishModalAsgId}
+          onClose={() => setPublishModalAsgId(null)}
+          onUpdated={handleAnswerPublishUpdated}
+        />
       )}
 
       {/* Confirm Delete Assignment Modal */}

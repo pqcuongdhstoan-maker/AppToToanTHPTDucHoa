@@ -360,6 +360,76 @@ export interface StudentRecord {
 export type ScoreVisibilityPolicy = 'after_submit' | 'after_close' | 'teacher_publish';
 export type AnswerVisibilityPolicy = 'never' | 'after_submit' | 'after_close' | 'teacher_publish';
 
+export type AnswerPublishContentMode = 'answers_only' | 'answers_and_solutions';
+export type AnswerPublishTimingMode = 'immediate' | 'after_close' | 'scheduled';
+export type AnswerPublishStatus = 'unpublished' | 'scheduled' | 'published' | 'revoked' | 'suspended';
+export type AnswerPublishEffectiveState =
+  | 'unpublished'
+  | 'scheduled'
+  | 'waiting_eligibility'
+  | 'published'
+  | 'revoked'
+  | 'suspended';
+
+export type AnswerPublishAuditAction =
+  | 'publish'
+  | 'schedule'
+  | 'update'
+  | 'cancel_schedule'
+  | 'revoke'
+  | 'suspend_on_reopen';
+
+export interface AnswerPublishAuditEntry {
+  id: string;
+  action: AnswerPublishAuditAction;
+  contentMode: AnswerPublishContentMode;
+  timingMode: AnswerPublishTimingMode;
+  scheduledAt?: string;
+  actorUsername: string;
+  actorDisplayName: string;
+  at: string;
+  note?: string;
+}
+
+export interface AnswerPublishConfig {
+  status: AnswerPublishStatus;
+  contentMode: AnswerPublishContentMode;
+  timingMode: AnswerPublishTimingMode;
+  scheduledAt?: string; // ISO UTC
+  publishedAt?: string; // ISO UTC
+  revokedAt?: string; // ISO UTC
+  suspendedAt?: string; // ISO UTC
+  suspendedReason?: string;
+  allowPartialSolutions?: boolean;
+  version: number;
+  updatedAt: string;
+  updatedByUsername: string;
+  updatedByDisplayName: string;
+  auditLogs: AnswerPublishAuditEntry[];
+}
+
+export interface AnswerPublishSummary {
+  configured: boolean;
+  effectiveState: AnswerPublishEffectiveState;
+  status: AnswerPublishStatus;
+  contentMode: AnswerPublishContentMode;
+  timingMode: AnswerPublishTimingMode;
+  scheduledAt?: string;
+  publishedAt?: string;
+  revokedAt?: string;
+  suspendedReason?: string;
+  waitingReasons: string[];
+  eligible: boolean;
+  assignmentClosed: boolean;
+  activeAttemptCount: number;
+  studentsWithRemainingAttempts: number;
+  submittedStudentCount: number;
+  totalRecipients: number;
+  version: number;
+  legacyAnswerPolicy?: AnswerVisibilityPolicy;
+  legacySolutionPolicy?: AnswerVisibilityPolicy;
+}
+
 export interface CameraExemptionLog {
   studentId: string;
   approved: boolean;
@@ -433,6 +503,7 @@ export interface Assignment {
   cameraSupportContact?: string;
   cameraExemptStudentIds?: string[];
   cameraExemptionLogs?: CameraExemptionLog[];
+  answerPublish?: AnswerPublishConfig;
 }
 
 export interface StudentAttachmentRef {
@@ -512,6 +583,8 @@ export interface StudentHistoryItem {
   canSeeScore: boolean;
   canSeeAnswers: boolean;
   canSeeSolutions: boolean;
+  answerPublishState?: AnswerPublishEffectiveState;
+  answerPublishMessage?: string;
   pendingEssayGrading: boolean;
   cameraRequired: boolean;
   cameraExempt: boolean;
@@ -531,6 +604,8 @@ export interface StudentGradeItem {
   canSeeScore: boolean;
   canSeeAnswers: boolean;
   canSeeSolutions: boolean;
+  answerPublishState?: AnswerPublishEffectiveState;
+  answerPublishMessage?: string;
   pendingEssayGrading: boolean;
   statusCode: 'pending_essay' | 'graded' | 'unpublished';
   statusLabel: string;

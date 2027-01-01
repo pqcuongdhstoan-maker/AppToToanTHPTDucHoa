@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Award, Eye, RefreshCw, Search } from 'lucide-react';
+import { Award, BookOpen, Eye, RefreshCw, Search } from 'lucide-react';
 import type { StudentGradeItem } from '../../types';
 import { formatVnDateTime, removeDiacritics } from '../../lib/api';
 
@@ -210,10 +210,22 @@ export const StudentGradesTab: React.FC<StudentGradesTabProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenDetail(it)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#f1f3f9] hover:bg-[#e2e6f0] px-4 py-2 text-xs font-bold text-slate-800 cursor-pointer"
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold cursor-pointer whitespace-nowrap ${
+                      it.canSeeAnswers || it.canSeeSolutions
+                        ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                        : 'bg-[#f1f3f9] hover:bg-[#e2e6f0] text-slate-800'
+                    }`}
                   >
-                    <Eye className="w-3.5 h-3.5" />
-                    Chi tiết
+                    {it.canSeeAnswers || it.canSeeSolutions ? (
+                      <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    {it.canSeeSolutions
+                      ? 'Xem đáp án và lời giải'
+                      : it.canSeeAnswers
+                        ? 'Xem đáp án'
+                        : 'Chi tiết'}
                   </button>
                 </div>
               </div>

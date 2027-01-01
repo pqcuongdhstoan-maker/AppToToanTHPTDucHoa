@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Award,
+  BookOpen,
   Camera,
   CheckCircle2,
   ClipboardList,
@@ -22,6 +23,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import type {
+  AnswerPublishEffectiveState,
   Assignment,
   AuthSession,
   Exam,
@@ -37,6 +39,7 @@ import type {
 } from '../../types';
 import { apiFetch, formatVnDateTime } from '../../lib/api';
 import {
+  clearMediaCache,
   getCachedMediaUrl,
   preloadMediaIds,
   subscribeMediaCache,
@@ -73,6 +76,7 @@ interface StudentAssignmentItem {
   id: string;
   title: string;
   examTitle: string;
+  examCode?: string;
   grade: number;
   category: string;
   source: 'manual' | 'ai' | 'pdf' | 'word';
@@ -94,6 +98,7 @@ interface StudentAssignmentItem {
   activeDeadlineAt: string | null;
   activeCameraRequired?: boolean;
   activeHasSnapshot?: boolean;
+  answerPublishState?: AnswerPublishEffectiveState;
   latestSubmission: {
     id: string;
     startedAt?: string;
@@ -103,6 +108,8 @@ interface StudentAssignmentItem {
     canSeeScore: boolean;
     canSeeAnswers: boolean;
     canSeeSolutions?: boolean;
+    answerPublishState?: AnswerPublishEffectiveState;
+    answerPublishMessage?: string;
     score: number | null;
     autoScore?: number | null;
     pendingEssayGrading?: boolean;
@@ -217,8 +224,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
 
   // Post-submit / review modal
+  const [reviewNotice, setReviewNotice] = useState('');
   const [reviewData, setReviewData] = useState<{
     assignmentTitle: string;
+    examCode?: string;
     durationMinutes?: number;
     attemptNumber?: number;
     semester?: string;
@@ -228,6 +237,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     canSeeScore: boolean;
     canSeeAnswers: boolean;
     canSeeSolutions: boolean;
+    answerPublishState?: AnswerPublishEffectiveState;
+    answerPublishMessage?: string;
     exam?: Exam;
   } | null>(null);
 
@@ -281,6 +292,9 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
 
   const handleLogoutSafe = useCallback(() => {
     camera.stopCamera();
+    setReviewData(null);
+    setReviewNotice('');
+    clearMediaCache();
     onLogout();
   }, [camera, onLogout]);
 
@@ -615,9 +629,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
 
   const openReview = async (submissionId: string) => {
     setError('');
+    setReviewNotice('');
     try {
       const res = await apiFetch<{
         assignmentTitle: string;
+        examCode?: string;
         durationMinutes?: number;
         attemptNumber?: number;
         semester?: string;
@@ -627,16 +643,77 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
         canSeeScore: boolean;
         canSeeAnswers: boolean;
         canSeeSolutions?: boolean;
+        answerPublishState?: AnswerPublishEffectiveState;
+        answerPublishMessage?: string;
         exam?: Exam;
       }>(`/api/student/submissions/${submissionId}/review`);
+      if (!res.canSeeAnswers && !res.canSeeSolutions) {
+        clearMediaCache();
+      }
       setReviewData({
         ...res,
-        canSeeSolutions: Boolean(res.canSeeSolutions ?? res.canSeeAnswers),
+        canSeeSolutions: Boolean(res.canSeeSolutions),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể mở kết quả bài làm.');
     }
   };
+
+  // Re-verify answer-publish permission while review modal is open (auto-closes on revoke/suspend!)
+  useEffect(() => {
+    if (!reviewData) return;
+    if (!reviewData.canSeeAnswers && !reviewData.canSeeSolutions) return;
+    const subId = reviewData.submission.id;
+    let cancelled = false;
+    const recheck = async () => {
+      try {
+        const res = await apiFetch<{
+          assignmentTitle: string;
+          examCode?: string;
+          durationMinutes?: number;
+          attemptNumber?: number;
+          semester?: string;
+          className?: string;
+          sectionScores?: SectionScoreBreakdown[];
+          submission: Submission;
+          canSeeScore: boolean;
+          canSeeAnswers: boolean;
+          canSeeSolutions?: boolean;
+          answerPublishState?: AnswerPublishEffectiveState;
+          answerPublishMessage?: string;
+          exam?: Exam;
+        }>(`/api/student/submissions/${encodeURIComponent(subId)}/review`);
+        if (cancelled) return;
+        const nextAns = Boolean(res.canSeeAnswers);
+        const nextSol = Boolean(res.canSeeSolutions);
+        if (!nextAns && !nextSol) {
+          clearMediaCache();
+          setReviewData(null);
+          setReviewNotice(res.answerPublishMessage || 'Giáo viên đã thu hồi hoặc tạm ngừng công bố đáp án.');
+          loadAssignments();
+          if (activeTab === 'history') loadHistory();
+          if (activeTab === 'grades') loadGrades();
+          return;
+        }
+        if (reviewData.canSeeSolutions && !nextSol) {
+          clearMediaCache();
+        }
+        setReviewData({ ...res, canSeeSolutions: nextSol });
+      } catch {
+        // Ignore transient network failures; keep current screen until next check
+      }
+    };
+    const timer = window.setInterval(recheck, 12000);
+    const onFocus = () => {
+      recheck();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [reviewData?.submission.id, reviewData?.canSeeAnswers, reviewData?.canSeeSolutions, activeTab, loadAssignments, loadHistory, loadGrades]);
 
   const handleContinueFromHistory = async (assignmentId: string) => {
     let target = assignments.find((a) => a.id === assignmentId);
@@ -1283,14 +1360,34 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         {asg.latestSubmission && (
-                          <button
-                            type="button"
-                            onClick={() => openReview(asg.latestSubmission!.id)}
-                            className="inline-flex items-center gap-1.5 rounded-2xl bg-[#f1f3f9] hover:bg-[#e2e6f0] px-4 py-2.5 text-xs font-bold text-slate-800 cursor-pointer"
-                          >
-                            <Eye className="w-4 h-4" />
-                            Xem kết quả
-                          </button>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {asg.latestSubmission.canSeeAnswers || asg.latestSubmission.canSeeSolutions ? (
+                              <button
+                                type="button"
+                                onClick={() => openReview(asg.latestSubmission!.id)}
+                                className="inline-flex items-center gap-1.5 rounded-2xl bg-blue-600 hover:bg-blue-700 px-4 py-2.5 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                              >
+                                <BookOpen className="w-4 h-4 shrink-0" />
+                                {asg.latestSubmission.canSeeSolutions
+                                  ? 'Xem đáp án và lời giải'
+                                  : 'Xem đáp án'}
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openReview(asg.latestSubmission!.id)}
+                                  className="inline-flex items-center gap-1.5 rounded-2xl bg-[#f1f3f9] hover:bg-[#e2e6f0] px-4 py-2.5 text-xs font-bold text-slate-800 cursor-pointer"
+                                >
+                                  <Eye className="w-4 h-4" />
+                                  Xem kết quả
+                                </button>
+                                <span className="text-[11px] font-semibold text-slate-500">
+                                  {asg.latestSubmission.answerPublishMessage || 'Giáo viên chưa công bố đáp án'}
+                                </span>
+                              </>
+                            )}
+                          </div>
                         )}
 
                         {canStart ? (
@@ -1362,6 +1459,24 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
       </main>
       <FounderFooter />
 
+      {/* Revocation / suspension toast if teacher closes review while student was viewing */}
+      {reviewNotice && (
+        <div className="fixed bottom-4 right-4 z-[80] max-w-md rounded-2xl bg-amber-50 border-2 border-amber-400 shadow-xl p-4 flex items-start gap-2.5 text-xs sm:text-sm text-amber-950">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="flex-1">
+            <div className="font-extrabold">Đã đóng màn hình xem đáp án</div>
+            <p className="mt-0.5">{reviewNotice}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReviewNotice('')}
+            className="p-1 rounded-lg hover:bg-amber-100 text-amber-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Pre-Start Rules Warning Modal */}
       {confirmStartAsg && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -1428,8 +1543,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
             <div className="rainbow-top-bar h-1 w-full shrink-0" />
             <div className="p-6 border-b border-slate-100 flex items-center justify-between shrink-0">
               <div>
-                <h3 className="text-xl font-extrabold text-slate-900">
-                  Kết quả: {reviewData.assignmentTitle}
+                <h3 className="text-xl font-extrabold text-slate-900 flex flex-wrap items-center gap-2">
+                  <span>Kết quả: {reviewData.assignmentTitle}</span>
+                  {reviewData.examCode && (
+                    <span className="inline-flex rounded-lg bg-indigo-100 px-2 py-0.5 text-xs font-bold text-indigo-800">
+                      Mã đề {reviewData.examCode}
+                    </span>
+                  )}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span>
@@ -1523,13 +1643,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
 
               {(reviewData.canSeeAnswers || reviewData.canSeeSolutions) && reviewData.exam ? (
                 <div className="space-y-4">
-                  <h4 className="font-extrabold text-sm text-slate-900">
-                    {reviewData.canSeeAnswers && reviewData.canSeeSolutions
-                      ? 'Đáp án & Lời giải chi tiết'
-                      : reviewData.canSeeAnswers
-                        ? 'Đối chiếu đáp án'
-                        : 'Lời giải chi tiết'}
-                  </h4>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-extrabold text-sm text-slate-900">
+                      {reviewData.canSeeAnswers && reviewData.canSeeSolutions
+                        ? 'Đáp án và lời giải chi tiết'
+                        : reviewData.canSeeAnswers
+                          ? 'Chỉ đáp án (chưa công bố lời giải)'
+                          : 'Lời giải chi tiết'}
+                    </h4>
+                    {reviewData.attemptNumber !== undefined && (
+                      <span className="text-xs font-semibold text-slate-500">
+                        Lần nộp #{reviewData.attemptNumber}
+                      </span>
+                    )}
+                  </div>
                   {reviewData.exam.questions.map((q) => (
                     <QuestionCardView
                       key={`rev_${q.id}`}
@@ -1546,7 +1673,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                   ))}
                 </div>
               ) : (
-                (() => {
+                <>
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200 px-4 py-3 text-xs sm:text-sm text-slate-600 text-center">
+                    {reviewData.answerPublishMessage || 'Giáo viên chưa công bố đáp án.'}
+                  </div>
+                  {(() => {
                   const submittedEssays = Object.entries(reviewData.submission.answers || {}).filter(
                     ([, ans]) =>
                       Boolean(ans?.essayText?.trim()) || (ans?.attachments && ans.attachments.length > 0),
@@ -1600,7 +1731,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
                       })}
                     </div>
                   );
-                })()
+                })()}
+                </>
               )}
             </div>
           </div>

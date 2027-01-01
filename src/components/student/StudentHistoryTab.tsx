@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Camera, Clock, Eye, Play, RefreshCw, Search } from 'lucide-react';
+import { BookOpen, Camera, Clock, Eye, Play, RefreshCw, Search } from 'lucide-react';
 import type { StudentHistoryItem } from '../../types';
 import { formatVnDateTime, removeDiacritics } from '../../lib/api';
 
@@ -223,11 +223,28 @@ export const StudentHistoryTab: React.FC<StudentHistoryTabProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenDetail(it)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#f1f3f9] hover:bg-[#e2e6f0] px-4 py-2 text-xs font-bold text-slate-800 cursor-pointer"
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold cursor-pointer whitespace-nowrap ${
+                      it.canSeeAnswers || it.canSeeSolutions
+                        ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                        : 'bg-[#f1f3f9] hover:bg-[#e2e6f0] text-slate-800'
+                    }`}
                   >
-                    <Eye className="w-3.5 h-3.5" />
-                    Xem chi tiết
+                    {it.canSeeAnswers || it.canSeeSolutions ? (
+                      <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    {it.canSeeSolutions
+                      ? 'Xem đáp án và lời giải'
+                      : it.canSeeAnswers
+                        ? 'Xem đáp án'
+                        : 'Xem chi tiết'}
                   </button>
+                  {it.status === 'submitted' && !it.canSeeAnswers && !it.canSeeSolutions && (
+                    <span className="text-[11px] text-slate-500 font-medium">
+                      {it.answerPublishMessage || 'Giáo viên chưa công bố đáp án'}
+                    </span>
+                  )}
                 </div>
               </div>
             );

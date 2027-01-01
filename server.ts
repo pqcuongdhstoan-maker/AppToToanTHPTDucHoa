@@ -137,7 +137,22 @@ import {
   type TenantDataSlice,
 } from './server/store.ts';
 import { sanitizeUploadedImageMetadata } from './server/imageSanitizer.ts';
-import type { StudentGradeItem, StudentHistoryItem } from './src/types.ts';
+import {
+  analyzeExamAnswerReadiness,
+  buildAnswerPublishSummary,
+  createAuditEntry,
+  evaluateAssignmentEligibility,
+  findConcurrentSameExamAssignments,
+  parseVietnamDateTimeToIso,
+  resolveStudentAnswerAccess,
+  suspendAnswerPublishIfNeeded,
+} from './server/answerPublish.ts';
+import type {
+  AnswerPublishContentMode,
+  AnswerPublishTimingMode,
+  StudentGradeItem,
+  StudentHistoryItem,
+} from './src/types.ts';
 
 interface AuthedRequest extends Request {
   session?: TokenPayload;
@@ -2065,11 +2080,14 @@ export async function createApiApp(): Promise<Express> {
     for (const asg of myAsgs) {
       const exam = resolveAssignmentExam(ws, asg);
       if (!exam) continue;
-      const latestSub = ws.submissions
-        .filter((s) => s.assignmentId === asg.id && s.studentId === studentId && s.status === 'submitted')
+      const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+      const latestSub = asgSubs
+        .filter((s) => s.studentId === studentId && s.status === 'submitted')
         .sort((a, b) => b.attemptNumber - a.attemptNumber)[0];
-      const allowAns = latestSub ? canStudentSeeAnswers(asg, latestSub) : false;
-      const allowSol = latestSub ? canStudentSeeSolutions(asg, latestSub) : false;
+      const nowMs = Date.now();
+      const access = latestSub ? resolveStudentAnswerAccess(asg, latestSub, asgSubs, nowMs) : null;
+      const allowAns = Boolean(access?.canSeeAnswers);
+      const allowSol = Boolean(access?.canSeeSolutions);
       const allowed = collectStudentAllowedMediaIds(exam, allowAns, allowSol);
       if (allowed.has(mediaId)) return true;
     }
@@ -2274,6 +2292,7 @@ export async function createApiApp(): Promise<Express> {
       }
 
       const items = await loadMediaBatch(session.mode, allowedIds, ownerKey);
+      res.setHeader('Cache-Control', 'private, no-store');
       res.json({ items });
     } catch (err) {
       console.error('Batch media error:', err);
@@ -3087,19 +3106,21 @@ export async function createApiApp(): Promise<Express> {
   // =========================================================================
   app.get('/api/teacher/assignments', requirePerm('assignments'), (req: AuthedRequest, res) => {
     const { tws: ws } = getRequestTenant(req);
+    const nowMs = Date.now();
     const items = ws.assignments.map((asg) => {
       const exam = resolveAssignmentExam(ws, asg);
       const classNames = asg.classIds
         .map((cid) => ws.classrooms.find((c) => c.id === cid)?.name)
         .filter(Boolean) as string[];
+      const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
       const submittedStudents = new Set(
-        ws.submissions
-          .filter((s) => s.assignmentId === asg.id && s.status === 'submitted')
+        asgSubs
+          .filter((s) => s.status === 'submitted')
           .map((s) => s.studentId),
       );
       const inProgressStudents = new Set(
-        ws.submissions
-          .filter((s) => s.assignmentId === asg.id && s.status === 'in_progress' && !submittedStudents.has(s.studentId))
+        asgSubs
+          .filter((s) => s.status === 'in_progress' && !submittedStudents.has(s.studentId))
           .map((s) => s.studentId),
       );
 
@@ -3108,7 +3129,7 @@ export async function createApiApp(): Promise<Express> {
       const inProgressCount = inProgressStudents.size;
 
       let completionStatus: 'closed' | 'no_submission' | 'in_progress' | 'completed' = 'no_submission';
-      if (asg.closedManually || Date.now() > new Date(asg.closeAt).getTime()) {
+      if (asg.closedManually || nowMs >= new Date(asg.closeAt).getTime()) {
         completionStatus = 'closed';
       } else if (submittedCount >= totalRecipients && totalRecipients > 0) {
         completionStatus = 'completed';
@@ -3123,11 +3144,13 @@ export async function createApiApp(): Promise<Express> {
         resolvedLessonIds.length > 0
           ? formatKnttLessonsDisplay(resolvedGrade, resolvedLessonIds, asg.examTopic ?? exam?.topic)
           : asg.examTopic ?? exam?.topic ?? 'Tổng hợp ôn thi';
+      const answerPublishSummary = buildAnswerPublishSummary(asg, asgSubs, nowMs);
 
       return {
         ...asg,
         examSnapshot: undefined,
         examTitle: exam?.title || 'Đề đã xóa',
+        examCode: exam?.examCode || undefined,
         examGrade: resolvedGrade,
         examCategory: resolvedCategory,
         examLessonIds: resolvedLessonIds,
@@ -3139,9 +3162,11 @@ export async function createApiApp(): Promise<Express> {
         submittedCount,
         inProgressCount,
         completionStatus,
+        answerPublishSummary,
       };
     });
-    res.json({ assignments: items });
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({ assignments: items, serverTime: new Date(nowMs).toISOString() });
   });
 
   app.post('/api/teacher/assignments', requirePerm('assignments'), (req: AuthedRequest, res) => {
@@ -3241,8 +3266,8 @@ export async function createApiApp(): Promise<Express> {
       durationMinutes: Math.max(1, Number(body.durationMinutes) || exam.durationMinutes || 90),
       maxAttempts: Math.max(1, Number(body.maxAttempts) || exam.maxAttempts || 1),
       showScorePolicy: body.showScorePolicy || 'after_submit',
-      showAnswerPolicy: body.showAnswerPolicy || 'after_close',
-      showSolutionPolicy: body.showSolutionPolicy || body.showAnswerPolicy || 'after_close',
+      showAnswerPolicy: body.showAnswerPolicy || 'teacher_publish',
+      showSolutionPolicy: body.showSolutionPolicy || body.showAnswerPolicy || 'teacher_publish',
       examGrade: asgGrade,
       examCategory: asgCategory,
       examLessonIds: asgLessonIds,
@@ -3323,6 +3348,464 @@ export async function createApiApp(): Promise<Express> {
     ws.assignments[idx] = updated;
     persistIfReal(req.session!.mode);
     res.json({ ...updated, examSnapshot: undefined });
+  });
+
+  // =========================================================================
+  // TEACHER: PER-ASSIGNMENT ANSWER & SOLUTION PUBLISHING (Strict ownership, server clock, audit log)
+  // =========================================================================
+  app.get('/api/teacher/assignments/:id/answer-publish', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const nowMs = Date.now();
+    const exam = resolveAssignmentExam(ws, asg);
+    const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+    const summary = buildAnswerPublishSummary(asg, asgSubs, nowMs);
+    const readiness = analyzeExamAnswerReadiness(asg, exam);
+    const concurrentWarnings = findConcurrentSameExamAssignments(ws.assignments, ws.classrooms, asg, nowMs);
+    const classNames = asg.classIds
+      .map((cid) => ws.classrooms.find((c) => c.id === cid)?.name)
+      .filter(Boolean) as string[];
+    const individualRecipients = asg.studentIds
+      .map((sid) => {
+        const stu = ws.students.find((s) => s.id === sid);
+        const cls = ws.classrooms.find((c) => c.id === stu?.classId);
+        return stu ? { id: stu.id, fullName: stu.fullName, code: stu.code, className: cls?.name || '' } : null;
+      })
+      .filter(Boolean);
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      serverTime: new Date(nowMs).toISOString(),
+      assignment: {
+        id: asg.id,
+        title: asg.title,
+        examId: asg.examId,
+        examTitle: exam?.title || asg.title,
+        examCode: exam?.examCode || null,
+        classNames,
+        individualRecipients,
+        openAt: asg.openAt,
+        closeAt: asg.closeAt,
+        closedManually: asg.closedManually,
+        durationMinutes: asg.durationMinutes,
+        maxAttempts: asg.maxAttempts,
+        showScorePolicy: asg.showScorePolicy,
+        showAnswerPolicy: asg.showAnswerPolicy,
+        showSolutionPolicy: asg.showSolutionPolicy ?? asg.showAnswerPolicy,
+        totalRecipients: asg.recipientIds.length,
+        hasSnapshot: Boolean(asg.examSnapshot),
+      },
+      summary,
+      readiness,
+      concurrentWarnings,
+      config: asg.answerPublish || null,
+    });
+  });
+
+  app.post('/api/teacher/assignments/:id/answer-publish', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const resolved = resolveActiveTeacher(req, res);
+    if (!resolved) return;
+
+    const body = req.body || {};
+    const curVersion = asg.answerPublish?.version || 0;
+    if (body.expectedVersion !== undefined && Number(body.expectedVersion) !== curVersion) {
+      res.status(409).json({
+        error: 'Trạng thái công bố vừa thay đổi ở một phiên khác. Vui lòng tải lại hộp thoại trước khi lưu.',
+        versionMismatch: true,
+      });
+      return;
+    }
+
+    const contentMode: AnswerPublishContentMode =
+      body.contentMode === 'answers_only' || body.contentMode === 'answers_and_solutions'
+        ? body.contentMode
+        : 'answers_and_solutions';
+    const timingMode: AnswerPublishTimingMode =
+      body.timingMode === 'immediate' || body.timingMode === 'after_close' || body.timingMode === 'scheduled'
+        ? body.timingMode
+        : 'after_close';
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const exam = resolveAssignmentExam(ws, asg);
+    const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+    const elig = evaluateAssignmentEligibility(asg, asgSubs, nowMs);
+    const readiness = analyzeExamAnswerReadiness(asg, exam);
+
+    if (!exam || readiness.approvedAnswerCount === 0) {
+      res.status(400).json({
+        error: readiness.blockingReasons[0] || 'Chưa có câu hỏi nào có đáp án đã duyệt để công bố.',
+        readiness,
+      });
+      return;
+    }
+    if (!readiness.hasSnapshot && body.confirmWithoutSnapshot !== true) {
+      res.status(400).json({
+        error: 'Đợt giao này không có bản chụp đề gốc (examSnapshot). Thầy vui lòng xác nhận đối chiếu từ đề hiện tại trước khi công bố.',
+        requireSnapshotConfirmation: true,
+        readiness,
+      });
+      return;
+    }
+    if (
+      contentMode === 'answers_and_solutions' &&
+      readiness.missingSolutionItems.length > 0 &&
+      body.allowPartialSolutions !== true
+    ) {
+      res.status(400).json({
+        error: `Còn ${readiness.missingSolutionItems.length} câu chưa có lời giải chi tiết. Thầy hãy chọn "Chỉ đáp án" hoặc xác nhận công bố các lời giải hiện có.`,
+        requirePartialSolutionsConfirmation: true,
+        missingSolutionCount: readiness.missingSolutionItems.length,
+        readiness,
+      });
+      return;
+    }
+
+    let scheduledAtIso: string | undefined;
+    if (timingMode === 'immediate') {
+      if (!elig.eligible) {
+        res.status(400).json({
+          error: `Chưa thể công bố ngay vì đợt giao chưa đủ điều kiện an toàn: ${elig.reasons.join(' ')}`,
+          eligibility: elig,
+        });
+        return;
+      }
+    } else if (timingMode === 'scheduled') {
+      const parsed = parseVietnamDateTimeToIso(body.scheduledAt);
+      if (!parsed) {
+        res.status(400).json({ error: 'Vui lòng chọn ngày giờ hẹn công bố hợp lệ (giờ Việt Nam, Asia/Ho_Chi_Minh).' });
+        return;
+      }
+      const schedMs = new Date(parsed).getTime();
+      if (schedMs <= nowMs) {
+        res.status(400).json({ error: 'Thời điểm hẹn công bố phải ở tương lai theo giờ máy chủ.' });
+        return;
+      }
+      if (!elig.assignmentClosed && asg.closeAt) {
+        const closeMs = new Date(asg.closeAt).getTime();
+        if (Number.isFinite(closeMs) && schedMs < closeMs) {
+          res.status(400).json({
+            error: 'Thời điểm hẹn công bố không được sớm hơn hạn đóng của đợt giao bài.',
+          });
+          return;
+        }
+      }
+      scheduledAtIso = parsed;
+    }
+
+    const actor = {
+      username: req.session!.username,
+      displayName: resolved.isAdmin ? 'Quản trị viên' : (resolved.staff?.displayName || req.session!.username),
+    };
+    const prevCfg = asg.answerPublish;
+    const isUpdate = Boolean(prevCfg && (prevCfg.status === 'published' || prevCfg.status === 'scheduled'));
+    const nextStatus = timingMode === 'immediate' ? 'published' : 'scheduled';
+    const action = isUpdate
+      ? 'update'
+      : timingMode === 'immediate'
+        ? 'publish'
+        : 'schedule';
+
+    const noteParts: string[] = [];
+    noteParts.push(contentMode === 'answers_only' ? 'Chỉ đáp án' : 'Đáp án và lời giải chi tiết');
+    if (timingMode === 'after_close') noteParts.push('Khi đợt giao kết thúc');
+    if (timingMode === 'scheduled' && scheduledAtIso) noteParts.push('Hẹn giờ (VN)');
+    if (contentMode === 'answers_and_solutions' && readiness.missingSolutionItems.length > 0) {
+      noteParts.push(`Chấp nhận thiếu lời giải (${readiness.missingSolutionItems.length} câu)`);
+    }
+    if (!readiness.hasSnapshot) {
+      noteParts.push('Xác nhận đối chiếu đề không có examSnapshot');
+    }
+
+    asg.answerPublish = {
+      status: nextStatus,
+      contentMode,
+      timingMode,
+      scheduledAt: timingMode === 'scheduled' ? scheduledAtIso : undefined,
+      publishedAt: timingMode === 'immediate' ? (prevCfg?.publishedAt || nowIso) : undefined,
+      revokedAt: undefined,
+      suspendedAt: undefined,
+      suspendedReason: undefined,
+      allowPartialSolutions: contentMode === 'answers_and_solutions' && body.allowPartialSolutions === true,
+      version: curVersion + 1,
+      updatedAt: nowIso,
+      updatedByUsername: actor.username,
+      updatedByDisplayName: actor.displayName,
+      auditLogs: [
+        ...(prevCfg?.auditLogs || []),
+        createAuditEntry(
+          generateId('aplog'),
+          action,
+          contentMode,
+          timingMode,
+          actor,
+          nowIso,
+          scheduledAtIso,
+          noteParts.join(' · '),
+        ),
+      ],
+    };
+
+    // Single source of truth: ensure legacy flags cannot bypass answerPublish
+    asg.showAnswerPolicy = 'teacher_publish';
+    asg.showSolutionPolicy = 'teacher_publish';
+    persistIfReal(req.session!.mode);
+
+    const summary = buildAnswerPublishSummary(asg, asgSubs, nowMs);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      ok: true,
+      serverTime: nowIso,
+      summary,
+      config: asg.answerPublish,
+    });
+  });
+
+  app.post('/api/teacher/assignments/:id/answer-publish/cancel-schedule', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const resolved = resolveActiveTeacher(req, res);
+    if (!resolved) return;
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const actor = {
+      username: req.session!.username,
+      displayName: resolved.isAdmin ? 'Quản trị viên' : (resolved.staff?.displayName || req.session!.username),
+    };
+    const prevCfg = asg.answerPublish;
+    if (!prevCfg || prevCfg.status !== 'scheduled') {
+      res.status(400).json({ error: 'Đợt giao này hiện không có lịch hẹn công bố để hủy.' });
+      return;
+    }
+    asg.answerPublish = {
+      ...prevCfg,
+      status: 'unpublished',
+      scheduledAt: undefined,
+      version: (prevCfg.version || 0) + 1,
+      updatedAt: nowIso,
+      updatedByUsername: actor.username,
+      updatedByDisplayName: actor.displayName,
+      auditLogs: [
+        ...(prevCfg.auditLogs || []),
+        createAuditEntry(
+          generateId('aplog'),
+          'cancel_schedule',
+          prevCfg.contentMode,
+          prevCfg.timingMode,
+          actor,
+          nowIso,
+          undefined,
+          'Hủy lịch hẹn công bố',
+        ),
+      ],
+    };
+    asg.showAnswerPolicy = 'teacher_publish';
+    asg.showSolutionPolicy = 'teacher_publish';
+    persistIfReal(req.session!.mode);
+
+    const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      ok: true,
+      serverTime: nowIso,
+      summary: buildAnswerPublishSummary(asg, asgSubs, nowMs),
+      config: asg.answerPublish,
+    });
+  });
+
+  app.post('/api/teacher/assignments/:id/answer-publish/revoke', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const resolved = resolveActiveTeacher(req, res);
+    if (!resolved) return;
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const actor = {
+      username: req.session!.username,
+      displayName: resolved.isAdmin ? 'Quản trị viên' : (resolved.staff?.displayName || req.session!.username),
+    };
+    const prevCfg = asg.answerPublish;
+    const prevContent = prevCfg?.contentMode || 'answers_and_solutions';
+    const prevTiming = prevCfg?.timingMode || 'after_close';
+
+    asg.answerPublish = {
+      status: 'revoked',
+      contentMode: prevContent,
+      timingMode: prevTiming,
+      scheduledAt: undefined,
+      publishedAt: prevCfg?.publishedAt,
+      revokedAt: nowIso,
+      suspendedAt: undefined,
+      suspendedReason: undefined,
+      allowPartialSolutions: prevCfg?.allowPartialSolutions,
+      version: (prevCfg?.version || 0) + 1,
+      updatedAt: nowIso,
+      updatedByUsername: actor.username,
+      updatedByDisplayName: actor.displayName,
+      auditLogs: [
+        ...(prevCfg?.auditLogs || []),
+        createAuditEntry(
+          generateId('aplog'),
+          'revoke',
+          prevContent,
+          prevTiming,
+          actor,
+          nowIso,
+          undefined,
+          'Thu hồi công bố đáp án và lời giải',
+        ),
+      ],
+    };
+    // Ensure legacy policies cannot still leak answers after revocation
+    asg.showAnswerPolicy = 'teacher_publish';
+    asg.showSolutionPolicy = 'teacher_publish';
+    persistIfReal(req.session!.mode);
+
+    const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      ok: true,
+      serverTime: nowIso,
+      summary: buildAnswerPublishSummary(asg, asgSubs, nowMs),
+      config: asg.answerPublish,
+    });
+  });
+
+  app.get('/api/teacher/assignments/:id/answer-publish/preview', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const exam = resolveAssignmentExam(ws, asg);
+    if (!exam) {
+      res.status(404).json({ error: 'Không tìm thấy phiên bản đề của đợt giao này.' });
+      return;
+    }
+    const contentMode: AnswerPublishContentMode =
+      req.query.contentMode === 'answers_only' ? 'answers_only' : 'answers_and_solutions';
+    const allowSolutions = contentMode === 'answers_and_solutions';
+    const readiness = analyzeExamAnswerReadiness(asg, exam);
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      assignmentTitle: asg.title,
+      examTitle: exam.title,
+      examCode: exam.examCode || null,
+      contentMode,
+      canSeeScore: false,
+      canSeeAnswers: true,
+      canSeeSolutions: allowSolutions,
+      readiness,
+      exam: sanitizeExamForStudent(exam, true, allowSolutions),
+    });
+  });
+
+  // Safe reopen / extend / extra-attempts endpoint (automatically suspends published/scheduled answers first!)
+  app.post('/api/teacher/assignments/:id/reopen-or-extend', requirePerm('assignments'), (req: AuthedRequest, res) => {
+    const { tws: ws } = getRequestTenant(req);
+    const asg = ws.assignments.find((a) => a.id === req.params.id);
+    if (!asg) {
+      res.status(404).json({ error: 'Không tìm thấy đợt giao bài.' });
+      return;
+    }
+    const resolved = resolveActiveTeacher(req, res);
+    if (!resolved) return;
+
+    const body = req.body || {};
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextCloseAt = body.closeAt ? parseVietnamDateTimeToIso(body.closeAt) : null;
+    const nextMaxAttempts = body.maxAttempts !== undefined ? Math.max(1, Math.min(20, Math.round(Number(body.maxAttempts)))) : null;
+    const wantsReopen = body.reopen === true;
+
+    const curCloseMs = new Date(asg.closeAt).getTime();
+    const extendingClose = Boolean(nextCloseAt && new Date(nextCloseAt).getTime() > curCloseMs);
+    const raisingAttempts = Boolean(nextMaxAttempts !== null && nextMaxAttempts > asg.maxAttempts);
+    const reopening = Boolean(wantsReopen && asg.closedManually);
+
+    if (!extendingClose && !raisingAttempts && !reopening && !nextCloseAt && nextMaxAttempts === null) {
+      res.status(400).json({ error: 'Không có thay đổi gia hạn, mở lại hoặc cấp thêm lượt nào.' });
+      return;
+    }
+
+    const willReopenEligibility = extendingClose || raisingAttempts || reopening;
+    const hasActiveOrPublishedAnswer = Boolean(
+      asg.answerPublish && (asg.answerPublish.status === 'published' || asg.answerPublish.status === 'scheduled'),
+    );
+    if (willReopenEligibility && hasActiveOrPublishedAnswer && body.confirmSuspendPublished !== true) {
+      res.status(409).json({
+        error:
+          'Đợt giao này đã công bố hoặc đã hẹn công bố đáp án. Một số học sinh có thể đã xem đáp án trước đó. Nếu tiếp tục mở lại/gia hạn/tăng lượt, hệ thống sẽ tạm ngừng quyền xem đáp án và vô hiệu lịch cũ trước khi mở quyền làm.',
+        requiresSuspendConfirmation: true,
+      });
+      return;
+    }
+
+    const actor = {
+      username: req.session!.username,
+      displayName: resolved.isAdmin ? 'Quản trị viên' : (resolved.staff?.displayName || req.session!.username),
+    };
+
+    let suspended = false;
+    if (willReopenEligibility && hasActiveOrPublishedAnswer) {
+      const parts: string[] = [];
+      if (reopening) parts.push('mở lại đợt giao');
+      if (extendingClose) parts.push('gia hạn giờ đóng');
+      if (raisingAttempts) parts.push(`tăng số lượt lên ${nextMaxAttempts}`);
+      suspended = suspendAnswerPublishIfNeeded(
+        asg,
+        actor,
+        `Tạm ngừng tự động khi giáo viên ${parts.join(', ')}. Cần chủ động công bố lại sau khi đợt đóng hoàn toàn.`,
+        generateId('aplog'),
+        nowIso,
+      );
+    }
+
+    if (nextCloseAt) {
+      if (new Date(nextCloseAt).getTime() <= new Date(asg.openAt).getTime()) {
+        res.status(400).json({ error: 'Giờ đóng bài mới phải sau giờ mở bài.' });
+        return;
+      }
+      asg.closeAt = nextCloseAt;
+    }
+    if (nextMaxAttempts !== null) {
+      asg.maxAttempts = nextMaxAttempts;
+    }
+    if (reopening) {
+      asg.closedManually = false;
+    }
+
+    persistIfReal(req.session!.mode);
+    const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      ok: true,
+      suspendedAnswerPublish: suspended,
+      assignment: { ...asg, examSnapshot: undefined },
+      answerPublishSummary: buildAnswerPublishSummary(asg, asgSubs, nowMs),
+    });
   });
 
   app.get('/api/teacher/assignments/:id/progress', requirePerm('assignments'), async (req: AuthedRequest, res) => {
@@ -4219,10 +4702,17 @@ export async function createApiApp(): Promise<Express> {
           ? Boolean(activeAttempt.cameraRequired && !activeAttempt.cameraExempt && !isExemptForAsg)
           : false;
 
+        const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+        const latestAccess = latestSubmitted
+          ? resolveStudentAnswerAccess(asg, latestSubmitted, asgSubs, nowMs)
+          : null;
+        const asgPublishSummary = buildAnswerPublishSummary(asg, asgSubs, nowMs);
+
         return {
           id: asg.id,
           title: asg.title,
           examTitle: exam?.title || asg.title,
+          examCode: exam?.examCode || undefined,
           grade: exam?.grade || 12,
           category: exam?.category || 'Bài tập về nhà',
           source: exam?.source || 'manual',
@@ -4244,6 +4734,7 @@ export async function createApiApp(): Promise<Express> {
           activeDeadlineAt: activeAttempt?.deadlineAt || null,
           activeCameraRequired: activeNeedsCamera,
           activeHasSnapshot: Boolean(activeAttempt?.cameraSnapshotMediaId),
+          answerPublishState: asgPublishSummary.effectiveState,
           latestSubmission: latestSubmitted
             ? {
                 id: latestSubmitted.id,
@@ -4261,11 +4752,13 @@ export async function createApiApp(): Promise<Express> {
                       )
                     : null,
                 submitReason: latestSubmitted.submitReason,
-                canSeeScore: canStudentSeeScore(asg, latestSubmitted),
-                canSeeAnswers: canStudentSeeAnswers(asg, latestSubmitted),
-                canSeeSolutions: canStudentSeeSolutions(asg, latestSubmitted),
-                score: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.totalScore : null,
-                autoScore: canStudentSeeScore(asg, latestSubmitted) ? latestSubmitted.autoScore : null,
+                canSeeScore: Boolean(latestAccess?.canSeeScore),
+                canSeeAnswers: Boolean(latestAccess?.canSeeAnswers),
+                canSeeSolutions: Boolean(latestAccess?.canSeeSolutions),
+                answerPublishState: latestAccess?.effectiveState || asgPublishSummary.effectiveState,
+                answerPublishMessage: latestAccess?.publishMessage || '',
+                score: latestAccess?.canSeeScore ? latestSubmitted.totalScore : null,
+                autoScore: latestAccess?.canSeeScore ? latestSubmitted.autoScore : null,
                 pendingEssayGrading: Boolean(latestSubmitted.pendingEssayGrading),
                 maxScore: latestSubmitted.maxScore,
               }
@@ -4273,6 +4766,7 @@ export async function createApiApp(): Promise<Express> {
         };
       });
 
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({ assignments: myAssignments, serverTime: new Date().toISOString() });
   });
 
@@ -4324,9 +4818,11 @@ export async function createApiApp(): Promise<Express> {
         nowMs < new Date(sub.deadlineAt).getTime() &&
         asg.recipientIds.includes(sid),
       );
-      const showScore = asg ? canStudentSeeScore(asg, sub) : false;
-      const showAns = asg ? canStudentSeeAnswers(asg, sub) : false;
-      const showSol = asg ? canStudentSeeSolutions(asg, sub) : false;
+      const asgSubs = asg ? ws.submissions.filter((s) => s.assignmentId === asg.id) : [];
+      const access = asg ? resolveStudentAnswerAccess(asg, sub, asgSubs, nowMs) : null;
+      const showScore = Boolean(access?.canSeeScore);
+      const showAns = Boolean(access?.canSeeAnswers);
+      const showSol = Boolean(access?.canSeeSolutions);
       const pendingEssay = Boolean(sub.pendingEssayGrading);
       const isAuto =
         sub.status === 'submitted' &&
@@ -4380,6 +4876,8 @@ export async function createApiApp(): Promise<Express> {
         canSeeScore: showScore,
         canSeeAnswers: showAns,
         canSeeSolutions: showSol,
+        answerPublishState: access?.effectiveState || 'unpublished',
+        answerPublishMessage: access?.publishMessage || 'Giáo viên chưa công bố đáp án.',
         pendingEssayGrading: pendingEssay,
         cameraRequired: Boolean(sub.cameraRequired),
         cameraExempt: Boolean(sub.cameraExempt),
@@ -4390,7 +4888,7 @@ export async function createApiApp(): Promise<Express> {
       persistIfReal(req.session!.mode);
     }
 
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({ items, serverTime: new Date().toISOString() });
   });
 
@@ -4399,6 +4897,7 @@ export async function createApiApp(): Promise<Express> {
     const sid = req.session!.studentId!;
     const stu = ws.students.find((s) => s.id === sid);
     const cls = stu ? ws.classrooms.find((c) => c.id === stu.classId) : undefined;
+    const nowMs = Date.now();
 
     const mySubmitted = ws.submissions
       .filter((s) => s.studentId === sid && s.status === 'submitted')
@@ -4411,9 +4910,11 @@ export async function createApiApp(): Promise<Express> {
     const items: StudentGradeItem[] = mySubmitted.map((sub) => {
       const asg = ws.assignments.find((a) => a.id === sub.assignmentId);
       const exam = resolveAssignmentExam(ws, asg) || ws.exams.find((e) => e.id === sub.examId);
-      const showScore = asg ? canStudentSeeScore(asg, sub) : false;
-      const showAns = asg ? canStudentSeeAnswers(asg, sub) : false;
-      const showSol = asg ? canStudentSeeSolutions(asg, sub) : false;
+      const asgSubs = asg ? ws.submissions.filter((s) => s.assignmentId === asg.id) : [];
+      const access = asg ? resolveStudentAnswerAccess(asg, sub, asgSubs, nowMs) : null;
+      const showScore = Boolean(access?.canSeeScore);
+      const showAns = Boolean(access?.canSeeAnswers);
+      const showSol = Boolean(access?.canSeeSolutions);
       const pendingEssay = Boolean(sub.pendingEssayGrading);
 
       let statusCode: StudentGradeItem['statusCode'] = 'unpublished';
@@ -4440,6 +4941,8 @@ export async function createApiApp(): Promise<Express> {
         canSeeScore: showScore,
         canSeeAnswers: showAns,
         canSeeSolutions: showSol,
+        answerPublishState: access?.effectiveState || 'unpublished',
+        answerPublishMessage: access?.publishMessage || 'Giáo viên chưa công bố đáp án.',
         pendingEssayGrading: pendingEssay,
         statusCode,
         statusLabel,
@@ -4460,7 +4963,7 @@ export async function createApiApp(): Promise<Express> {
       return item;
     });
 
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({ items, serverTime: new Date().toISOString() });
   });
 
@@ -4821,16 +5324,22 @@ export async function createApiApp(): Promise<Express> {
     const exam = resolveAssignmentExam(ws, asg)!;
 
     // Idempotent: never create duplicate submission for same attempt
+    const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
     if (sub.status === 'submitted') {
-      const showScore = canStudentSeeScore(asg, sub);
-      const showAns = canStudentSeeAnswers(asg, sub);
-      const showSol = canStudentSeeSolutions(asg, sub);
+      const access = resolveStudentAnswerAccess(asg, sub, asgSubs, Date.now());
+      const showScore = access.canSeeScore;
+      const showAns = access.canSeeAnswers;
+      const showSol = access.canSeeSolutions;
+      res.setHeader('Cache-Control', 'private, no-store');
       res.json({
         alreadySubmitted: true,
         submission: sanitizeSubmissionForStudent(sub, showScore),
         canSeeScore: showScore,
         canSeeAnswers: showAns,
         canSeeSolutions: showSol,
+        answerPublishState: access.effectiveState,
+        answerPublishMessage: access.publishMessage,
+        examCode: exam.examCode || undefined,
         durationMinutes: asg.durationMinutes,
         sectionScores: showScore ? computeSectionBreakdown(exam, sub) : undefined,
         exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
@@ -4860,15 +5369,20 @@ export async function createApiApp(): Promise<Express> {
 
     persistIfReal(req.session!.mode);
 
-    const showScore = canStudentSeeScore(asg, sub);
-    const showAns = canStudentSeeAnswers(asg, sub);
-    const showSol = canStudentSeeSolutions(asg, sub);
+    const access = resolveStudentAnswerAccess(asg, sub, asgSubs, Date.now());
+    const showScore = access.canSeeScore;
+    const showAns = access.canSeeAnswers;
+    const showSol = access.canSeeSolutions;
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({
       ok: true,
       submission: sanitizeSubmissionForStudent(sub, showScore),
       canSeeScore: showScore,
       canSeeAnswers: showAns,
       canSeeSolutions: showSol,
+      answerPublishState: access.effectiveState,
+      answerPublishMessage: access.publishMessage,
+      examCode: exam.examCode || undefined,
       durationMinutes: asg.durationMinutes,
       sectionScores: showScore ? computeSectionBreakdown(exam, sub) : undefined,
       exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
@@ -4889,21 +5403,26 @@ export async function createApiApp(): Promise<Express> {
       res.status(404).json({ error: 'Không tìm thấy thông tin bài kiểm tra.' });
       return;
     }
-    const showScore = canStudentSeeScore(asg, sub);
-    const showAns = canStudentSeeAnswers(asg, sub);
-    const showSol = canStudentSeeSolutions(asg, sub);
+    const asgSubs = ws.submissions.filter((s) => s.assignmentId === asg.id);
+    const access = resolveStudentAnswerAccess(asg, sub, asgSubs, Date.now());
+    const showScore = access.canSeeScore;
+    const showAns = access.canSeeAnswers;
+    const showSol = access.canSeeSolutions;
     const cls = ws.classrooms.find((c) => c.id === ws.students.find((s) => s.id === sid)?.classId);
 
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({
       submission: sanitizeSubmissionForStudent(sub, showScore),
       canSeeScore: showScore,
       canSeeAnswers: showAns,
       canSeeSolutions: showSol,
+      answerPublishState: access.effectiveState,
+      answerPublishMessage: access.publishMessage,
       // Strictly do NOT send exam questions/answers/solutions if teacher hasn't unlocked review!
       exam: showAns || showSol ? sanitizeExamForStudent(exam, showAns, showSol) : undefined,
       assignmentTitle: asg.title,
       examTitle: exam.title,
+      examCode: exam.examCode || undefined,
       category: asg.examCategory || exam.category,
       className: cls?.name || '',
       semester: deriveVnSemesterLabel(sub.submittedAt || sub.startedAt || asg.openAt),
