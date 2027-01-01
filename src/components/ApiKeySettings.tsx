@@ -880,10 +880,26 @@ export const ApiKeyHeaderButton: React.FC<ApiKeyHeaderButtonProps> = ({ onClick 
         href={providerDef.keyUrl}
         target="_blank"
         rel="noopener noreferrer"
-        className="inline text-[10px] sm:text-xs leading-tight max-w-[78px] sm:max-w-none font-bold text-red-600 hover:text-red-700 underline-offset-2 hover:underline sm:whitespace-nowrap"
+        className="hidden sm:inline text-xs leading-tight font-bold text-red-600 hover:text-red-700 underline-offset-2 hover:underline sm:whitespace-nowrap"
       >
         Lấy API key để sử dụng app
       </a>
     </div>
+  );
+};
+
+/** Compact mobile-only API key shortcut rendered on its own slim row to prevent header overflow. */
+export const ApiKeyMobileLink: React.FC = () => {
+  const activeProvider = useActiveProvider();
+  const providerDef = AI_PROVIDERS[activeProvider];
+  return (
+    <a
+      href={providerDef.keyUrl}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="text-[11px] leading-tight font-bold text-red-600 hover:text-red-700 underline-offset-2 hover:underline whitespace-nowrap"
+    >
+      Lấy API key để sử dụng app
+    </a>
   );
 };

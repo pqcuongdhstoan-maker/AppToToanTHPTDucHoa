@@ -650,7 +650,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-[32px] font-extrabold text-[#111827] tracking-tight">Giao bài</h1>
-          <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4]" />
+          <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#4d6b2d] to-[#86a856]" />
         </div>
 
         <button
@@ -673,7 +673,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
       <div className="rounded-[22px] bg-white p-4 sm:p-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 space-y-3">
         <div className="flex items-center justify-between">
           <div className="inline-flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-slate-500">
-            <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
+            <SlidersHorizontal className="w-4 h-4 text-[#4d6b2d]" />
             Bộ lọc nâng cao đợt giao bài
           </div>
           {activeFilterCount > 0 && (
@@ -687,7 +687,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                 setDifficultyFilter('all');
                 setStatusFilter('all');
               }}
-              className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-bold text-[#4d6b2d] hover:text-[#354f1d] cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
               Xóa bộ lọc ({activeFilterCount})
@@ -848,7 +848,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                         </div>
                         <div className="mt-2 h-2 w-full rounded-full bg-slate-200 overflow-hidden">
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4] transition-all"
+                            className="h-full rounded-full bg-gradient-to-r from-[#4d6b2d] to-[#83a652] transition-all"
                             style={{ width: `${pct}%` }}
                           />
                         </div>
@@ -867,7 +867,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                           <button
                             type="button"
                             onClick={() => openProgress(a.id)}
-                            className="rounded-xl bg-[#00a8cc] hover:bg-[#0090b0] px-4 py-2 text-xs font-bold text-white transition cursor-pointer whitespace-nowrap"
+                            className="rounded-xl bg-[#3f6d52] hover:bg-[#315642] px-4 py-2 text-xs font-bold text-white transition cursor-pointer whitespace-nowrap"
                           >
                             Tiến độ
                           </button>
@@ -882,7 +882,7 @@ export const AssignmentsPage: React.FC<AssignmentsPageProps> = ({
                               <button
                                 type="button"
                                 onClick={() => setPublishModalAsgId(a.id)}
-                                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 px-3.5 py-2 text-xs font-bold text-white transition cursor-pointer whitespace-nowrap"
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[#556b2f] hover:bg-[#445724] px-3.5 py-2 text-xs font-bold text-white transition cursor-pointer whitespace-nowrap"
                                 title="Cấu hình công bố đáp án và lời giải cho riêng đợt giao này"
                               >
                                 <BookOpen className="w-3.5 h-3.5 shrink-0" />

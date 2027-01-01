@@ -71,7 +71,7 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({ session, onLogout })
   }, [data]);
 
   return (
-    <div className="min-h-screen bg-[#f4f6fd] flex flex-col">
+    <div className="min-h-screen bg-[#f3f6f1] flex flex-col">
       <div className="rainbow-top-bar h-1 w-full" />
       <header className="bg-white border-b border-slate-100 px-4 sm:px-8 h-[72px] flex items-center justify-between gap-4">
         <div className="flex items-center gap-3" data-icon3d-host="true">

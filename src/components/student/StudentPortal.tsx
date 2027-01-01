@@ -1175,7 +1175,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
       </div>
         );
       })() : (
-    <div className="min-h-screen bg-[#f4f6fd] flex flex-col">
+    <div className="min-h-screen bg-[#f3f6f1] flex flex-col">
       <div className="rainbow-top-bar h-1 w-full" />
       <header className="bg-white border-b border-slate-100 px-4 sm:px-8 h-[72px] flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0" data-icon3d-host="true">

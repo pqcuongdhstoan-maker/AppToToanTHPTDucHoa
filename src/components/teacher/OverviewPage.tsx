@@ -61,8 +61,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
       {/* Page Title & Primary Buttons */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl sm:text-[32px] font-extrabold text-[#111827] tracking-tight">Tổng quan</h1>
-          <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#6366f1] to-[#06b6d4]" />
+          <h1 className="text-2xl sm:text-[32px] font-extrabold text-[#16261b] tracking-tight">Tổng quan</h1>
+          <div className="mt-2 h-1 w-16 rounded-full bg-gradient-to-r from-[#4d6b2d] to-[#86a856]" />
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -80,7 +80,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <button
               type="button"
               onClick={() => setShowCreatePicker(true)}
-              className="btn-primary-gradient inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-indigo-500/20 transition cursor-pointer whitespace-nowrap"
+              className="btn-primary-gradient inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-[#3c5422]/20 transition cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-5 h-5" />
               Tạo đề mới
@@ -90,7 +90,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <button
               type="button"
               onClick={onGoAssign}
-              className="inline-flex items-center gap-2 rounded-2xl bg-[#00a8cc] hover:bg-[#0090b0] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-cyan-500/20 transition cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-2 rounded-2xl bg-[#3f6d52] hover:bg-[#315642] px-5 py-3 text-sm sm:text-base font-bold text-white shadow-md shadow-[#254731]/20 transition cursor-pointer whitespace-nowrap"
             >
               <Send className="w-4 h-4" />
               Giao bài
@@ -101,60 +101,60 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
 
       {/* Top Row: 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
-        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100">
-          <div className="text-sm font-medium text-slate-500">Lớp học</div>
-          <div className="mt-3 text-4xl font-extrabold text-[#3b4cca] tabular-nums">{s.classCount}</div>
+        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(22,43,31,0.05)] border border-[#dce5d8]">
+          <div className="text-sm font-medium text-[#546858]">Lớp học</div>
+          <div className="mt-3 text-4xl font-extrabold text-[#365324] tabular-nums">{s.classCount}</div>
         </div>
-        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100">
-          <div className="text-sm font-medium text-slate-500">Học sinh</div>
-          <div className="mt-3 text-4xl font-extrabold text-[#3b4cca] tabular-nums">{s.studentCount}</div>
+        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(22,43,31,0.05)] border border-[#dce5d8]">
+          <div className="text-sm font-medium text-[#546858]">Học sinh</div>
+          <div className="mt-3 text-4xl font-extrabold text-[#365324] tabular-nums">{s.studentCount}</div>
         </div>
-        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100">
-          <div className="text-sm font-medium text-slate-500">Đề bài</div>
-          <div className="mt-3 text-4xl font-extrabold text-[#3b4cca] tabular-nums">{s.examCount}</div>
+        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(22,43,31,0.05)] border border-[#dce5d8]">
+          <div className="text-sm font-medium text-[#546858]">Đề bài</div>
+          <div className="mt-3 text-4xl font-extrabold text-[#365324] tabular-nums">{s.examCount}</div>
         </div>
-        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100">
-          <div className="text-sm font-medium text-slate-500">Đợt giao bài</div>
-          <div className="mt-3 text-4xl font-extrabold text-[#3b4cca] tabular-nums">{s.assignmentCount}</div>
+        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(22,43,31,0.05)] border border-[#dce5d8]">
+          <div className="text-sm font-medium text-[#546858]">Đợt giao bài</div>
+          <div className="mt-3 text-4xl font-extrabold text-[#365324] tabular-nums">{s.assignmentCount}</div>
         </div>
       </div>
 
       {/* Second Row: 3 KPI Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100">
-          <div className="text-sm font-medium text-slate-500">Lượt nộp bài</div>
-          <div className="mt-3 text-4xl font-extrabold text-[#3b4cca] tabular-nums">{s.submissionCount}</div>
+        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(22,43,31,0.05)] border border-[#dce5d8]">
+          <div className="text-sm font-medium text-[#546858]">Lượt nộp bài</div>
+          <div className="mt-3 text-4xl font-extrabold text-[#365324] tabular-nums">{s.submissionCount}</div>
         </div>
-        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100">
-          <div className="text-sm font-medium text-slate-500">Điểm trung bình</div>
-          <div className="mt-3 text-4xl font-extrabold text-[#3b4cca] tabular-nums">{s.averageScore}</div>
-          <div className="mt-1.5 text-xs font-medium text-slate-500">trên thang 10</div>
+        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(22,43,31,0.05)] border border-[#dce5d8]">
+          <div className="text-sm font-medium text-[#546858]">Điểm trung bình</div>
+          <div className="mt-3 text-4xl font-extrabold text-[#365324] tabular-nums">{s.averageScore}</div>
+          <div className="mt-1.5 text-xs font-medium text-[#546858]">trên thang 10</div>
         </div>
-        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100">
-          <div className="text-sm font-medium text-slate-500">Bài chờ nộp</div>
-          <div className="mt-3 text-4xl font-extrabold text-[#3b4cca] tabular-nums">{s.pendingCount}</div>
-          <div className="mt-1.5 text-xs font-medium text-slate-500">học sinh chưa nộp</div>
+        <div className="kpi-left-stripe rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(22,43,31,0.05)] border border-[#dce5d8]">
+          <div className="text-sm font-medium text-[#546858]">Bài chờ nộp</div>
+          <div className="mt-3 text-4xl font-extrabold text-[#365324] tabular-nums">{s.pendingCount}</div>
+          <div className="mt-1.5 text-xs font-medium text-[#546858]">học sinh chưa nộp</div>
         </div>
       </div>
 
       {/* Số đề theo khối */}
       <div>
-        <h2 className="text-xl font-extrabold text-[#111827] mb-4">Số đề theo khối</h2>
+        <h2 className="text-xl font-extrabold text-[#16261b] mb-4">Số đề theo khối</h2>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
           {([10, 11, 12] as const).map((grade) => (
             <div
               key={grade}
-              className="rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(30,41,59,0.05)] border border-slate-100 flex items-center justify-between"
+              className="rounded-[22px] bg-white px-6 py-5 shadow-[0_6px_24px_rgba(22,43,31,0.05)] border border-[#dce5d8] flex items-center justify-between"
             >
               <div>
-                <div className="text-3xl sm:text-4xl font-extrabold text-[#3b4cca] tabular-nums">{grade}</div>
-                <div className="mt-1 text-sm font-semibold text-slate-500">Khối lớp {grade}</div>
+                <div className="text-3xl sm:text-4xl font-extrabold text-[#365324] tabular-nums">{grade}</div>
+                <div className="mt-1 text-sm font-semibold text-[#546858]">Khối lớp {grade}</div>
               </div>
               <div className="text-right">
-                <div className="text-2xl font-extrabold text-slate-900 tabular-nums">
+                <div className="text-2xl font-extrabold text-[#16261b] tabular-nums">
                   {s.examsByGrade[grade] ?? 0}
                 </div>
-                <div className="text-xs text-slate-500">đề đã tạo</div>
+                <div className="text-xs text-[#546858]">đề đã tạo</div>
               </div>
             </div>
           ))}
@@ -180,14 +180,14 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             <div className="h-[240px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={s.scoreDistribution} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis dataKey="range" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
-                  <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#dde6d8" vertical={false} />
+                  <XAxis dataKey="range" tick={{ fontSize: 11, fill: '#546858' }} axisLine={false} tickLine={false} />
+                  <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#546858' }} axisLine={false} tickLine={false} />
                   <Tooltip
                     formatter={(val: any) => [`${val} bài`, 'Số lượt']}
-                    contentStyle={{ borderRadius: 12, border: '1px solid #e2e8f0', fontSize: 12 }}
+                    contentStyle={{ borderRadius: 12, border: '1px solid #d5e0d0', fontSize: 12 }}
                   />
-                  <Bar dataKey="count" fill="#4f46e5" radius={[8, 8, 0, 0]} maxBarSize={36} />
+                  <Bar dataKey="count" fill="#5c7c34" radius={[8, 8, 0, 0]} maxBarSize={36} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -217,9 +217,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       outerRadius={80}
                       paddingAngle={2}
                     >
-                      {s.completionBreakdown.map((entry, idx) => (
-                        <Cell key={idx} fill={entry.color} />
-                      ))}
+                      {s.completionBreakdown.map((entry, idx) => {
+                        const olivePalette =
+                          entry.name === 'Đã nộp bài'
+                            ? '#4d6b2d'
+                            : entry.name === 'Đang làm'
+                              ? '#b5943c'
+                              : '#d6e2cf';
+                        return <Cell key={idx} fill={olivePalette} />;
+                      })}
                     </Pie>
                     <Tooltip
                       formatter={(val: any, name: any) => [
@@ -247,20 +253,20 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={s.scoreTrend} margin={{ top: 8, right: 12, left: -20, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                    <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
-                    <YAxis domain={[0, 10]} tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="#dde6d8" vertical={false} />
+                    <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#546858' }} axisLine={false} tickLine={false} />
+                    <YAxis domain={[0, 10]} tick={{ fontSize: 11, fill: '#546858' }} axisLine={false} tickLine={false} />
                     <Tooltip
                       labelFormatter={(v, payload) => payload?.[0]?.payload?.label || v}
                       formatter={(val: any) => [`${val} / 10`, 'Điểm TB']}
-                      contentStyle={{ borderRadius: 12, border: '1px solid #e2e8f0', fontSize: 12 }}
+                      contentStyle={{ borderRadius: 12, border: '1px solid #d5e0d0', fontSize: 12 }}
                     />
                     <Line
                       type="monotone"
                       dataKey="avgScore"
-                      stroke="#00a8cc"
+                      stroke="#4f6e2d"
                       strokeWidth={3}
-                      dot={{ r: 5, fill: '#4f46e5', strokeWidth: 2, stroke: '#ffffff' }}
+                      dot={{ r: 5, fill: '#264732', strokeWidth: 2, stroke: '#ffffff' }}
                       activeDot={{ r: 7 }}
                     />
                   </LineChart>
@@ -303,7 +309,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                     }}
                     className="w-full flex items-center gap-4 p-4 rounded-2xl border border-cyan-100 bg-cyan-50/50 hover:bg-cyan-50 text-left transition cursor-pointer"
                   >
-                    <div data-icon3d="box" className="w-12 h-12 rounded-xl bg-[#00a8cc] text-white flex items-center justify-center shrink-0">
+                    <div data-icon3d="box" className="w-12 h-12 rounded-xl bg-[#3f6d52] text-white flex items-center justify-center shrink-0">
                       <Bot className="w-6 h-6" />
                     </div>
                     <div>
