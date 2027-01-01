@@ -48,7 +48,7 @@ export interface DifficultyAllocation {
   selected: AiDifficultyLevel;
   totalQuestions: number;
   counts: Record<DifficultyLevel, number>;
-  source: 'even' | 'explicit_counts' | 'explicit_ratios' | 'single';
+  source: 'even' | 'explicit_counts' | 'explicit_ratios' | 'manual_inputs' | 'single';
   warnings: string[];
   conflicts: string[];
   missingLevels: DifficultyLevel[];
@@ -190,6 +190,21 @@ function parseExplicitDifficultySpec(text: string): ParsedExplicitSpec {
   return { explicitCounts, explicitPercents, ratioTuple };
 }
 
+export function sanitizeManualDifficultyCounts(
+  raw: unknown,
+): Record<DifficultyLevel, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasAny = BASE_DIFFICULTY_ORDER.some((lvl) => obj[lvl] !== undefined && obj[lvl] !== null && obj[lvl] !== '');
+  if (!hasAny) return undefined;
+  const out = emptyCounts();
+  for (const lvl of BASE_DIFFICULTY_ORDER) {
+    const val = Number(obj[lvl]);
+    out[lvl] = Number.isFinite(val) ? Math.max(0, Math.min(500, Math.floor(val))) : 0;
+  }
+  return out;
+}
+
 /**
  * Computes exact per-level allocation across the 4 real difficulty levels.
  * NEVER changes totalQuestions and NEVER treats "Tất cả các mức độ" as a 5th level.
@@ -198,6 +213,7 @@ export function computeDifficultyAllocation(
   totalQuestions: number,
   selected: AiDifficultyLevel,
   instructionText = '',
+  manualCounts?: Partial<Record<DifficultyLevel, number>> | null,
 ): DifficultyAllocation {
   const n = Math.max(0, Math.floor(Number(totalQuestions) || 0));
   const warnings: string[] = [];
@@ -216,6 +232,33 @@ export function computeDifficultyAllocation(
       warnings,
       conflicts,
       missingLevels: BASE_DIFFICULTY_ORDER.filter((l) => counts[l] === 0),
+    };
+  }
+
+  // Teacher manually entered per-level counts in the UI boxes (highest priority!)
+  const sanitizedManual = sanitizeManualDifficultyCounts(manualCounts);
+  if (sanitizedManual) {
+    const manualSum = BASE_DIFFICULTY_ORDER.reduce((s, lvl) => s + sanitizedManual[lvl], 0);
+    if (manualSum !== n) {
+      conflicts.push(
+        `Tổng số câu thầy nhập thủ công (${manualSum} câu) chưa khớp tổng số câu cấu hình (${n} câu). Vui lòng điều chỉnh để tổng bằng ${n} câu (hệ thống không tự đổi tổng số câu hay thang điểm).`,
+      );
+    }
+    const missingLevels = BASE_DIFFICULTY_ORDER.filter((l) => sanitizedManual[l] === 0);
+    if (manualSum === n && n > 0 && missingLevels.length > 0) {
+      warnings.push(
+        `Mức chưa có câu theo số thầy nhập: ${missingLevels.join(', ')}.`,
+      );
+    }
+    return {
+      mode: 'all',
+      selected: ALL_DIFFICULTY_VALUE,
+      totalQuestions: n,
+      counts: sanitizedManual,
+      source: 'manual_inputs',
+      warnings,
+      conflicts,
+      missingLevels,
     };
   }
 
@@ -341,8 +384,9 @@ export function buildDifficultyPromptInstruction(
   ];
 
   if (alloc.totalQuestions > 0) {
+    const srcNote = alloc.source === 'manual_inputs' ? ' (theo số câu giáo viên nhập thủ công — bắt buộc bám đúng)' : '';
     lines.push(
-      `  + Mục tiêu phân bổ cho TOÀN ĐỀ (${alloc.totalQuestions} câu): ${formatAllocationSummary(alloc.counts)}.`,
+      `  + Mục tiêu phân bổ cho TOÀN ĐỀ (${alloc.totalQuestions} câu)${srcNote}: ${formatAllocationSummary(alloc.counts)}.`,
     );
   } else {
     lines.push(

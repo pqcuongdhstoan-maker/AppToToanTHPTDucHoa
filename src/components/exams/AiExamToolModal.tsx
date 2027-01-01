@@ -39,6 +39,7 @@ import {
   isAllDifficulty,
   normalizeQuestionDifficulty,
   sanitizeAiDifficulty,
+  sanitizeManualDifficultyCounts,
   summarizeQuestionDifficultyDistribution,
   type AiDifficultyLevel,
 } from '../../lib/aiDifficulty';
@@ -96,6 +97,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
   const [lessonIds, setLessonIds] = useState<string[]>([]);
   const [scopeDetails, setScopeDetails] = useState('');
   const [difficulty, setDifficulty] = useState<AiDifficultyLevel>('Thông hiểu');
+  const [manualDiffCounts, setManualDiffCounts] = useState<Record<DifficultyLevel, number> | null>(null);
   const [durationMinutes, setDurationMinutes] = useState(45);
   const [maxScore, setMaxScore] = useState(10);
 
@@ -224,9 +226,25 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         creationMode === 'prompt' ? configuredTotalQuestions : modeBPlannedTotal,
         difficulty,
         creationMode === 'prompt' ? customInstructions : sourceDescription,
+        isAllDifficulty(difficulty) ? manualDiffCounts : null,
       ),
-    [creationMode, configuredTotalQuestions, modeBPlannedTotal, difficulty, customInstructions, sourceDescription],
+    [creationMode, configuredTotalQuestions, modeBPlannedTotal, difficulty, customInstructions, sourceDescription, manualDiffCounts],
   );
+
+  const manualDiffSum = useMemo(
+    () => BASE_DIFFICULTY_ORDER.reduce((sum, lvl) => sum + (liveAllocation.counts[lvl] || 0), 0),
+    [liveAllocation.counts],
+  );
+
+  const handleManualDiffChange = (lvl: DifficultyLevel, rawValue: string) => {
+    const parsed = rawValue === '' ? 0 : Math.floor(Number(rawValue));
+    const safeVal = Number.isFinite(parsed) ? Math.max(0, Math.min(500, parsed)) : 0;
+    setManualDiffCounts((prev) => {
+      const base = prev ? { ...prev } : { ...liveAllocation.counts };
+      base[lvl] = safeVal;
+      return base;
+    });
+  };
 
   const modeBKeepOriginalSummary = useMemo(
     () => summarizeQuestionDifficultyDistribution(modeBSelectedSourceQuestions),
@@ -303,6 +321,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         },
         scopeDetails,
         difficulty,
+        manualDifficultyCounts: isAllDifficulty(difficulty) && manualDiffCounts ? manualDiffCounts : undefined,
         durationMinutes,
         maxScore,
         mcqCount: effectiveMcq,
@@ -331,6 +350,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
     lessonIds,
     scopeDetails,
     difficulty,
+    manualDiffCounts,
     durationMinutes,
     maxScore,
     effectiveMcq,
@@ -731,6 +751,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
               knowledgeScope,
               scopeDetails,
               difficulty,
+              manualDifficultyCounts: isAllDifficulty(difficulty) && manualDiffCounts ? manualDiffCounts : undefined,
               durationMinutes,
               maxScore,
               mcqCount: effectiveMcq,
@@ -754,6 +775,10 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
               grade: blueprint?.grade || grade,
               topic: blueprint?.topics?.[0] || 'Tổng hợp ôn thi',
               difficulty,
+              manualDifficultyCounts:
+                isAllDifficulty(difficulty) && sourceUsageMode !== 'keep_original' && manualDiffCounts
+                  ? manualDiffCounts
+                  : undefined,
               durationMinutes: blueprint?.durationMinutes || durationMinutes,
               maxScore: blueprint?.totalPoints || maxScore,
               mcqCount: effectiveMcq,
@@ -937,6 +962,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
           sourceDescription,
           sourceFileRefs: creationMode === 'source' ? sourceFileRefs : undefined,
           difficulty,
+          manualDifficultyCounts: isAllDifficulty(difficulty) && manualDiffCounts ? manualDiffCounts : undefined,
           durationMinutes,
           maxScore,
           tfScoringMode,
@@ -976,6 +1002,7 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
       setRestoredMissingFiles([]);
     }
     setDifficulty(sanitizeAiDifficulty(d.difficulty, 'Thông hiểu'));
+    setManualDiffCounts(sanitizeManualDifficultyCounts(d.manualDifficultyCounts) || null);
     setDurationMinutes(d.durationMinutes);
     setMaxScore(d.maxScore);
     setTfScoringMode(d.tfScoringMode || d.exam?.tfScoringMode || 'bgd_2025');
@@ -1118,13 +1145,35 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
               : `Mức độ đang chọn: ${difficulty}`}
         </span>
         {isAllDifficulty(difficulty) && !(creationMode === 'source' && sourceUsageMode === 'keep_original') && (
-          <span className="text-[11px] font-bold text-[#2563eb]">
-            {liveAllocation.source === 'explicit_counts'
-              ? 'Theo số câu giáo viên chỉ định'
-              : liveAllocation.source === 'explicit_ratios'
-                ? 'Theo tỉ lệ giáo viên chỉ định'
-                : 'Chia đều (phần dư: NB → TH → VD → VDC)'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+            <span
+              className={`rounded-full border px-2.5 py-0.5 tabular-nums ${
+                manualDiffSum === liveAllocation.totalQuestions
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  : 'bg-rose-50 border-rose-200 text-rose-700'
+              }`}
+            >
+              Tổng nhập: {manualDiffSum} / {liveAllocation.totalQuestions} câu
+            </span>
+            <span className="text-[#2563eb]">
+              {liveAllocation.source === 'manual_inputs'
+                ? 'Nhập thủ công'
+                : liveAllocation.source === 'explicit_counts'
+                  ? 'Theo số câu giáo viên chỉ định'
+                  : liveAllocation.source === 'explicit_ratios'
+                    ? 'Theo tỉ lệ giáo viên chỉ định'
+                    : 'Chia đều (phần dư: NB → TH → VD → VDC)'}
+            </span>
+            {manualDiffCounts && (
+              <button
+                type="button"
+                onClick={() => setManualDiffCounts(null)}
+                className="rounded-lg border border-blue-200 bg-white hover:bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-[#2563eb] cursor-pointer"
+              >
+                Chia đều lại
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -1157,12 +1206,28 @@ export const AiExamToolModal: React.FC<AiExamToolModalProps> = ({
         <div className="space-y-2">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             {BASE_DIFFICULTY_ORDER.map((lvl) => (
-              <div key={lvl} className="rounded-xl bg-white border border-[#d7e3f7] px-3 py-2">
+              <label key={lvl} className="rounded-xl bg-white border border-[#d7e3f7] px-3 py-2 block">
                 <div className="text-[11px] font-semibold text-slate-600">{lvl}</div>
-                <div className="text-base font-extrabold text-[#2563eb] tabular-nums">
-                  {liveAllocation.counts[lvl]} câu
-                </div>
-              </div>
+                {isAllDifficulty(difficulty) ? (
+                  <div className="mt-1 flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={0}
+                      max={500}
+                      step={1}
+                      aria-label={`Số câu ${lvl}`}
+                      value={liveAllocation.counts[lvl]}
+                      onChange={(e) => handleManualDiffChange(lvl, e.target.value)}
+                      className="w-20 h-8 px-2 rounded-lg border border-[#bdd0f2] bg-[#f8fbff] focus:bg-white focus:border-[#2563eb] focus:outline-none text-sm font-extrabold text-[#2563eb] tabular-nums"
+                    />
+                    <span className="text-xs font-bold text-[#2563eb]">câu</span>
+                  </div>
+                ) : (
+                  <div className="text-base font-extrabold text-[#2563eb] tabular-nums">
+                    {liveAllocation.counts[lvl]} câu
+                  </div>
+                )}
+              </label>
             ))}
           </div>
           {liveAllocation.conflicts.map((msg, i) => (

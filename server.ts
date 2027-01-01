@@ -25,6 +25,7 @@ import {
   isAllDifficulty,
   normalizeQuestionDifficulty,
   sanitizeAiDifficulty,
+  sanitizeManualDifficultyCounts,
 } from './src/lib/aiDifficulty.ts';
 import {
   buildTeacherPromptText,
@@ -2537,6 +2538,7 @@ export async function createApiApp(): Promise<Express> {
       knowledgeScope,
       scopeDetails: String(body.scopeDetails || ''),
       difficulty: sanitizeAiDifficulty(body.difficulty, 'Thông hiểu'),
+      manualDifficultyCounts: sanitizeManualDifficultyCounts(body.manualDifficultyCounts),
       durationMinutes: Number(body.durationMinutes) || 45,
       maxScore: Number(body.maxScore) || 10,
       mcqCount: Math.max(0, Math.min(40, Number(body.mcqCount) || 0)),
@@ -2740,6 +2742,7 @@ export async function createApiApp(): Promise<Express> {
           knowledgeScope: validatedScope,
           scopeDetails: String(body.scopeDetails || validatedScope?.detail || ''),
           difficulty: sanitizeAiDifficulty(body.difficulty, 'Thông hiểu'),
+          manualDifficultyCounts: sanitizeManualDifficultyCounts(body.manualDifficultyCounts),
           durationMinutes: Math.max(5, Math.min(240, Number(body.durationMinutes) || 45)),
           maxScore: Math.max(1, Math.min(100, Number(body.maxScore) || 10)),
           mcqCount: Math.max(0, Math.min(40, Number(body.mcqCount) || 0)),
@@ -2908,6 +2911,7 @@ export async function createApiApp(): Promise<Express> {
       sourceDescription: typeof body.sourceDescription === 'string' ? body.sourceDescription.slice(0, 3000) : '',
       sourceFileRefs: Array.isArray(body.sourceFileRefs) ? body.sourceFileRefs.slice(0, 20) : undefined,
       difficulty: sanitizeAiDifficulty(body.difficulty, 'Thông hiểu'),
+      manualDifficultyCounts: sanitizeManualDifficultyCounts(body.manualDifficultyCounts),
       durationMinutes: Number(body.durationMinutes) || 45,
       maxScore: Number(body.maxScore) || 10,
       tfScoringMode: body.tfScoringMode === 'linear' ? 'linear' : 'bgd_2025',

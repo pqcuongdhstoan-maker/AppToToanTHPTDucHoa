@@ -38,6 +38,7 @@ import {
   isAllDifficulty,
   normalizeQuestionDifficulty,
   sanitizeAiDifficulty,
+  sanitizeManualDifficultyCounts,
   summarizeQuestionDifficultyDistribution,
   type AiDifficultyLevel,
 } from '../src/lib/aiDifficulty.ts';
@@ -77,6 +78,7 @@ export interface AiExamGenerateRequest {
   knowledgeScope?: KnttKnowledgeScope;
   scopeDetails?: string;
   difficulty: AiDifficultyLevel;
+  manualDifficultyCounts?: Partial<Record<DifficultyLevel, number>>;
   durationMinutes?: number;
   maxScore?: number;
   mcqCount: number;
@@ -238,7 +240,12 @@ export function buildTeacherPromptText(req: AiExamGenerateRequest): string {
     Math.max(0, req.trueFalseCount || 0) +
     Math.max(0, req.shortAnswerCount || 0) +
     Math.max(0, req.essayCount || 0);
-  const diffAlloc = computeDifficultyAllocation(totalReqCount, safeDifficulty, req.customInstructions || '');
+  const diffAlloc = computeDifficultyAllocation(
+    totalReqCount,
+    safeDifficulty,
+    req.customInstructions || '',
+    sanitizeManualDifficultyCounts(req.manualDifficultyCounts),
+  );
   parts.push(
     buildDifficultyPromptInstruction(diffAlloc, {
       mcq: Math.max(0, req.mcqCount || 0),
@@ -874,6 +881,7 @@ export async function generateExamWithGemini(
     targetTotalQuestions,
     safeDifficulty,
     diffInstructionSource,
+    sanitizeManualDifficultyCounts(req.manualDifficultyCounts),
   );
   if (diffAlloc.conflicts.length > 0) {
     throw new Error(
@@ -1174,7 +1182,12 @@ export async function generateExamWithGemini(
     const finalTargetCounts =
       builtQuestions.length === diffAlloc.totalQuestions
         ? diffAlloc.counts
-        : computeDifficultyAllocation(builtQuestions.length, safeDifficulty, diffInstructionSource).counts;
+        : computeDifficultyAllocation(
+            builtQuestions.length,
+            safeDifficulty,
+            diffInstructionSource,
+            diffAlloc.source === 'manual_inputs' ? undefined : null,
+          ).counts;
     const allocCheck = findAllocationRepairs(builtQuestions, finalTargetCounts);
     if (!allocCheck.matched && allocCheck.repairableIndices.length > 0) {
       const repairBatch = allocCheck.repairableIndices.slice(0, 4);

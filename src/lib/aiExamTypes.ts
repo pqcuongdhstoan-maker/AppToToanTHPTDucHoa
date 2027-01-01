@@ -440,6 +440,7 @@ export interface AiExamDraft {
   sourceDescription?: string;
   sourceFileRefs?: AiDraftSourceFileRef[];
   difficulty: AiDifficultyLevel;
+  manualDifficultyCounts?: Record<DifficultyLevel, number>;
   durationMinutes: number;
   maxScore: number;
   tfScoringMode?: TfScoringMode;
