@@ -46,7 +46,7 @@ class AppErrorBoundary extends Component<
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-[#f3f6f1] flex items-center justify-center p-6">
+        <div className="min-h-screen bg-[#f3f7fd] flex items-center justify-center p-6">
           <div className="max-w-md w-full rounded-[24px] bg-white p-6 shadow-xl border border-rose-200 space-y-3 text-center">
             <h2 className="text-lg font-extrabold text-slate-900">Có lỗi xảy ra</h2>
             <p className="text-xs text-slate-600 break-words">{this.state.message}</p>

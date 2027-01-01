@@ -50,7 +50,7 @@ interface TeacherLayoutProps {
 const renderNavIcon = (item: NavItem, compact = false) => {
   const iconNode =
     item.id === 've_hinh' ? (
-      <VeHinhNavIcon className={`${compact ? 'w-4 h-4' : 'w-[18px] h-[18px]'} text-[#cde89c]`} />
+      <VeHinhNavIcon className={`${compact ? 'w-4 h-4' : 'w-[18px] h-[18px]'} text-[#bae6fd]`} />
     ) : (
       <span className={compact ? 'text-base leading-none' : 'text-[17px] leading-none'}>{item.emoji}</span>
     );
@@ -258,29 +258,29 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full flex flex-col bg-[#f3f6f1] text-[#16261b]">
-      {/* Thin moss-olive top accent bar */}
+    <div className="min-h-screen w-full flex flex-col bg-[#f3f7fd] text-[#0f172a]">
+      {/* Thin blue top accent bar */}
       <div className="rainbow-top-bar h-1 w-full no-print" />
 
       {/* Row 1: White Brand Header (scrolls naturally) */}
-      <header className="w-full bg-white border-b border-[#dce5d8] no-print">
+      <header className="w-full bg-white border-b border-[#dbe5f4] no-print">
         <div className="max-w-[1520px] w-full mx-auto px-2.5 sm:px-5 lg:px-6 min-h-[60px] sm:min-h-[68px] py-2 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-1.5 sm:gap-3.5 min-w-0 shrink" data-icon3d-host="true">
             <div
               data-icon3d="box"
-              className="brand-icon-gradient w-9 h-9 sm:w-12 sm:h-12 rounded-[12px] sm:rounded-[14px] shadow-md shadow-[#1d3a27]/20 flex items-center justify-center shrink-0"
+              className="brand-icon-gradient w-9 h-9 sm:w-12 sm:h-12 rounded-[12px] sm:rounded-[14px] shadow-md shadow-[#1d4ed8]/20 flex items-center justify-center shrink-0"
             >
               <span className="text-white text-xl sm:text-[26px] font-semibold leading-none">∑</span>
             </div>
             <div className="min-w-0 hidden min-[380px]:block">
-              <div className="font-extrabold text-[12px] sm:text-[15px] lg:text-base tracking-tight leading-snug text-[#16261b] truncate">
+              <div className="font-extrabold text-[12px] sm:text-[15px] lg:text-base tracking-tight leading-snug text-[#0f172a] truncate">
                 <span className="hidden sm:inline">HỆ THỐNG QUẢN LÝ LỚP HỌC &amp; ÔN LUYỆN TOÁN THPT</span>
                 <span className="sm:hidden">Toán THPT Đức Hòa</span>
               </div>
-              <div className="hidden sm:block text-[11px] font-semibold text-[#546858] tracking-wide mt-0.5">
+              <div className="hidden sm:block text-[11px] font-semibold text-[#4b5d78] tracking-wide mt-0.5">
                 TOÁN THPT · LỚP 10 · 11 · 12
-                <span className="mx-1.5 text-[#b6c4b0]">·</span>
-                <span className="font-extrabold text-[#4d6b2d]">
+                <span className="mx-1.5 text-[#b6c6dd]">·</span>
+                <span className="font-extrabold text-[#1d4ed8]">
                   {isAdmin ? 'Quản trị viên' : 'Giáo viên'}
                   {session.mode === 'demo' ? ' (Dùng thử)' : ''}
                 </span>
@@ -290,29 +290,29 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
 
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             {canUseAi && <ApiKeyHeaderButton onClick={() => openKeyModal(false)} />}
-            <span className="hidden xl:inline text-sm font-semibold text-[#3f5243]">
+            <span className="hidden xl:inline text-sm font-semibold text-[#334e6f]">
               {session.displayName}
             </span>
             <button
               type="button"
               onClick={onLogout}
-              className="rounded-xl bg-[#eef3eb] hover:bg-[#e1e9dc] border border-[#d0dccb] px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm font-extrabold text-[#1f3326] transition cursor-pointer whitespace-nowrap shrink-0"
+              className="rounded-xl bg-[#eff4fb] hover:bg-[#e1eaf6] border border-[#cedced] px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm font-extrabold text-[#142847] transition cursor-pointer whitespace-nowrap shrink-0"
             >
               Đăng xuất
             </button>
           </div>
         </div>
         {canUseAi && (
-          <div className="sm:hidden border-t border-[#eef3eb] px-2.5 py-1 flex justify-end">
+          <div className="sm:hidden border-t border-[#e8f0fa] px-2.5 py-1 flex justify-end">
             <ApiKeyMobileLink />
           </div>
         )}
       </header>
 
-      {/* Row 2: Sticky Full-Width Dark Moss Green Horizontal Navigation Bar */}
+      {/* Row 2: Sticky Full-Width Deep Blue Horizontal Navigation Bar */}
       <nav
         aria-label="Điều hướng chính"
-        className="topnav-moss-gradient sticky top-0 z-30 w-full shadow-[0_4px_12px_rgba(16,35,23,0.16)] text-white no-print"
+        className="topnav-blue-gradient sticky top-0 z-30 w-full shadow-[0_4px_12px_rgba(15,41,82,0.18)] text-white no-print"
       >
         <div className="max-w-[1520px] w-full mx-auto px-1.5 sm:px-4 lg:px-6 py-1.5 relative flex items-center gap-1">
           {hasOverflow && (
@@ -321,7 +321,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
               onClick={() => scrollStripStep(-1)}
               disabled={!canScrollLeft}
               aria-label="Cuộn menu sang trái"
-              className="min-w-[32px] h-[44px] flex items-center justify-center rounded-xl text-[#e2f0e4] hover:bg-white/10 disabled:opacity-30 cursor-pointer shrink-0 transition"
+              className="min-w-[32px] h-[44px] flex items-center justify-center rounded-xl text-[#e0ecff] hover:bg-white/10 disabled:opacity-30 cursor-pointer shrink-0 transition"
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
@@ -347,10 +347,10 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
                   aria-current={isActive ? 'page' : undefined}
                   onClick={() => handleSelectNav(item.id)}
                   onKeyDown={(e) => handleNavKeyDown(e, idx, false)}
-                  className={`relative shrink-0 h-[46px] lg:h-[54px] min-[1420px]:h-[48px] px-2.5 lg:px-2 min-[1280px]:px-3 min-[1420px]:px-3.5 py-1.5 rounded-xl flex items-center lg:flex-col min-[1420px]:flex-row justify-center gap-1.5 lg:gap-1 min-[1420px]:gap-2 text-[13px] lg:text-[11.5px] min-[1280px]:text-[12.5px] min-[1420px]:text-[13.5px] font-bold leading-tight tracking-[-0.01em] whitespace-nowrap transition cursor-pointer focus-visible:outline-2 focus-visible:outline-[#b7e49e] focus-visible:outline-offset-[-2px] ${
+                  className={`relative shrink-0 h-[46px] lg:h-[54px] min-[1420px]:h-[48px] px-2.5 lg:px-2 min-[1280px]:px-3 min-[1420px]:px-3.5 py-1.5 rounded-xl flex items-center lg:flex-col min-[1420px]:flex-row justify-center gap-1.5 lg:gap-1 min-[1420px]:gap-2 text-[13px] lg:text-[11.5px] min-[1280px]:text-[12.5px] min-[1420px]:text-[13.5px] font-bold leading-tight tracking-[-0.01em] whitespace-nowrap transition cursor-pointer focus-visible:outline-2 focus-visible:outline-[#7dd3fc] focus-visible:outline-offset-[-2px] ${
                     isActive
                       ? 'nav-active-gradient text-white shadow-sm ring-1 ring-white/20'
-                      : 'text-[#edf5ee] hover:bg-white/10 hover:text-white'
+                      : 'text-[#e8f0fc] hover:bg-white/10 hover:text-white'
                   }`}
                 >
                   {renderNavIcon(item)}
@@ -358,7 +358,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
                   {isActive && (
                     <span
                       aria-hidden="true"
-                      className="pointer-events-none absolute bottom-0 left-1/2 -translate-x-1/2 w-8 h-[3px] rounded-full bg-[#c6e38a]"
+                      className="pointer-events-none absolute bottom-0 left-1/2 -translate-x-1/2 w-8 h-[3px] rounded-full bg-[#7dd3fc]"
                     />
                   )}
                 </button>
@@ -373,7 +373,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
                 onClick={() => scrollStripStep(1)}
                 disabled={!canScrollRight}
                 aria-label="Cuộn menu sang phải"
-                className="min-w-[34px] h-[44px] flex items-center justify-center rounded-xl text-[#e2f0e4] hover:bg-white/10 disabled:opacity-30 cursor-pointer shrink-0 transition"
+                className="min-w-[34px] h-[44px] flex items-center justify-center rounded-xl text-[#e0ecff] hover:bg-white/10 disabled:opacity-30 cursor-pointer shrink-0 transition"
               >
                 <ChevronRight className="w-5 h-5" />
               </button>
@@ -386,9 +386,9 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
                   aria-controls="nav-all-list"
                   aria-label="Tất cả các mục"
                   onClick={() => setAllMenuOpen((v) => !v)}
-                  className={`min-h-[44px] px-2.5 sm:px-3 py-1.5 rounded-xl border flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 text-[11px] sm:text-xs font-bold text-white cursor-pointer transition whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#b7e49e] focus-visible:outline-offset-[-2px] ${
+                  className={`min-h-[44px] px-2.5 sm:px-3 py-1.5 rounded-xl border flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 text-[11px] sm:text-xs font-bold text-white cursor-pointer transition whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#7dd3fc] focus-visible:outline-offset-[-2px] ${
                     allMenuOpen
-                      ? 'bg-[#4f6b29] border-[#c6e38a]/60'
+                      ? 'bg-[#1d4ed8] border-[#7dd3fc]/60'
                       : 'bg-white/10 hover:bg-white/15 border-white/20'
                   }`}
                 >
@@ -399,7 +399,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
                 {allMenuOpen && (
                   <div
                     id="nav-all-list"
-                    className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(430px,calc(100vw-20px))] max-h-[65dvh] overflow-y-auto rounded-2xl bg-white border border-[#d5e0d0] shadow-[0_14px_45px_rgba(22,43,31,0.24)] p-2 grid grid-cols-1 sm:grid-cols-2 gap-1"
+                    className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(430px,calc(100vw-20px))] max-h-[65dvh] overflow-y-auto rounded-2xl bg-white border border-[#d5e1f2] shadow-[0_14px_45px_rgba(15,41,82,0.24)] p-2 grid grid-cols-1 sm:grid-cols-2 gap-1"
                   >
                     {visibleNavItems.map((item, idx) => {
                       const isActive = item.id === activeTab;
@@ -411,10 +411,10 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
                           aria-current={isActive ? 'page' : undefined}
                           onClick={() => handleSelectNav(item.id)}
                           onKeyDown={(e) => handleNavKeyDown(e, idx, true)}
-                          className={`min-h-[44px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-sm font-bold transition cursor-pointer focus-visible:outline-2 focus-visible:outline-[#4d6b2d] focus-visible:outline-offset-[-2px] ${
+                          className={`min-h-[44px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-sm font-bold transition cursor-pointer focus-visible:outline-2 focus-visible:outline-[#2563eb] focus-visible:outline-offset-[-2px] ${
                             isActive
-                              ? 'bg-[#eaf2e2] text-[#354f1d]'
-                              : 'text-[#1e3124] hover:bg-[#f2f6ef]'
+                              ? 'bg-[#eaf2ff] text-[#1e3a8a]'
+                              : 'text-[#142847] hover:bg-[#f2f6fc]'
                           }`}
                         >
                           {renderNavIcon(item, true)}

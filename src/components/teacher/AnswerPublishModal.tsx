@@ -417,7 +417,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
         <div className="p-5 sm:p-6 border-b border-slate-100 flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 flex items-center gap-2" data-icon3d-host="true">
-              <BookOpen className="w-5 h-5 text-[#4d6b2d] shrink-0" data-icon3d="glyph" />
+              <BookOpen className="w-5 h-5 text-blue-600 shrink-0" data-icon3d="glyph" />
               <span>Công bố đáp án và lời giải</span>
             </h3>
             <p className="text-xs text-slate-500 mt-1">
@@ -643,7 +643,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                           type="checkbox"
                           checked={allowPartialSolutions}
                           onChange={(e) => setAllowPartialSolutions(e.target.checked)}
-                          className="mt-0.5 accent-[#556b2f]"
+                          className="mt-0.5 accent-blue-600"
                         />
                         <span>
                           Xác nhận công bố các lời giải đã duyệt hiện có (những câu còn thiếu sẽ hiện{' '}
@@ -664,7 +664,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                   <label
                     className={`rounded-2xl border-2 p-3.5 cursor-pointer transition flex items-start gap-2.5 ${
                       contentMode === 'answers_only'
-                        ? 'border-[#556b2f] bg-[#eef4e7]'
+                        ? 'border-blue-600 bg-blue-50/60'
                         : 'border-slate-200 hover:border-slate-300 bg-white'
                     }`}
                   >
@@ -673,7 +673,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                       name="ap-content"
                       checked={contentMode === 'answers_only'}
                       onChange={() => setContentMode('answers_only')}
-                      className="mt-1 accent-[#556b2f]"
+                      className="mt-1 accent-blue-600"
                     />
                     <div className="text-xs sm:text-sm">
                       <div className="font-extrabold text-slate-900">Chỉ đáp án</div>
@@ -685,7 +685,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                   <label
                     className={`rounded-2xl border-2 p-3.5 cursor-pointer transition flex items-start gap-2.5 ${
                       contentMode === 'answers_and_solutions'
-                        ? 'border-[#556b2f] bg-[#eef4e7]'
+                        ? 'border-blue-600 bg-blue-50/60'
                         : 'border-slate-200 hover:border-slate-300 bg-white'
                     }`}
                   >
@@ -694,7 +694,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                       name="ap-content"
                       checked={contentMode === 'answers_and_solutions'}
                       onChange={() => setContentMode('answers_and_solutions')}
-                      className="mt-1 accent-[#556b2f]"
+                      className="mt-1 accent-blue-600"
                     />
                     <div className="text-xs sm:text-sm">
                       <div className="font-extrabold text-slate-900">Đáp án và lời giải chi tiết</div>
@@ -717,7 +717,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                       !data.summary.eligible
                         ? 'border-slate-200 bg-slate-50 opacity-70 cursor-not-allowed'
                         : timingMode === 'immediate'
-                          ? 'border-[#556b2f] bg-[#eef4e7] cursor-pointer'
+                          ? 'border-blue-600 bg-blue-50/60 cursor-pointer'
                           : 'border-slate-200 hover:border-slate-300 bg-white cursor-pointer'
                     }`}
                   >
@@ -727,7 +727,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                       disabled={!data.summary.eligible}
                       checked={timingMode === 'immediate'}
                       onChange={() => setTimingMode('immediate')}
-                      className="mt-1 accent-[#556b2f]"
+                      className="mt-1 accent-blue-600"
                     />
                     <div className="text-xs sm:text-sm flex-1">
                       <div className="font-extrabold text-slate-900">Công bố ngay</div>
@@ -749,7 +749,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                   <label
                     className={`rounded-2xl border-2 p-3.5 cursor-pointer flex items-start gap-2.5 transition ${
                       timingMode === 'after_close'
-                        ? 'border-[#556b2f] bg-[#eef4e7]'
+                        ? 'border-blue-600 bg-blue-50/60'
                         : 'border-slate-200 hover:border-slate-300 bg-white'
                     }`}
                   >
@@ -758,7 +758,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                       name="ap-timing"
                       checked={timingMode === 'after_close'}
                       onChange={() => setTimingMode('after_close')}
-                      className="mt-1 accent-[#556b2f]"
+                      className="mt-1 accent-blue-600"
                     />
                     <div className="text-xs sm:text-sm">
                       <div className="font-extrabold text-slate-900">Khi đợt giao kết thúc</div>
@@ -771,7 +771,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                   <label
                     className={`rounded-2xl border-2 p-3.5 cursor-pointer flex items-start gap-2.5 transition ${
                       timingMode === 'scheduled'
-                        ? 'border-[#556b2f] bg-[#eef4e7]'
+                        ? 'border-blue-600 bg-blue-50/60'
                         : 'border-slate-200 hover:border-slate-300 bg-white'
                     }`}
                   >
@@ -780,7 +780,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
                       name="ap-timing"
                       checked={timingMode === 'scheduled'}
                       onChange={() => setTimingMode('scheduled')}
-                      className="mt-1 accent-[#556b2f]"
+                      className="mt-1 accent-blue-600"
                     />
                     <div className="text-xs sm:text-sm flex-1 space-y-2">
                       <div>
@@ -983,7 +983,7 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
               type="button"
               disabled={!data || loading || saving}
               onClick={handleRequestSave}
-              className="rounded-xl bg-[#556b2f] hover:bg-[#445724] disabled:opacity-50 px-5 py-2.5 text-xs font-bold text-white cursor-pointer shadow-xs"
+              className="rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 px-5 py-2.5 text-xs font-bold text-white cursor-pointer shadow-xs"
             >
               {primaryButtonLabel}
             </button>
