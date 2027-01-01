@@ -303,7 +303,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                     }}
                     className="w-full flex items-center gap-4 p-4 rounded-2xl border border-cyan-100 bg-cyan-50/50 hover:bg-cyan-50 text-left transition cursor-pointer"
                   >
-                    <div className="w-12 h-12 rounded-xl bg-[#00a8cc] text-white flex items-center justify-center shrink-0">
+                    <div data-icon3d="box" className="w-12 h-12 rounded-xl bg-[#00a8cc] text-white flex items-center justify-center shrink-0">
                       <Bot className="w-6 h-6" />
                     </div>
                     <div>
@@ -325,7 +325,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       }}
                       className="w-full flex items-center gap-4 p-4 rounded-2xl border border-indigo-100 bg-indigo-50/50 hover:bg-indigo-50 text-left transition cursor-pointer"
                     >
-                      <div className="w-12 h-12 rounded-xl btn-primary-gradient text-white flex items-center justify-center shrink-0">
+                      <div data-icon3d="box" className="w-12 h-12 rounded-xl btn-primary-gradient text-white flex items-center justify-center shrink-0">
                         <PenTool className="w-6 h-6" />
                       </div>
                       <div>
@@ -344,7 +344,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       }}
                       className="w-full flex items-center gap-4 p-4 rounded-2xl border border-emerald-100 bg-emerald-50/50 hover:bg-emerald-50 text-left transition cursor-pointer"
                     >
-                      <div className="w-12 h-12 rounded-xl bg-[#16a34a] text-white flex items-center justify-center shrink-0">
+                      <div data-icon3d="box" className="w-12 h-12 rounded-xl bg-[#16a34a] text-white flex items-center justify-center shrink-0">
                         <FileText className="w-6 h-6" />
                       </div>
                       <div>
@@ -363,7 +363,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       }}
                       className="w-full flex items-center gap-4 p-4 rounded-2xl border border-rose-100 bg-rose-50/50 hover:bg-rose-50 text-left transition cursor-pointer"
                     >
-                      <div className="w-12 h-12 rounded-xl bg-[#e63956] text-white flex items-center justify-center shrink-0">
+                      <div data-icon3d="box" className="w-12 h-12 rounded-xl bg-[#e63956] text-white flex items-center justify-center shrink-0">
                         <FileUp className="w-6 h-6" />
                       </div>
                       <div>

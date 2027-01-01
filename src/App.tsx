@@ -4,6 +4,7 @@ import { isVeHinhEnabled } from './features/ve-hinh/featureFlag';
 import { apiFetch, clearAuthToken } from './lib/api';
 import { setGeminiSettingsScope } from './lib/geminiSettings';
 import { clearMediaCache } from './lib/mediaCache';
+import { mountIconMotion } from './lib/iconMotion';
 import { testFirestoreConnection } from './lib/firebase';
 import { LoginPage } from './components/LoginPage';
 import { TeacherLayout, type TeacherTab } from './components/teacher/TeacherLayout';
@@ -131,6 +132,8 @@ export default function App() {
     // Startup Firestore connection check per Firebase integration specification
     testFirestoreConnection().catch(() => {});
   }, []);
+
+  useEffect(() => mountIconMotion(), []);
 
   const refreshDashboard = useCallback(async () => {
     if (!session || session.role !== 'teacher' || !hasTeacherPermission(session, 'overview')) return;

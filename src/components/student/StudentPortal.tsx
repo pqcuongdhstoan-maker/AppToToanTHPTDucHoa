@@ -1178,9 +1178,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ session, onLogout 
     <div className="min-h-screen bg-[#f4f6fd] flex flex-col">
       <div className="rainbow-top-bar h-1 w-full" />
       <header className="bg-white border-b border-slate-100 px-4 sm:px-8 h-[72px] flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="brand-icon-gradient w-10 h-10 rounded-xl flex items-center justify-center text-white text-xl font-bold shrink-0">
-            ∑
+        <div className="flex items-center gap-3 min-w-0" data-icon3d-host="true">
+          <div
+            data-icon3d="box"
+            className="brand-icon-gradient w-10 h-10 rounded-xl flex items-center justify-center text-white text-xl font-bold shrink-0"
+          >
+            <span>∑</span>
           </div>
           <div className="min-w-0">
             <div className="font-extrabold text-slate-900 leading-tight text-xs sm:text-sm max-w-[260px]">

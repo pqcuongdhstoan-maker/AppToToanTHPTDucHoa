@@ -125,8 +125,11 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
 
       {/* Brand Header */}
       <div className="px-6 pt-7 pb-6 border-b border-white/10">
-        <div className="flex items-center gap-3.5">
-          <div className="brand-icon-gradient w-14 h-14 rounded-[18px] shadow-lg shadow-indigo-950/50 flex items-center justify-center shrink-0">
+        <div className="flex items-center gap-3.5" data-icon3d-host="true">
+          <div
+            data-icon3d="box"
+            className="brand-icon-gradient w-14 h-14 rounded-[18px] shadow-lg shadow-indigo-950/50 flex items-center justify-center shrink-0"
+          >
             <span className="text-white text-3xl font-semibold leading-none">∑</span>
           </div>
           <div className="min-w-0">
@@ -163,7 +166,20 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
               }`}
             >
               <span className="text-xl leading-none shrink-0 flex items-center justify-center w-6 h-6" aria-hidden="true">
-                {item.id === 've_hinh' ? <VeHinhNavIcon className="w-5 h-5 text-[#22d3ee]" /> : item.emoji}
+                <i className="glyph3d" data-icon3d="glyph" aria-hidden="true">
+                  <span className="layer3d rim3d rear3d">
+                    {item.id === 've_hinh' ? <VeHinhNavIcon className="w-5 h-5 text-[#22d3ee]" /> : item.emoji}
+                  </span>
+                  <span className="layer3d rim3d mid3d">
+                    {item.id === 've_hinh' ? <VeHinhNavIcon className="w-5 h-5 text-[#22d3ee]" /> : item.emoji}
+                  </span>
+                  <span className="layer3d rim3d edge3d">
+                    {item.id === 've_hinh' ? <VeHinhNavIcon className="w-5 h-5 text-[#22d3ee]" /> : item.emoji}
+                  </span>
+                  <span className="layer3d front3d">
+                    {item.id === 've_hinh' ? <VeHinhNavIcon className="w-5 h-5 text-[#22d3ee]" /> : item.emoji}
+                  </span>
+                </i>
               </span>
               <span className="truncate">{item.label}</span>
             </button>
@@ -249,7 +265,20 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
               data-nav-ve-hinh-mobile="true"
               className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#4f46e5] to-[#2563eb] hover:from-[#4338ca] hover:to-[#1d4ed8] px-3.5 py-2 text-xs font-extrabold text-white shadow-sm transition cursor-pointer whitespace-nowrap shrink-0"
             >
-              <VeHinhNavIcon className="w-4 h-4 text-[#22d3ee] shrink-0" />
+              <i className="glyph3d shrink-0" data-icon3d="glyph" aria-hidden="true">
+                <span className="layer3d rim3d rear3d">
+                  <VeHinhNavIcon className="w-4 h-4 text-[#22d3ee]" />
+                </span>
+                <span className="layer3d rim3d mid3d">
+                  <VeHinhNavIcon className="w-4 h-4 text-[#22d3ee]" />
+                </span>
+                <span className="layer3d rim3d edge3d">
+                  <VeHinhNavIcon className="w-4 h-4 text-[#22d3ee]" />
+                </span>
+                <span className="layer3d front3d">
+                  <VeHinhNavIcon className="w-4 h-4 text-[#22d3ee]" />
+                </span>
+              </i>
               <span>Vẽ hình</span>
             </button>
           </div>

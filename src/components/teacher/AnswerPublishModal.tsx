@@ -416,8 +416,8 @@ export const AnswerPublishModal: React.FC<AnswerPublishModalProps> = ({
         <div className="rainbow-top-bar h-1 w-full shrink-0" />
         <div className="p-5 sm:p-6 border-b border-slate-100 flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0">
-            <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 flex items-center gap-2">
-              <BookOpen className="w-5 h-5 text-blue-600 shrink-0" />
+            <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 flex items-center gap-2" data-icon3d-host="true">
+              <BookOpen className="w-5 h-5 text-blue-600 shrink-0" data-icon3d="glyph" />
               <span>Công bố đáp án và lời giải</span>
             </h3>
             <p className="text-xs text-slate-500 mt-1">

@@ -142,10 +142,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
         <div className="px-6 py-8 sm:px-12 sm:py-11">
           {/* Header with ∑ Logo + Titles */}
-          <div className="flex items-center gap-5 sm:gap-6">
+          <div className="flex items-center gap-5 sm:gap-6" data-icon3d-host="true">
             <div className="relative shrink-0">
               <div className="absolute -inset-2 rounded-[26px] border border-dashed border-indigo-300/60 rotate-[-6deg]" />
-              <div className="brand-icon-gradient relative w-[70px] h-[70px] sm:w-[82px] sm:h-[82px] rounded-[22px] shadow-lg shadow-indigo-500/25 flex items-center justify-center">
+              <div
+                data-icon3d="box"
+                className="brand-icon-gradient relative w-[70px] h-[70px] sm:w-[82px] sm:h-[82px] rounded-[22px] shadow-lg shadow-indigo-500/25 flex items-center justify-center"
+              >
                 <span className="text-white text-4xl sm:text-[42px] font-semibold leading-none select-none">
                   ∑
                 </span>

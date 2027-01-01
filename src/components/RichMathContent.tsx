@@ -103,7 +103,7 @@ export const RichMathContent: React.FC<RichMathContentProps> = ({
 
   return (
     <>
-      <span className={`whitespace-pre-wrap break-words leading-relaxed ${className}`}>
+      <span className={`rich-math-content whitespace-pre-wrap break-words leading-relaxed ${className}`}>
         {tokens.map((tok, idx) => {
           if (tok.type === 'text') {
             return <React.Fragment key={idx}>{tok.content}</React.Fragment>;
